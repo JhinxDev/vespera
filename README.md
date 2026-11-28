@@ -1,16 +1,22 @@
-<p align="left">
-  <img src="docs/vespera-logo.svg" alt="Vespera Logo" height="56" />
-</p>
+<div align="center">
+
+<img src="web/public/vespera-icon.svg" width="96" height="96" alt="Vespera icon" />
 
 # Vespera
 
-[![CI](https://github.com/JhinxDev/vespera/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/JhinxDev/vespera/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/JhinxDev/vespera)](https://github.com/JhinxDev/vespera/releases/latest)
-[![Container](https://img.shields.io/badge/ghcr.io-jhinxdev%2Fvespera-2496ED?logo=docker&logoColor=white)](https://github.com/JhinxDev/vespera/pkgs/container/vespera)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Node.js >=24](https://img.shields.io/badge/Node.js-%3E%3D24.0.0-339933.svg)](https://nodejs.org/)
+**Self-hosted, zero-subscription social media publishing workbench, direct video uploader, and AI/MCP creator studio.**
 
-Self-hosted, zero-subscription social media publishing workbench, direct video uploader, OAuth2 + portable browser session manager, automation engine, and AI/MCP creator analytics studio.
+[![MIT License](https://img.shields.io/badge/license-MIT-FF3B5C?style=flat-square)](LICENSE)
+[![Node.js >=24](https://img.shields.io/badge/Node.js-%3E%3D24.0.0-339933?style=flat-square)](https://nodejs.org/)
+[![Container](https://img.shields.io/badge/ghcr.io-jhinxdev%2Fvespera-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/JhinxDev/vespera/pkgs/container/vespera)
+[![Latest Release](https://img.shields.io/github/v/release/JhinxDev/vespera?style=flat-square&color=7C5CFF)](https://github.com/JhinxDev/vespera/releases/latest)
+[![CI](https://github.com/JhinxDev/vespera/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/JhinxDev/vespera/actions/workflows/ci.yml)
+
+[Quick Start](#quick-start-docker) · [Connecting Platforms](#connecting-platforms-live-browser-session-sync--oauth2) · [API & MCP](#api--mcp-highlights) · [GHCR Package](https://github.com/JhinxDev/vespera/pkgs/container/vespera) · [Releases](https://github.com/JhinxDev/vespera/releases/latest)
+
+</div>
+
+---
 
 Built with Node.js 24 (`node:sqlite`), Playwright Chromium/Edge contexts, React 19, Tailwind CSS v4, a REST + HMAC-SHA256 Webhook API, and an MCP stdio server (`vespera_*`).
 
