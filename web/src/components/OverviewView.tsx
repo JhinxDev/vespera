@@ -1,6 +1,6 @@
-import { ArrowUpRight, Film, Link2, Plus, Sparkles } from "lucide-react";
+import { ArrowUpRight, Film, Link2, Monitor, Plus, RefreshCw, Sparkles } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, formatTimeDisplay, statusColorClasses } from "../api";
+import { api, formatFriendlyError, formatTimeDisplay, statusColorClasses } from "../api";
 import type { BootstrapPayload, ChannelConnection, LiveBrowserSession, PlatformDefinition, PublishJob } from "../types";
 import { PlatformIcon } from "./PlatformIcon";
 import type { NotifyFn } from "./ToastStack";
@@ -104,14 +104,14 @@ export function OverviewView({
       : data.jobs.filter(j => j.channelId === activeChannelId);
   }, [data.jobs, activeChannelId]);
 
-  // Build 7-day Publishing Overview cadence bars anchored on earliest or current target date
+  const todayIso = new Date().toLocaleDateString("en-CA");
+
+  // Build 7-day Publishing Overview cadence bars centered around Today (Today - 2d .. Today + 4d)
   const weekSeries = useMemo(() => {
-    const dates = scopedJobs.map(j => j.targetDate).filter(Boolean).sort();
-    const anchor = dates[0] ?? new Date().toISOString().slice(0, 10);
-    const [y, m, d] = anchor.split("-").map(Number);
+    const [y, m, d] = todayIso.split("-").map(Number);
 
     return Array.from({ length: 7 }, (_, i) => {
-      const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + i));
+      const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + (i - 2)));
       const iso = dt.toISOString().slice(0, 10);
       const dayJobs = scopedJobs.filter(j => j.targetDate === iso);
       const published = dayJobs.filter(j => j.status === "published").length;
@@ -125,13 +125,12 @@ export function OverviewView({
         scheduled,
       };
     });
-  }, [scopedJobs]);
+  }, [scopedJobs, todayIso]);
 
   const maxBar = Math.max(1, ...weekSeries.map(d => d.total));
-  const todayIso = new Date().toLocaleDateString("en-CA");
   const [selectedDayIdx, setSelectedDayIdx] = useState<number>(() => {
     const idx = weekSeries.findIndex(d => d.iso === todayIso);
-    return idx >= 0 ? idx : 0;
+    return idx >= 0 ? idx : 2;
   });
   const activeBar = weekSeries[selectedDayIdx] ?? weekSeries[0];
 
@@ -193,6 +192,34 @@ export function OverviewView({
   const hasViews = intel.summary.totalViews > 0;
   const publishedCount = data.summary.jobsByStatus.published ?? 0;
   const scheduledCount = (data.summary.jobsByStatus.scheduled ?? 0) + (data.summary.jobsByStatus.queued ?? 0);
+  const attentionCount =
+    (data.summary.jobsByStatus.failed ?? 0) +
+    (data.summary.jobsByStatus.needs_login ?? 0) +
+    (data.summary.jobsByStatus.needs_human_action ?? 0);
+
+  async function handleQuickFixJob(job: PublishJob) {
+    setConnectBusy(`job:${job.id}`);
+    try {
+      if (job.status === "needs_login" || job.status === "needs_human_action") {
+        const res = await api.post<{ ok: boolean; session?: LiveBrowserSession }>("/api/live-browser/start", {
+          channelId: job.channelId,
+          platform: job.platform,
+        });
+        if (res.session) {
+          onOpenLiveBrowser(res.session);
+        }
+        await onRefresh();
+      } else {
+        await api.post("/api/jobs/bulk", { action: "retry", jobIds: [job.id] });
+        await onRefresh();
+        onNotify("success", `Re-queued '${job.title}' (${job.platform}) for immediate retry.`);
+      }
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setConnectBusy(null);
+    }
+  }
 
   async function handleQuickConnect(channelId: string, platform: string) {
     setConnectBusy(`${channelId}:${platform}`);
@@ -254,6 +281,11 @@ export function OverviewView({
                 <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-400 tabular-nums">
                   {publishedCount} published · {scheduledCount} queued
                 </span>
+                {attentionCount > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/35 bg-rose-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-rose-400 tabular-nums">
+                    {attentionCount} need attention
+                  </span>
+                )}
               </div>
               <p className="mt-1 text-xs text-[var(--text-muted)]">
                 {data.summary.signedInConnections} of {data.summary.connections} accounts signed in across {data.summary.channels} channels
@@ -576,7 +608,7 @@ export function OverviewView({
                     </div>
                   </button>
 
-                  <div className="flex shrink-0 items-center gap-2.5">
+                  <div className="flex shrink-0 items-center gap-2">
                     <div className="hidden sm:flex items-center gap-1.5">
                       {jobs.slice(0, 4).map(j => {
                         const pDef = platformById.get(j.platform);
@@ -585,7 +617,7 @@ export function OverviewView({
                             key={j.id}
                             type="button"
                             onClick={() => onSelectJob(j)}
-                            title={`${pDef?.name ?? j.platform}: ${j.status.replace(/_/g, " ")}`}
+                            title={`${pDef?.name ?? j.platform}: ${j.status.replace(/_/g, " ")}${j.lastError ? ` — ${formatFriendlyError(j.lastError)}` : ""}`}
                             className="relative rounded-md p-0.5 hover:bg-[var(--bg-surface)]"
                           >
                             <PlatformIcon platformId={j.platform} platform={pDef} size="xs" />
@@ -596,6 +628,27 @@ export function OverviewView({
                         );
                       })}
                     </div>
+                    {issueJobs.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={connectBusy === `job:${issueJobs[0].id}`}
+                        onClick={() => void handleQuickFixJob(issueJobs[0])}
+                        title={formatFriendlyError(issueJobs[0].lastError) || "Fix issue"}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                      >
+                        {issueJobs[0].status === "needs_login" || issueJobs[0].status === "needs_human_action" ? (
+                          <>
+                            <Monitor className="h-3 w-3 text-rose-400" />
+                            Fix Login
+                          </>
+                        ) : (
+                          <>
+                            <RefreshCw className={`h-3 w-3 text-amber-400 ${connectBusy === `job:${issueJobs[0].id}` ? "animate-spin" : ""}`} />
+                            Retry
+                          </>
+                        )}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => onSelectJob(primaryJob)}

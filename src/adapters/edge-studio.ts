@@ -144,6 +144,37 @@ export function verifyExpectedHandle(
   return { ok: true };
 }
 
+export function detectYouTubeStudioBrokenState(bodyText: string): boolean {
+  const lower = bodyText.toLowerCase();
+  return lower.includes("oops, something went wrong") || lower.includes("we have encountered unexpected problems");
+}
+
+export function formatFriendlyError(raw?: string): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.includes("accounts.google.com") || lower.includes("accountchooser") || lower.includes("redirected to youtube sign-in")) {
+    return "YouTube session expired (Google requested sign-in). Click Connect to sign in once via Live Browser.";
+  }
+  if (lower.includes("redirected to ") && lower.includes("sign-in")) {
+    return trimmed.replace(/\s*\(https?:\/\/[^)]+\)/g, "");
+  }
+  if (lower.includes("oops, something went wrong") || lower.includes("unexpected problems")) {
+    return "YouTube Studio failed to load ('Oops, something went wrong'). Usually caused by stale cookies — sign in once via Live Browser or retry.";
+  }
+  if (lower.includes("locator('#textbox')") || (lower.includes("locator.waitfor") && lower.includes("textbox"))) {
+    return "YouTube Studio upload dialog stayed blank or hidden before title entry (likely a Studio error or stale session).";
+  }
+  if (lower.includes("verify it's you") || lower.includes("confirm it's really you")) {
+    return "Google requested 'Verify it's you' 2FA confirmation. Open Live Browser once to verify.";
+  }
+  if (lower.includes("timeout") && lower.includes("exceeded")) {
+    const firstLine = trimmed.split(/\r?\n/)[0] ?? trimmed;
+    return `Browser timed out waiting for page element (${firstLine.slice(0, 120)}).`;
+  }
+  return trimmed.split(/\r?\n/)[0]?.slice(0, 220) ?? trimmed;
+}
+
 export function detectAuthOrChallengeSnapshot(
   url: string,
   bodyText: string,
@@ -659,9 +690,28 @@ async function inspectPlatformPage(
     }
   }
 
-  const url = page.url();
-  const bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 8000);
-  const detection = detectAuthOrChallengeSnapshot(url, bodyText, platform);
+  let url = page.url();
+  let bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 8000);
+
+  if (platform === "youtube" && detectYouTubeStudioBrokenState(bodyText)) {
+    const retryBtn = page.getByRole("button", { name: /^retry$/i }).first();
+    if (await retryBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+      await retryBtn.click().catch(() => {});
+    } else {
+      await page.reload({ waitUntil: "domcontentloaded", timeout: 35_000 }).catch(() => {});
+    }
+    await waitForPlatformHydration(page, "youtube");
+    url = page.url();
+    bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 8000);
+  }
+
+  let detection = detectAuthOrChallengeSnapshot(url, bodyText, platform);
+  if (platform === "youtube" && detection.status === "signed_in" && detectYouTubeStudioBrokenState(bodyText)) {
+    detection = {
+      status: "logged_out",
+      reason: "YouTube Studio returned 'Oops, something went wrong' after reload (stale session cookies). Click Connect to sign in once in Live Browser.",
+    };
+  }
 
   let observedHandle: string | undefined;
   if (detection.status === "signed_in") {
@@ -1128,11 +1178,17 @@ export class EdgeStudioAdapter implements PublishAdapter {
     await fileInput.waitFor({ state: "attached", timeout: 25_000 });
     await fileInput.setInputFiles(job.videoPath);
 
-    const titleBox = page.locator("#textbox").first();
+    const titleBox = page
+      .locator("ytcp-uploads-dialog ytcp-video-title #textbox, #title-textarea #textbox, #textbox")
+      .first();
     const challengePrompt = page.getByText(/verify it's you|confirm it's really you/i).first();
+    const studioErrPrompt = page
+      .getByText(/oops,\s*something went wrong|we have encountered unexpected problems/i)
+      .first();
     const raceOutcome = await Promise.race([
       titleBox.waitFor({ state: "visible", timeout: 35_000 }).then(() => "ready" as const),
       challengePrompt.waitFor({ state: "visible", timeout: 35_000 }).then(() => "challenge" as const),
+      studioErrPrompt.waitFor({ state: "visible", timeout: 35_000 }).then(() => "studio_error" as const),
     ]).catch(() => "timeout" as const);
 
     const earlyChallenge = await this.checkYouTubeChallenge(page, channel);
@@ -1145,6 +1201,13 @@ export class EdgeStudioAdapter implements PublishAdapter {
             "Google requested 'Verify it's you' in YouTube Studio. Open Live Browser for this channel to verify once, then retry the job.",
         }
       );
+    }
+    if (raceOutcome === "studio_error" || (await studioErrPrompt.isVisible().catch(() => false))) {
+      return {
+        status: "failed",
+        screenshotFile: await this.saveShot(page, `${channel.id}-youtube-err`),
+        message: "YouTube Studio reported 'Oops, something went wrong' while opening upload details (transient error).",
+      };
     }
 
     await titleBox.waitFor({ state: "visible", timeout: 10_000 });

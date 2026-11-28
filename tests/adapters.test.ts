@@ -9,7 +9,9 @@ import {
   clearProfileSessionRestore,
   decidePublishTiming,
   detectAuthOrChallengeSnapshot,
+  detectYouTubeStudioBrokenState,
   extractTimeHHMM,
+  formatFriendlyError,
   formatMonthDayYear,
   formatTime12h,
   isVerticalCropPreserved,
@@ -18,7 +20,9 @@ import {
   verifyExpectedHandle,
 } from "../src/adapters/edge-studio.js";
 import { parseCompactMetric } from "../src/analytics/collector.js";
+import { buildWebhookRequestBody, isDiscordWebhookUrl } from "../src/automations/engine.js";
 import { PRIORITY_PLATFORM_IDS } from "../src/platforms/registry.js";
+import { isTransientRetryableError } from "../src/worker.js";
 
 test("Edge args omit automation flags and handle/auth/time utilities behave safely", () => {
   const args = buildNativeEdgeLoginArgs("/tmp/profile-a", ["https://studio.youtube.com/"]);
@@ -220,4 +224,39 @@ test("extractTimeHHMM and decidePublishTiming enforce just-in-time and past-slot
     decidePublishTiming({ platform: "tiktok", publishAt: "2026-11-27T10:00:00-05:00", publishNowIfPastSlot: true }, now).mode,
     "too_early",
   );
+});
+
+test("YouTube broken-state detection, friendly error formatting, retry classification, and Discord webhooks", () => {
+  assert.equal(detectYouTubeStudioBrokenState("Channel dashboard\nOops, something went wrong.\nRetry"), true);
+  assert.equal(detectYouTubeStudioBrokenState("We have encountered unexpected problems"), true);
+  assert.equal(detectYouTubeStudioBrokenState("Channel dashboard\nCreate\nUpload videos"), false);
+
+  assert.match(formatFriendlyError("Redirected to youtube sign-in URL (https://accounts.google.com/v3/signin)"), /expired/i);
+  assert.match(formatFriendlyError("locator.waitFor: Timeout 10000ms exceeded. waiting for locator('#textbox')"), /upload dialog stayed blank/i);
+
+  assert.equal(isTransientRetryableError("YouTube Studio reported 'Oops, something went wrong'"), true);
+  assert.equal(isTransientRetryableError("locator.waitFor: Timeout 10000ms exceeded"), true);
+  assert.equal(isTransientRetryableError("Missing video file: /data/media/missing.mp4"), false);
+  assert.equal(isTransientRetryableError("Video SHA-256 mismatch"), false);
+
+  assert.equal(isDiscordWebhookUrl("https://discord.com/api/webhooks/12345/abcdef"), true);
+  assert.equal(isDiscordWebhookUrl("https://example.invalid/webhook"), false);
+
+  const discordBody = JSON.parse(
+    buildWebhookRequestBody("https://discord.com/api/webhooks/12345/abcdef", "session.expired", {
+      channelId: "past-patterns",
+      platform: "youtube",
+      message: "Session expired",
+    }),
+  ) as { username: string; embeds: Array<{ title: string; color: number; fields: Array<{ name: string; value: string }> }> };
+  assert.equal(discordBody.username, "Vespera");
+  assert.equal(discordBody.embeds.length, 1);
+  assert.equal(discordBody.embeds[0].color, 0xf43f5e);
+  assert.ok(discordBody.embeds[0].fields.some(f => f.name === "Workspace" && f.value === "past-patterns"));
+
+  const genericBody = JSON.parse(
+    buildWebhookRequestBody("https://example.invalid/webhook", "job.published", { jobId: "1" }),
+  ) as { event: string; data: { jobId: string } };
+  assert.equal(genericBody.event, "job.published");
+  assert.equal(genericBody.data.jobId, "1");
 });

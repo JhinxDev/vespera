@@ -5,12 +5,13 @@ import { connect as netConnect } from "node:net";
 import { basename, extname, join } from "node:path";
 import {
   applyStorageStateToProfile,
+  formatFriendlyError,
   isProfileInUseByEdge,
   type EdgeStudioAdapter,
 } from "./adapters/edge-studio.js";
 import { collectChannelAnalytics } from "./analytics/collector.js";
 import { buildVideoIntelligence } from "./analytics/intelligence.js";
-import { dispatchWebhookEvent, syncRssFeed } from "./automations/engine.js";
+import { dispatchWebhookEvent, sendTestWebhook, syncRssFeed } from "./automations/engine.js";
 import type { RuntimeConfig } from "./config.js";
 import type { VesperaStore } from "./db.js";
 import {
@@ -21,7 +22,7 @@ import {
   verifyOAuthSession,
 } from "./oauth.js";
 import { LiveBrowserManager } from "./live-browser.js";
-import type { AdapterKind, ExistingReceipt, JobStatus, PublishingManifest, SessionCheckResult } from "./types.js";
+import type { AdapterKind, AutomationSettings, ExistingReceipt, JobStatus, PublishingManifest, SessionCheckResult } from "./types.js";
 import type { PublishWorker } from "./worker.js";
 import { VESPERA_VERSION } from "./version.js";
 
@@ -132,12 +133,17 @@ export interface SchedulerStatus {
 export interface SchedulerManager {
   status: () => SchedulerStatus;
   setEnabled: (enabled: boolean) => SchedulerStatus;
+  setIdleMaintenance: (fn: () => Promise<void>) => void;
   tick: (opts?: { forceRun?: boolean; dryRun?: boolean }) => Promise<{ ran: number; results: unknown[] }>;
   start: (intervalMs?: number) => void;
   stop: () => void;
 }
 
-export function createSchedulerManager(store: VesperaStore, worker: PublishWorker): SchedulerManager {
+export function createSchedulerManager(
+  store: VesperaStore,
+  worker: PublishWorker,
+  hooks?: { onIdleMaintenance?: () => Promise<void> },
+): SchedulerManager {
   let running = false;
   let lastTickAt: string | undefined;
   let lastRunCount = 0;
@@ -145,6 +151,9 @@ export function createSchedulerManager(store: VesperaStore, worker: PublishWorke
   let intervalSeconds = 60;
   let timer: NodeJS.Timeout | undefined;
   let startupTimer: NodeJS.Timeout | undefined;
+  let maintenanceRunning = false;
+  let idleMaintenanceFn = hooks?.onIdleMaintenance;
+  const bootedAt = Date.now();
 
   const isEnabled = () => store.getSetting("auto_scheduler_enabled") === "true";
 
@@ -161,7 +170,16 @@ export function createSchedulerManager(store: VesperaStore, worker: PublishWorke
 
   async function tick(opts: { forceRun?: boolean; dryRun?: boolean } = {}): Promise<{ ran: number; results: unknown[] }> {
     if (running) return { ran: 0, results: [] };
-    if (!opts.forceRun && !isEnabled()) return { ran: 0, results: [] };
+    if (!opts.forceRun && !isEnabled()) {
+      // Allow idle RSS/Watchdog/Analytics maintenance if configured, after startup grace window.
+      if (idleMaintenanceFn && !maintenanceRunning && Date.now() - bootedAt > 120_000) {
+        maintenanceRunning = true;
+        void idleMaintenanceFn().finally(() => {
+          maintenanceRunning = false;
+        });
+      }
+      return { ran: 0, results: [] };
+    }
 
     running = true;
     lastTickAt = new Date().toISOString();
@@ -176,6 +194,14 @@ export function createSchedulerManager(store: VesperaStore, worker: PublishWorke
         console.log(
           `[scheduler] tick dryRun=${Boolean(opts.dryRun)} ran=${results.length} dueRemaining=${store.countDueQueuedJobs()}`,
         );
+      }
+      if (!opts.forceRun && !opts.dryRun && results.length === 0 && store.countDueQueuedJobs() === 0) {
+        if (idleMaintenanceFn && !maintenanceRunning && Date.now() - bootedAt > 120_000) {
+          maintenanceRunning = true;
+          void idleMaintenanceFn().finally(() => {
+            maintenanceRunning = false;
+          });
+        }
       }
       return { ran: results.length, results };
     } catch (err) {
@@ -193,6 +219,9 @@ export function createSchedulerManager(store: VesperaStore, worker: PublishWorke
       store.setSetting("auto_scheduler_enabled", enabled ? "true" : "false");
       console.log(`[scheduler] Auto-Post ${enabled ? "ENABLED" : "PAUSED"}`);
       return buildStatus();
+    },
+    setIdleMaintenance: (fn: () => Promise<void>) => {
+      idleMaintenanceFn = fn;
     },
     tick,
     start: (intervalMs = 60_000) => {
@@ -238,6 +267,113 @@ export function createVesperaServer(deps: ServerDependencies): Server {
   const webDistDir = join(config.rootDir, "dist", "web");
   const activeConnectWatchers = new Map<string, NodeJS.Timeout>();
   const runtimeMode = process.env.VESPERA_DOCKER ? "docker" : "local";
+
+  async function verifyAllEnabledSessions(opts: { source: "manual" | "watchdog" }): Promise<{
+    results: SessionCheckResult[];
+    checked: number;
+    signedIn: number;
+    degraded: number;
+    summary: string;
+  }> {
+    const channels = store.listChannels();
+    const results: SessionCheckResult[] = [];
+    let degraded = 0;
+
+    for (const channel of channels) {
+      const activeSession = liveBrowser.getSession();
+      if (activeSession?.active && activeSession.channelId === channel.id) continue;
+
+      const enabledConns = channel.connections.filter(c => c.enabled);
+      if (enabledConns.length === 0) continue;
+
+      const prevStatusByPlat = new Map(enabledConns.map(c => [c.platform, c.sessionStatus]));
+      const channelResults: SessionCheckResult[] = [];
+      const browserConns = [];
+
+      for (const conn of enabledConns) {
+        if (isSupportedOAuthPlatform(conn.platform) && store.getOAuthToken(channel.id, conn.platform)) {
+          channelResults.push(await verifyOAuthSession(store, channel.id, conn.platform, conn.handle));
+        } else {
+          browserConns.push(conn);
+        }
+      }
+
+      if (browserConns.length > 0) {
+        try {
+          const browserRes = await edgeAdapter.checkSessions({ ...channel, connections: browserConns }, { headless: true });
+          channelResults.push(...browserRes);
+        } catch (err) {
+          console.warn(`[watchdog] skipped ${channel.id}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      for (const r of channelResults) {
+        store.saveSessionCheck(r);
+        results.push(r);
+        const prev = prevStatusByPlat.get(r.platform);
+        if (r.status !== "signed_in") {
+          degraded += 1;
+          if (prev === "signed_in" || opts.source === "watchdog") {
+            const eventName = r.status === "challenge" ? "session.challenge" : "session.expired";
+            await dispatchWebhookEvent(store, eventName, {
+              channelId: channel.id,
+              platform: r.platform,
+              handle: r.expectedHandle,
+              message: formatFriendlyError(r.note) || `${r.platform} session requires sign-in (${r.status}).`,
+            }).catch(() => {});
+          }
+        }
+      }
+    }
+
+    const signedIn = results.filter(r => r.status === "signed_in").length;
+    const summary = `${signedIn}/${results.length} signed in${degraded > 0 ? ` (${degraded} need login)` : ""}`;
+    store.updateAutomationSettings({
+      sessionWatchdogLastAt: new Date().toISOString(),
+      sessionWatchdogLastSummary: summary,
+    });
+    return { results, checked: results.length, signedIn, degraded, summary };
+  }
+
+  async function runIdleMaintenance(): Promise<void> {
+    if (liveBrowser.getSession()?.active) return;
+    const settings = store.getAutomationSettings();
+    const nowMs = Date.now();
+
+    // 1. RSS auto-poll
+    if (settings.rssAutoSyncEnabled) {
+      const feeds = store.listRssFeeds().filter(f => f.enabled);
+      const lastMs = settings.rssAutoSyncLastAt ? Date.parse(settings.rssAutoSyncLastAt) : 0;
+      if (feeds.length > 0 && nowMs - lastMs >= settings.rssAutoSyncMinutes * 60_000) {
+        for (const feed of feeds) {
+          await syncRssFeed(store, feed).catch(() => {});
+        }
+        store.updateAutomationSettings({ rssAutoSyncLastAt: new Date().toISOString() });
+      }
+    }
+
+    // 2. Session health watchdog (skips during local unit test runs with 0 connections)
+    if (settings.sessionWatchdogEnabled) {
+      const enabledCount = store.listChannels().reduce((acc, c) => acc + c.connections.filter(x => x.enabled).length, 0);
+      const lastWatchdogMs = settings.sessionWatchdogLastAt ? Date.parse(settings.sessionWatchdogLastAt) : 0;
+      if (enabledCount > 0 && nowMs - lastWatchdogMs >= settings.sessionWatchdogHours * 3_600_000) {
+        const outcome = await verifyAllEnabledSessions({ source: "watchdog" });
+        console.log(`[watchdog] ${outcome.summary}`);
+      }
+    }
+
+    // 3. Scheduled analytics auto-sync
+    if (settings.analyticsAutoSyncEnabled) {
+      const enabledCount = store.listChannels().reduce((acc, c) => acc + c.connections.filter(x => x.enabled).length, 0);
+      const lastAnalyticsMs = settings.analyticsAutoSyncLastAt ? Date.parse(settings.analyticsAutoSyncLastAt) : 0;
+      if (enabledCount > 0 && nowMs - lastAnalyticsMs >= settings.analyticsAutoSyncHours * 3_600_000) {
+        await collectChannelAnalytics(store, {}).catch(() => {});
+        store.updateAutomationSettings({ analyticsAutoSyncLastAt: new Date().toISOString() });
+      }
+    }
+  }
+
+  scheduler.setIdleMaintenance?.(runIdleMaintenance);
 
   function assertNoLiveBrowserCollision(channelId?: string): void {
     const active = liveBrowser.getSession();
@@ -350,6 +486,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
             session: liveBrowser.getSession(),
           },
           scheduler: scheduler.status(),
+          automationSettings: store.getAutomationSettings(),
           summary: store.statusSummary(),
         });
         res.writeHead(200, {
@@ -373,6 +510,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           },
           oauthConnections: store.listOAuthConnections(),
           scheduler: scheduler.status(),
+          automationSettings: store.getAutomationSettings(),
           summary: store.statusSummary(),
           platforms: store.listAllPlatforms(),
           groups: store.listGroups(),
@@ -386,6 +524,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           apiKeys: store.listApiKeys().map(({ keyHash: _ignored, ...rest }) => rest),
           analytics: {
             snapshots: store.listLatestChannelSnapshots(),
+            history: store.listChannelSnapshotHistory(),
             intelligence: buildVideoIntelligence(store),
           },
         });
@@ -713,6 +852,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
             for (const r of results) {
               store.saveSessionCheck(r);
               if (r.status === "signed_in") {
+                store.setConnectionAuthMethod(ch.id, r.platform, "live_browser");
                 const conn = ch.connections.find(c => c.platform === r.platform);
                 if (conn && !conn.enabled) {
                   store.updateConnectionFields(ch.id, conn.id, { enabled: true });
@@ -743,7 +883,14 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         }
         assertNoLiveBrowserCollision(channel.id);
         const applied = await applyStorageStateToProfile(channel.profileDir, body);
+        store.setConnectionAuthMethod(channel.id, undefined, "cookie_sync");
         sendJson(res, 200, { ok: true, channelId: channel.id, ...applied });
+        return;
+      }
+
+      if (pathname === "/api/channels/check-all" && method === "POST") {
+        const outcome = await verifyAllEnabledSessions({ source: "manual" });
+        sendJson(res, 200, { ok: true, ...outcome });
         return;
       }
 
@@ -826,15 +973,27 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         const videoId = body.videoId ? String(body.videoId) : `post-${Date.now()}`;
         const targetDate = String(body.targetDate ?? new Date().toISOString().slice(0, 10));
         const publishAt = String(body.publishAt ?? `${targetDate}T10:00:00`);
+        const platformOverrides =
+          typeof body.platformOverrides === "object" && body.platformOverrides !== null
+            ? (body.platformOverrides as Record<string, { title?: string; copy?: string; hashtags?: string[] }>)
+            : undefined;
         const createdJobs = [];
 
         for (const platform of platforms) {
+          const override = platformOverrides?.[platform];
+          const resolvedTitle = override?.title?.trim() || String(body.title ?? "Untitled Post");
+          const resolvedCopy = override?.copy?.trim();
+          const resolvedHashtags = Array.isArray(override?.hashtags)
+            ? override.hashtags.map(String)
+            : Array.isArray(body.hashtags)
+              ? body.hashtags.map(String)
+              : undefined;
           const resJob = store.enqueueJob({
             idempotencyKey: body.idempotencyKey ? `${body.idempotencyKey}:${platform}` : undefined,
             channelId,
             videoId,
             episode: body.episode ? String(body.episode) : targetDate,
-            title: String(body.title ?? "Untitled Post"),
+            title: resolvedTitle,
             platform,
             targetDate,
             publishAt,
@@ -846,11 +1005,11 @@ export function createVesperaServer(deps: ServerDependencies): Server {
             coverSha256: body.coverSha256 ? String(body.coverSha256) : undefined,
             status: body.status ? (String(body.status) as JobStatus) : "queued",
             payload: {
-              title: String(body.title ?? "Untitled Post"),
-              description: body.description ? String(body.description) : undefined,
-              caption: body.caption ? String(body.caption) : undefined,
-              postText: body.postText ? String(body.postText) : undefined,
-              hashtags: Array.isArray(body.hashtags) ? body.hashtags.map(String) : undefined,
+              title: resolvedTitle,
+              description: resolvedCopy ?? (body.description ? String(body.description) : undefined),
+              caption: resolvedCopy ?? (body.caption ? String(body.caption) : undefined),
+              postText: resolvedCopy ? resolvedCopy.slice(0, 280) : body.postText ? String(body.postText) : undefined,
+              hashtags: resolvedHashtags,
               tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
               category: body.category ? String(body.category) : undefined,
               videoLanguage: body.videoLanguage ? String(body.videoLanguage) : undefined,
@@ -869,6 +1028,42 @@ export function createVesperaServer(deps: ServerDependencies): Server {
 
         await dispatchWebhookEvent(store, "job.created", { count: createdJobs.length, channelId, platforms }).catch(() => {});
         sendJson(res, 201, { ok: true, jobs: createdJobs });
+        return;
+      }
+
+      if (pathname === "/api/jobs/bulk" && method === "POST") {
+        const body = await readBodyJson<{
+          action?: "retry" | "cancel" | "delete" | "reschedule";
+          jobIds?: string[];
+          filterStatus?: JobStatus;
+          channelId?: string;
+          targetDate?: string;
+          publishAt?: string;
+        }>(req);
+        const action = body.action;
+        const jobIds = Array.isArray(body.jobIds) ? body.jobIds.map(String) : [];
+        let affected = 0;
+
+        if (action === "retry") {
+          affected = store.bulkRetryJobs(jobIds.length > 0 ? jobIds : undefined, {
+            channelId: body.channelId,
+            status: body.filterStatus,
+          });
+        } else if (action === "cancel") {
+          affected = store.bulkCancelJobs(jobIds);
+        } else if (action === "delete") {
+          affected = store.bulkDeleteJobs(jobIds);
+        } else if (action === "reschedule") {
+          if (!body.targetDate || !body.publishAt) {
+            sendJson(res, 400, { ok: false, error: "targetDate and publishAt are required for bulk reschedule." });
+            return;
+          }
+          affected = store.bulkRescheduleJobs(jobIds, body.targetDate, body.publishAt);
+        } else {
+          sendJson(res, 400, { ok: false, error: "Unsupported bulk action." });
+          return;
+        }
+        sendJson(res, 200, { ok: true, action, affected });
         return;
       }
 
@@ -891,6 +1086,9 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           targetDate: body.targetDate !== undefined ? String(body.targetDate) : undefined,
           publishAt: body.publishAt !== undefined ? String(body.publishAt) : undefined,
           publishNowIfPastSlot: body.publishNowIfPastSlot !== undefined ? Boolean(body.publishNowIfPastSlot) : undefined,
+          lastError: body.lastError === null ? null : undefined,
+          nextRetryAt: body.nextRetryAt === null ? null : undefined,
+          attemptsCount: typeof body.attemptsCount === "number" ? body.attemptsCount : undefined,
           payload: typeof body.payload === "object" && body.payload !== null ? (body.payload as Record<string, unknown>) : undefined,
         });
         sendJson(res, updated ? 200 : 404, { ok: Boolean(updated), job: updated });
@@ -1085,9 +1283,34 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         return;
       }
 
+      const hookTestMatch = /^\/api\/webhooks\/([a-zA-Z0-9_-]+)\/test$/.exec(pathname);
+      if (hookTestMatch && method === "POST") {
+        const outcome = await sendTestWebhook(store, hookTestMatch[1]);
+        sendJson(res, 200, outcome);
+        return;
+      }
+
       const hookDelMatch = /^\/api\/webhooks\/([a-zA-Z0-9_-]+)$/.exec(pathname);
       if (hookDelMatch && method === "DELETE") {
         sendJson(res, 200, { ok: store.deleteWebhook(hookDelMatch[1]) });
+        return;
+      }
+
+      if (pathname === "/api/automation-settings" && method === "GET") {
+        sendJson(res, 200, { ok: true, settings: store.getAutomationSettings() });
+        return;
+      }
+
+      if (pathname === "/api/automation-settings" && method === "PATCH") {
+        const body = await readBodyJson<Partial<AutomationSettings>>(req);
+        const settings = store.updateAutomationSettings(body);
+        sendJson(res, 200, { ok: true, settings });
+        return;
+      }
+
+      if (pathname === "/api/watchdog/run" && method === "POST") {
+        const outcome = await verifyAllEnabledSessions({ source: "watchdog" });
+        sendJson(res, 200, { ok: true, ...outcome, settings: store.getAutomationSettings() });
         return;
       }
 

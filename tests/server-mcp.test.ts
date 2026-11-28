@@ -159,6 +159,82 @@ test("HTTP server and MCP tools manage platforms, jobs, range media streaming, a
       result: { tools: Array<{ name: string }> };
     };
     assert.ok(mcpTools.result.tools.some(t => t.name === "vespera_video_intelligence"));
+
+    // Verify new v1.2.0 endpoints: automation-settings, bulk jobs, and truthful worker failure sync
+    const autoSettings = await fetch(`${base}/api/automation-settings`).then(
+      r => r.json() as Promise<{ ok: boolean; settings: { sessionWatchdogEnabled: boolean; sessionWatchdogHours: number } }>,
+    );
+    assert.equal(autoSettings.ok, true);
+    assert.equal(autoSettings.settings.sessionWatchdogEnabled, true);
+
+    const updatedSettings = await fetch(`${base}/api/automation-settings`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionWatchdogHours: 8, rssAutoSyncMinutes: 45 }),
+    }).then(r => r.json() as Promise<{ ok: boolean; settings: { sessionWatchdogHours: number; rssAutoSyncMinutes: number } }>);
+    assert.equal(updatedSettings.settings.sessionWatchdogHours, 8);
+    assert.equal(updatedSettings.settings.rssAutoSyncMinutes, 45);
+
+    store.updateJob(jobRes.job.id, { status: "failed", lastError: "transient test error" });
+    const bulkRes = await fetch(`${base}/api/jobs/bulk`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "retry", jobIds: [jobRes.job.id] }),
+    }).then(r => r.json() as Promise<{ ok: boolean; affected: number }>);
+    assert.equal(bulkRes.ok, true);
+    assert.equal(bulkRes.affected, 1);
+    assert.equal(store.getJob(jobRes.job.id)?.status, "queued");
+
+    // Verify worker truthful session demotion & auto-retry scheduling
+    store.saveSessionCheck({
+      channelId: ch.id,
+      platform: "discord",
+      status: "signed_in",
+      expectedHandle: "studio-one",
+      checkedAt: new Date().toISOString(),
+    });
+    const fakeEdge = {
+      execute: async () => ({ status: "needs_login" as const, message: "Redirected to youtube sign-in URL" }),
+    } as unknown as EdgeStudioAdapter;
+    const retryWorker = new PublishWorker(store, fakeEdge, new YouTubeApiAdapter(), new WebhookAdapter());
+    const ytConn = store.upsertConnection({ channelId: ch.id, platform: "youtube", handle: "@studio", enabled: true });
+    store.saveSessionCheck({
+      channelId: ch.id,
+      platform: "youtube",
+      status: "signed_in",
+      expectedHandle: "@studio",
+      checkedAt: new Date().toISOString(),
+    });
+    const ytJob = store.enqueueJob({
+      channelId: ch.id,
+      title: "Test YT Auth Sync",
+      platform: "youtube",
+      targetDate: "2026-11-24",
+      publishAt: "2026-11-24T10:00:00",
+    }).job;
+    await retryWorker.runSingleJob(ytJob);
+    assert.equal(store.getJob(ytJob.id)?.status, "needs_login");
+    assert.equal(
+      store.getChannel(ch.id)?.connections.find(c => c.id === ytConn.id)?.sessionStatus,
+      "logged_out",
+    );
+
+    const transientEdge = {
+      execute: async () => ({ status: "failed" as const, message: "locator.waitFor: Timeout 10000ms exceeded" }),
+    } as unknown as EdgeStudioAdapter;
+    const transientWorker = new PublishWorker(store, transientEdge, new YouTubeApiAdapter(), new WebhookAdapter());
+    const retryJob = store.enqueueJob({
+      channelId: ch.id,
+      title: "Test Auto Retry",
+      platform: "youtube",
+      targetDate: "2026-11-25",
+      publishAt: "2026-11-25T10:00:00",
+    }).job;
+    await transientWorker.runSingleJob(retryJob);
+    const afterRetry = store.getJob(retryJob.id)!;
+    assert.equal(afterRetry.status, "queued");
+    assert.equal(afterRetry.attemptsCount, 1);
+    assert.ok(afterRetry.nextRetryAt && Date.parse(afterRetry.nextRetryAt) > Date.now());
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     store.close();

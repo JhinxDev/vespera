@@ -45,6 +45,21 @@ export interface GroupConfig {
   color: string;
 }
 
+export type AuthMethod = "live_browser" | "oauth" | "cookie_sync" | "unknown";
+
+export interface AutomationSettings {
+  sessionWatchdogEnabled: boolean;
+  sessionWatchdogHours: number;
+  sessionWatchdogLastAt?: string;
+  sessionWatchdogLastSummary?: string;
+  analyticsAutoSyncEnabled: boolean;
+  analyticsAutoSyncHours: number;
+  analyticsAutoSyncLastAt?: string;
+  rssAutoSyncEnabled: boolean;
+  rssAutoSyncMinutes: number;
+  rssAutoSyncLastAt?: string;
+}
+
 export interface ChannelConnection {
   id: string;
   channelId: string;
@@ -57,6 +72,7 @@ export interface ChannelConnection {
   customAnalyticsUrl?: string;
   webhookUrl?: string;
   sessionStatus: SessionState;
+  authMethod?: AuthMethod;
   observedHandle?: string;
   lastCheckedAt?: string;
   evidenceFile?: string;
@@ -95,6 +111,7 @@ export interface PublishJob {
   remoteId?: string;
   remoteUrl?: string;
   lastError?: string;
+  nextRetryAt?: string;
   evidencePaths: string[];
   attemptsCount: number;
   payload: {
@@ -296,6 +313,7 @@ export interface BootstrapPayload {
     session: LiveBrowserSession | null;
   };
   scheduler?: SchedulerStatus;
+  automationSettings?: AutomationSettings;
   summary: {
     channels: number;
     connections: number;
@@ -315,6 +333,7 @@ export interface BootstrapPayload {
   apiKeys: ApiKeyRecord[];
   analytics: {
     snapshots: ChannelAnalyticsSnapshot[];
+    history?: ChannelAnalyticsSnapshot[];
     intelligence: VideoIntelligenceReport;
   };
 }

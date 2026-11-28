@@ -113,6 +113,70 @@ export async function syncRssFeed(
   }
 }
 
+export function isDiscordWebhookUrl(url: string): boolean {
+  return /^https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/webhooks\//i.test(url.trim());
+}
+
+function getDiscordEmbedMeta(event: string): { title: string; color: number } {
+  switch (event) {
+    case "job.failed":
+      return { title: "Publish Job Failed", color: 0xf43f5e };
+    case "job.needs_login":
+    case "session.expired":
+      return { title: "Session Expired — Re-login Required", color: 0xf43f5e };
+    case "job.needs_human_action":
+    case "session.challenge":
+      return { title: "Verification / Action Required", color: 0xf59e0b };
+    case "job.retrying":
+      return { title: "Publish Auto-Retry Scheduled", color: 0xf59e0b };
+    case "job.published":
+      return { title: "Post Published Live", color: 0x10b981 };
+    case "job.scheduled":
+      return { title: "Post Scheduled", color: 0x38bdf8 };
+    case "webhook.test":
+      return { title: "Vespera Webhook Test", color: 0x7c3aed };
+    default:
+      return { title: `Vespera Event: ${event}`, color: 0x3b82f6 };
+  }
+}
+
+export function buildWebhookRequestBody(
+  targetUrl: string,
+  event: string,
+  payload: Record<string, unknown>,
+  timestamp = new Date().toISOString(),
+): string {
+  if (!isDiscordWebhookUrl(targetUrl)) {
+    return JSON.stringify({ event, timestamp, data: payload });
+  }
+  const meta = getDiscordEmbedMeta(event);
+  const fields: Array<{ name: string; value: string; inline?: boolean }> = [];
+  if (payload.channelId) fields.push({ name: "Workspace", value: String(payload.channelId), inline: true });
+  if (payload.platform) fields.push({ name: "Platform", value: String(payload.platform), inline: true });
+  if (payload.handle) fields.push({ name: "Account", value: String(payload.handle), inline: true });
+  if (payload.title) fields.push({ name: "Title", value: String(payload.title).slice(0, 256), inline: false });
+  if (payload.attempt && payload.maxAttempts) {
+    fields.push({ name: "Attempt", value: `${payload.attempt}/${payload.maxAttempts}`, inline: true });
+  }
+  if (payload.nextRetryAt) fields.push({ name: "Next Retry", value: String(payload.nextRetryAt), inline: true });
+  if (payload.remoteUrl) fields.push({ name: "Live URL", value: String(payload.remoteUrl), inline: false });
+
+  const description = payload.message ? String(payload.message).slice(0, 1500) : `Event \`${event}\` triggered.`;
+  return JSON.stringify({
+    username: "Vespera",
+    embeds: [
+      {
+        title: meta.title,
+        description,
+        color: meta.color,
+        fields,
+        timestamp,
+        footer: { text: "Vespera Creator Publishing" },
+      },
+    ],
+  });
+}
+
 export async function dispatchWebhookEvent(
   store: VesperaStore,
   event: string,
@@ -124,9 +188,9 @@ export async function dispatchWebhookEvent(
   let sent = 0;
 
   for (const hook of hooks) {
-    const body = JSON.stringify({ event, timestamp: new Date().toISOString(), data: payload });
-    const sig = signWebhookPayload(hook.secret, body);
     const deliveredAt = new Date().toISOString();
+    const body = buildWebhookRequestBody(hook.targetUrl, event, payload, deliveredAt);
+    const sig = signWebhookPayload(hook.secret, body);
     try {
       const res = await fetch(hook.targetUrl, {
         method: "POST",
@@ -159,6 +223,61 @@ export async function dispatchWebhookEvent(
     }
   }
   return sent;
+}
+
+export async function sendTestWebhook(
+  store: VesperaStore,
+  webhookId: string,
+): Promise<{ ok: boolean; status: number; body: string }> {
+  const hook = store.listWebhooks().find(w => w.id === webhookId);
+  if (!hook) {
+    throw new Error(`Webhook '${webhookId}' not found.`);
+  }
+  const deliveredAt = new Date().toISOString();
+  const body = buildWebhookRequestBody(
+    hook.targetUrl,
+    "webhook.test",
+    {
+      channelId: "vespera",
+      platform: "system",
+      title: `Test alert for ${hook.name}`,
+      message: "Vespera test notification succeeded. Session expiration and failure alerts are active.",
+    },
+    deliveredAt,
+  );
+  const sig = signWebhookPayload(hook.secret, body);
+  try {
+    const res = await fetch(hook.targetUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Vespera-Event": "webhook.test",
+        "X-Vespera-Signature": sig,
+      },
+      body,
+    });
+    const text = (await res.text().catch(() => "")).slice(0, 240);
+    store.recordWebhookDelivery({
+      webhookId: hook.id,
+      event: "webhook.test",
+      payloadJson: body,
+      responseStatus: res.status,
+      responseBody: text,
+      deliveredAt,
+    });
+    return { ok: res.ok, status: res.status, body: text };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    store.recordWebhookDelivery({
+      webhookId: hook.id,
+      event: "webhook.test",
+      payloadJson: body,
+      responseStatus: 0,
+      responseBody: msg,
+      deliveredAt,
+    });
+    return { ok: false, status: 0, body: msg };
+  }
 }
 
 export function applyChannelSignature(store: VesperaStore, job: PublishJob): PublishJob {

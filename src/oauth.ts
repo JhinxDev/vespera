@@ -229,6 +229,7 @@ export async function handleOAuthCallback(
   } else if (!conn.enabled) {
     store.updateConnectionFields(channel.id, conn.id, { enabled: true });
   }
+  store.setConnectionAuthMethod(channel.id, platform, "oauth");
 
   store.saveSessionCheck({
     channelId: channel.id,

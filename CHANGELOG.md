@@ -4,6 +4,13 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.2.0 - 2026-11-28
+
+- **Truthful session status & one-time Live Browser auth**: synchronize connection state (`signed_in`, `logged_out`, `challenge`) directly from publish worker and analytics outcomes, distinguish `Live Browser` vs `OAuth2` vs `Cookie Sync` auth provenance, and re-queue both `needs_login` and broken-session `failed` jobs automatically after verified sign-in.
+- **YouTube Studio self-healing & smart auto-retry**: detect YouTube Studio error screens (`Oops, something went wrong` / `unexpected problems`), auto-retry with reload before failing, and schedule automatic exponential backoff retries (`5m -> 15m -> 30m`, up to 3 attempts) for transient errors while pausing immediately on expired sessions or 2FA challenges.
+- **Proactive Session Watchdog & native Discord webhooks**: run configurable background Session Health Watchdog, Analytics snapshot auto-sync, and RSS auto-polling during idle scheduler ticks; auto-format Discord webhook alerts with color-coded embeds and a 1-click **Send Test** endpoint.
+- **Full frontend UX overhaul**: global Needs Attention banner and live sidebar badges, Today-anchored Overview & Calendar views, Queue multi-select bulk actions (`Retry`, `Reschedule`, `Cancel`, `Delete`) and plain-English error summaries, drag-and-drop Composer with upload progress, per-platform copy tabs, character counters, Posting Set next-slot picker, and SVG Analytics growth trend chart.
+
 ## 1.1.0 - 2026-11-26
 
 - **On-demand Live Browser (noVNC)**: launch an isolated `Xvfb` + `openbox` + `x11vnc` + `websockify` session inside the container with 15-minute auto-stop and clean Chromium cookie flush on exit.

@@ -2,6 +2,7 @@ import type { Page } from "playwright";
 import {
   clearProfileSessionRestore,
   detectAuthOrChallengeSnapshot,
+  formatFriendlyError,
   launchChannelEdge,
   normalizeHandle,
   withChannelProfileLock,
@@ -39,6 +40,17 @@ async function scrapeYouTubeAnalytics(
   const bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 10_000);
   const auth = detectAuthOrChallengeSnapshot(page.url(), bodyText, "youtube");
   if (auth.status !== "signed_in") {
+    if (auth.status === "logged_out" || auth.status === "challenge") {
+      store.saveSessionCheck({
+        channelId: channel.id,
+        platform: "youtube",
+        status: auth.status,
+        expectedHandle: conn.handle,
+        checkedAt: capturedAt,
+        url: page.url(),
+        note: formatFriendlyError(auth.reason),
+      });
+    }
     return {
       snapshot: store.recordChannelSnapshot({
         channelId: channel.id,
@@ -50,6 +62,7 @@ async function scrapeYouTubeAnalytics(
       videosUpserted: 0,
     };
   }
+  store.touchConnectionVerified(channel.id, "youtube", capturedAt);
 
   const subMatch = /current subscribers[\s\S]{0,60}?([0-9][0-9,.KMB]*)/i.exec(bodyText)
     ?? /([0-9][0-9,.KMB]*)\s+subscribers/i.exec(bodyText);
@@ -146,6 +159,17 @@ async function scrapeTikTokAnalytics(
   const bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 10_000);
   const auth = detectAuthOrChallengeSnapshot(page.url(), bodyText, "tiktok");
   if (auth.status !== "signed_in") {
+    if (auth.status === "logged_out" || auth.status === "challenge") {
+      store.saveSessionCheck({
+        channelId: channel.id,
+        platform: "tiktok",
+        status: auth.status,
+        expectedHandle: conn.handle,
+        checkedAt: capturedAt,
+        url: page.url(),
+        note: formatFriendlyError(auth.reason),
+      });
+    }
     return {
       snapshot: store.recordChannelSnapshot({
         channelId: channel.id,
@@ -157,6 +181,7 @@ async function scrapeTikTokAnalytics(
       videosUpserted: 0,
     };
   }
+  store.touchConnectionVerified(channel.id, "tiktok", capturedAt);
 
   const scrapedRows = await page.evaluate(() => {
     const out: Array<{ id: string; title: string; views: string; likes: string; comments: string; url?: string }> = [];
@@ -273,6 +298,17 @@ async function scrapeProfileSummary(
   const bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 8000);
   const auth = detectAuthOrChallengeSnapshot(page.url(), bodyText, conn.platform);
   if (auth.status !== "signed_in") {
+    if (auth.status === "logged_out" || auth.status === "challenge") {
+      store.saveSessionCheck({
+        channelId: channel.id,
+        platform: conn.platform,
+        status: auth.status,
+        expectedHandle: conn.handle,
+        checkedAt: capturedAt,
+        url: page.url(),
+        note: formatFriendlyError(auth.reason),
+      });
+    }
     return {
       snapshot: store.recordChannelSnapshot({
         channelId: channel.id,
@@ -284,6 +320,7 @@ async function scrapeProfileSummary(
       videosUpserted: 0,
     };
   }
+  store.touchConnectionVerified(channel.id, conn.platform, capturedAt);
 
   const followersMatch = /([0-9][0-9,.KMB]*)\s+followers?/i.exec(bodyText);
   const postsMatch = /([0-9][0-9,.KMB]*)\s+posts?/i.exec(bodyText);
