@@ -56,6 +56,29 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
 
   const maxViews = Math.max(1, ...report.platformBreakdown.map(p => p.views));
 
+  const trendSeries = useMemo(() => {
+    const history = data.analytics.history ?? [];
+    const scoped = history.filter(s => activeChannelId === "all" || s.channelId === activeChannelId);
+    const byDayAndAccount = new Map<string, { day: string; views: number; followers: number }>();
+    for (const snap of scoped) {
+      const day = snap.capturedAt.slice(0, 10);
+      const accountKey = `${day}:${snap.channelId}:${snap.platform}`;
+      byDayAndAccount.set(accountKey, {
+        day,
+        views: snap.totalViews ?? 0,
+        followers: snap.followers ?? 0,
+      });
+    }
+    const byDay = new Map<string, { day: string; views: number; followers: number }>();
+    for (const item of byDayAndAccount.values()) {
+      const existing = byDay.get(item.day) ?? { day: item.day, views: 0, followers: 0 };
+      existing.views += item.views;
+      existing.followers += item.followers;
+      byDay.set(item.day, existing);
+    }
+    return Array.from(byDay.values()).sort((a, b) => a.day.localeCompare(b.day)).slice(-14);
+  }, [data.analytics.history, activeChannelId]);
+
   async function handleSyncAnalytics() {
     setSyncing(true);
     try {
@@ -98,7 +121,12 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
             ))}
           </select>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {data.automationSettings?.analyticsAutoSyncEnabled && (
+            <span className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px] text-[var(--text-muted)] font-mono-num">
+              Auto-sync: Every {data.automationSettings.analyticsAutoSyncHours}h
+            </span>
+          )}
           <button
             type="button"
             onClick={handleCopyBrief}
@@ -137,6 +165,66 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
           <div className="mt-1 text-2xl font-semibold tabular-nums text-sky-400">{report.summary.trackedVideos}</div>
         </div>
       </div>
+
+      {trendSeries.length >= 2 && (
+        <div className="vsp-card rounded-xl p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-sm font-semibold">
+              <TrendingUp className="h-4 w-4 text-[var(--accent-primary)]" />
+              Channel Growth Trend ({trendSeries.length} snapshots)
+            </h3>
+            <div className="flex items-center gap-3 text-[11px] font-mono-num text-[var(--text-secondary)]">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-[#3b82f6]" />
+                Views ({trendSeries[trendSeries.length - 1].views.toLocaleString()})
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-[#10b981]" />
+                Followers ({trendSeries[trendSeries.length - 1].followers.toLocaleString()})
+              </span>
+            </div>
+          </div>
+          {(() => {
+            const w = 720;
+            const h = 150;
+            const padX = 28;
+            const padY = 18;
+            const maxV = Math.max(1, ...trendSeries.map(d => d.views));
+            const maxF = Math.max(1, ...trendSeries.map(d => d.followers));
+            const xAt = (idx: number) =>
+              trendSeries.length <= 1 ? w / 2 : padX + (idx / (trendSeries.length - 1)) * (w - padX * 2);
+            const yView = (v: number) => h - padY - (v / maxV) * (h - padY * 2);
+            const yFol = (f: number) => h - padY - (f / maxF) * (h - padY * 2);
+            const viewPts = trendSeries.map((d, i) => `${xAt(i)},${yView(d.views)}`).join(" ");
+            const folPts = trendSeries.map((d, i) => `${xAt(i)},${yFol(d.followers)}`).join(" ");
+            return (
+              <div className="space-y-1.5">
+                <svg viewBox={`0 0 ${w} ${h}`} className="h-36 w-full overflow-visible" role="img" aria-label="Channel views and followers growth trend">
+                  <line x1={padX} y1={h - padY} x2={w - padX} y2={h - padY} stroke="currentColor" strokeOpacity="0.12" />
+                  <line x1={padX} y1={padY} x2={w - padX} y2={padY} stroke="currentColor" strokeOpacity="0.07" strokeDasharray="3 3" />
+                  <polyline fill="none" stroke="#3b82f6" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" points={viewPts} />
+                  <polyline fill="none" stroke="#10b981" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" strokeDasharray="4 3" points={folPts} />
+                  {trendSeries.map((d, i) => (
+                    <g key={d.day}>
+                      <circle cx={xAt(i)} cy={yView(d.views)} r="3.5" fill="#3b82f6">
+                        <title>{`${d.day}: ${d.views.toLocaleString()} views`}</title>
+                      </circle>
+                      <circle cx={xAt(i)} cy={yFol(d.followers)} r="3" fill="#10b981">
+                        <title>{`${d.day}: ${d.followers.toLocaleString()} followers`}</title>
+                      </circle>
+                    </g>
+                  ))}
+                </svg>
+                <div className="flex justify-between px-2 font-mono-num text-[10px] text-[var(--text-muted)]">
+                  <span>{trendSeries[0]?.day}</span>
+                  {trendSeries.length > 2 && <span>{trendSeries[Math.floor(trendSeries.length / 2)]?.day}</span>}
+                  <span>{trendSeries[trendSeries.length - 1]?.day}</span>
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         <div className="vsp-card rounded-xl p-4 lg:col-span-2">

@@ -54,7 +54,7 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
     return Number.isFinite(diffDays) ? Math.max(0, Math.floor(diffDays / 7)) : 0;
   }, [todayIso, earliestDate]);
 
-  const [weekOffset, setWeekOffset] = useState(0);
+  const [weekOffset, setWeekOffset] = useState(() => todayWeekOffset);
   const weekStart = addDaysIso(earliestDate, weekOffset * 7);
   const weekDates = useMemo(() => Array.from({ length: 7 }, (_, i) => addDaysIso(weekStart, i)), [weekStart]);
 
@@ -263,6 +263,9 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
           {weekDates.map(date => {
             const { dow, label } = formatDayHeading(date);
             const dayEpisodes = episodesByDate.get(date) ?? [];
+            const dayIssues = dayEpisodes.filter(ep =>
+              ep.jobs.some(j => j.status === "failed" || j.status === "needs_login" || j.status === "needs_human_action"),
+            ).length;
             const isToday = date === todayIso;
             return (
               <section key={date} className={`vsp-card flex flex-col p-4 ${isToday ? "border-[var(--accent-primary)]/50" : ""}`}>
@@ -273,10 +276,15 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                     }`}>
                       {dow}
                     </span>
-                    <div>
+                    <div className="flex items-center gap-2">
                       <h3 className="text-sm font-semibold text-[var(--text-primary)] tabular-nums">
                         {label}{isToday ? " · Today" : ""}
                       </h3>
+                      {dayIssues > 0 && (
+                        <span className="rounded-full border border-rose-500/35 bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-rose-400">
+                          {dayIssues} issue
+                        </span>
+                      )}
                     </div>
                   </div>
                   <button

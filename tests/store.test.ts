@@ -214,6 +214,57 @@ test("listRunnableJobs dispatches just-in-time across all platforms, recovers ru
     assert.equal(store.getJob(ytJob.id)?.status, "queued");
     assert.equal(store.getJob(ytJob.id)?.lastError, undefined);
     assert.equal(store.getJob(igJob.id)?.status, "needs_login");
+
+    // Broken-session failed jobs are also re-queued upon verified sign-in, while permanent failures stay failed
+    const brokenFailed = dueNow.find(j => j.platform === "x")!;
+    store.updateJob(brokenFailed.id, {
+      status: "failed",
+      lastError: "YouTube Studio reported 'Oops, something went wrong'",
+      attemptsCount: 2,
+    });
+    store.saveSessionCheck({
+      channelId: "creator-a",
+      platform: "x",
+      status: "signed_in",
+      expectedHandle: "@creator_x",
+      checkedAt: new Date().toISOString(),
+    });
+    assert.equal(store.getJob(brokenFailed.id)?.status, "queued");
+    assert.equal(store.getJob(brokenFailed.id)?.attemptsCount, 0);
+
+    // listRunnableJobs respects future nextRetryAt backoff
+    store.updateJob(brokenFailed.id, {
+      status: "queued",
+      nextRetryAt: "2026-11-26T10:15:00-05:00",
+    });
+    assert.equal(
+      store.listRunnableJobs("2026-11-26T10:05:00-05:00").some(j => j.id === brokenFailed.id),
+      false,
+    );
+    assert.equal(
+      store.listRunnableJobs("2026-11-26T10:16:00-05:00").some(j => j.id === brokenFailed.id),
+      true,
+    );
+
+    // Automation settings & bulk job operations
+    const settings = store.updateAutomationSettings({
+      sessionWatchdogEnabled: false,
+      sessionWatchdogHours: 6,
+      analyticsAutoSyncHours: 12,
+      rssAutoSyncMinutes: 30,
+    });
+    assert.equal(settings.sessionWatchdogEnabled, false);
+    assert.equal(settings.sessionWatchdogHours, 6);
+    assert.equal(settings.analyticsAutoSyncHours, 12);
+    assert.equal(settings.rssAutoSyncMinutes, 30);
+
+    store.updateJob(igJob.id, { status: "failed", lastError: "transient error" });
+    assert.equal(store.bulkRetryJobs([igJob.id]), 1);
+    assert.equal(store.getJob(igJob.id)?.status, "queued");
+    assert.equal(store.bulkRescheduleJobs([igJob.id], "2026-11-28", "2026-11-28T10:00:00-05:00"), 1);
+    assert.equal(store.getJob(igJob.id)?.targetDate, "2026-11-28");
+    assert.equal(store.bulkCancelJobs([igJob.id]), 1);
+    assert.equal(store.getJob(igJob.id)?.status, "cancelled");
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

@@ -295,6 +295,68 @@ export function App() {
     }).length;
   }, [data]);
 
+  const attentionJobs = useMemo(() => {
+    if (!data) return [];
+    return data.jobs.filter(j => j.status === "failed" || j.status === "needs_login" || j.status === "needs_human_action");
+  }, [data]);
+
+  const brokenConnections = useMemo(() => {
+    if (!data) return [];
+    return data.channels.flatMap(ch =>
+      ch.connections
+        .filter(c => c.enabled && c.sessionStatus !== "signed_in")
+        .map(c => ({ channel: ch, conn: c })),
+    );
+  }, [data]);
+
+  const failedOnlyCount = useMemo(
+    () => attentionJobs.filter(j => j.status === "failed").length,
+    [attentionJobs],
+  );
+
+  const firstLoginIssue = useMemo(() => {
+    const broken = brokenConnections[0];
+    if (broken) return { channelId: broken.channel.id, platform: broken.conn.platform, channelName: broken.channel.name };
+    const loginJob = attentionJobs.find(j => j.status === "needs_login" || j.status === "needs_human_action");
+    if (loginJob) return { channelId: loginJob.channelId, platform: loginJob.platform, channelName: loginJob.channelId };
+    return null;
+  }, [brokenConnections, attentionJobs]);
+
+  async function handleFixFirstLogin() {
+    if (!firstLoginIssue) return;
+    setSchedulerBusy(true);
+    try {
+      const res = await api.post<{ ok: boolean; session?: LiveBrowserSession }>("/api/live-browser/start", {
+        channelId: firstLoginIssue.channelId,
+        platform: firstLoginIssue.platform,
+      });
+      if (res.session) {
+        setLiveSession(res.session);
+      }
+      await loadData(false);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setSchedulerBusy(false);
+    }
+  }
+
+  async function handleRetryAllFailed() {
+    setSchedulerBusy(true);
+    try {
+      const res = await api.post<{ ok: boolean; affected: number }>("/api/jobs/bulk", {
+        action: "retry",
+        filterStatus: "failed",
+      });
+      await loadData(false);
+      pushToast("success", `Re-queued ${res.affected} failed job(s) for dispatch.`);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setSchedulerBusy(false);
+    }
+  }
+
   async function handleToggleAutoPost() {
     if (!data?.scheduler) return;
     setSchedulerBusy(true);
@@ -442,6 +504,12 @@ export function App() {
                 {sectionItems.map(item => {
                   const Icon = item.icon;
                   const active = view === item.id;
+                  const badgeCount =
+                    item.id === "queue"
+                      ? attentionJobs.length
+                      : item.id === "channels"
+                        ? brokenConnections.length
+                        : 0;
                   return (
                     <button
                       key={item.id}
@@ -460,7 +528,12 @@ export function App() {
                         <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r bg-[var(--accent-primary)]" />
                       )}
                       <Icon className="h-4 w-4 shrink-0" />
-                      {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                      {!sidebarCollapsed && <span className="truncate flex-1 text-left">{item.label}</span>}
+                      {!sidebarCollapsed && badgeCount > 0 && (
+                        <span className="rounded-full bg-rose-500/20 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-rose-400">
+                          {badgeCount}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -485,7 +558,7 @@ export function App() {
                 <span className="h-2 w-2 rounded-full bg-emerald-400" />
                 {data?.mode === "docker" ? "Docker Node" : "Local Node"}
               </span>
-              <span className="font-mono-num">v{data?.version ?? "1.1.0"}</span>
+              <span className="font-mono-num">v{data?.version ?? "1.2.0"}</span>
             </div>
           )}
         </div>
@@ -672,6 +745,60 @@ export function App() {
             </div>
           )}
 
+          {data && (attentionJobs.length > 0 || brokenConnections.length > 0) && (
+            <div className="mb-4 vsp-card flex flex-wrap items-center justify-between gap-3 border border-rose-500/35 bg-rose-500/8 px-4 py-3 text-xs">
+              <div className="flex items-center gap-2.5 text-rose-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+                <span>
+                  {attentionJobs.length > 0 && (
+                    <>
+                      <strong className="font-mono-num">{attentionJobs.length}</strong> queue job(s) need attention
+                      {brokenConnections.length > 0 ? " · " : ""}
+                    </>
+                  )}
+                  {brokenConnections.length > 0 && (
+                    <>
+                      <strong className="font-mono-num">{brokenConnections.length}</strong> enabled connection(s) need sign-in verification
+                    </>
+                  )}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {firstLoginIssue && (
+                  <button
+                    type="button"
+                    disabled={schedulerBusy}
+                    onClick={() => void handleFixFirstLogin()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-60"
+                  >
+                    <Monitor className="h-3.5 w-3.5" />
+                    Fix Login ({firstLoginIssue.channelName} · {firstLoginIssue.platform})
+                  </button>
+                )}
+                {failedOnlyCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={schedulerBusy}
+                    onClick={() => void handleRetryAllFailed()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 disabled:opacity-60"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Retry All Failed ({failedOnlyCount})
+                  </button>
+                )}
+                {view !== "queue" && attentionJobs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => navigateView("queue")}
+                    className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    Open Queue
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {data?.liveBrowser?.session?.active && !liveSession && (
             <div className="mb-4 vsp-card flex flex-wrap items-center justify-between gap-3 border border-emerald-500/35 bg-emerald-500/8 px-4 py-3 text-xs">
               <div className="flex items-center gap-2.5">
@@ -733,6 +860,7 @@ export function App() {
               activeChannelId={activeChannelId}
               onSelectChannel={selectWorkspace}
               onSelectJob={job => setSelectedJob(job)}
+              onOpenLiveBrowser={setLiveSession}
               onNotify={pushToast}
               onRefresh={() => loadData(false)}
             />

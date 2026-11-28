@@ -1,6 +1,6 @@
 # Vespera Design System (`DESIGN.md`)
 
-Updated: 2026-11-24
+Updated: 2026-11-28
 
 ## 1. Visual Direction & Brand Identity
 
@@ -60,13 +60,17 @@ Updated: 2026-11-24
   - `SYSTEM`: Automations, API & MCP
   - Top bar includes working `⌘K` / `Ctrl+K` Command Search Modal, workspace scope switcher, theme switch, and refresh control.
 - **Overview (Default Home):**
-  - Hero Reach & Output bento with primary CTA buttons and `Connected Platforms` `2x3` sub-cards using authentic multi-color SVG social icons.
-  - `Publishing Overview` 7-day bar chart with interactive day selection and glowing cobalt active bar.
-  - `Channel Release Readiness` progress cards and calm 5-row `Upcoming Releases` list with `9:16` covers.
+  - Hero Reach & Output bento with primary CTA buttons, attention badge, and `Connected Platforms` `2x3` sub-cards using authentic multi-color SVG social icons.
+  - `Publishing Overview` 7-day bar chart centered around Today (`Today - 2d` to `Today + 4d`) with interactive day selection and glowing cobalt active bar.
+  - `Channel Release Readiness` progress cards and calm 5-row `Upcoming Releases` list with `9:16` covers and inline `Fix Login` / `Retry` recovery triggers.
 - **Calendar (Grouped Episode Agenda):**
-  - Groups multi-platform campaign jobs per `(channelId, targetDate, episode)` into one readable bento card with `9:16` thumbnail and clickable platform status chips inside a responsive `1 -> 2 -> 3` column grid plus optional `Month` grid.
+  - Opens directly on Today's week, groups multi-platform campaign jobs per `(channelId, targetDate, episode)` into one readable bento card with `9:16` thumbnail, day-level issue indicator, and clickable platform status chips inside a responsive `1 -> 2 -> 3` column grid plus optional `Month` grid.
+- **Queue, Composer & Analytics:**
+  - Queue features quick status pills, multi-select bulk action bar (`Retry`, `Reschedule`, `Cancel`, `Delete`), plain-English error summaries, and auto-retry countdowns.
+  - Composer includes drag-and-drop media upload with live progress bars, per-platform copy tabs with character counters, Posting Set next-open-slot scheduling, and timezone-aware ISO timestamps.
+  - Analytics pairs platform reach bars and Video Intelligence takeaways with an SVG Channel Growth Trend chart.
 - **Channels & Connect + Dedicated `/connect` App Route:**
-  - Quick platform icon bar, wrapped workspace cards (zero horizontal clipping at `1024px`, `1280px`, `1440px`), and a standalone frameless `/connect` web view.
+  - Quick platform icon bar, `Verify All Workspaces` + Watchdog status chip, auth-method provenance badges (`Live Browser`, `OAuth2`, `Cookie Sync`), verification freshness (`Verified X ago`), wrapped workspace cards (zero horizontal clipping at `1024px`, `1280px`, `1440px`), and a standalone frameless `/connect` web view.
 
 ## 5. Motion, Accessibility & Verification Checklist
 

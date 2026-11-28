@@ -1,4 +1,4 @@
-import type { EdgeStudioAdapter } from "./adapters/edge-studio.js";
+import { formatFriendlyError, type EdgeStudioAdapter } from "./adapters/edge-studio.js";
 import type { AdapterExecutionOptions } from "./adapters/types.js";
 import type { WebhookAdapter } from "./adapters/webhook.js";
 import type { YouTubeApiAdapter } from "./adapters/youtube-api.js";
@@ -6,6 +6,22 @@ import { applyChannelSignature, applyPostPublishAutomations, dispatchWebhookEven
 import type { VesperaStore } from "./db.js";
 import { submitRedditPostViaOAuth } from "./oauth.js";
 import type { ExecutionResult, PublishJob } from "./types.js";
+
+export const AUTO_RETRY_BACKOFF_MINUTES = [5, 15, 30] as const;
+
+export function isTransientRetryableError(message: string): boolean {
+  if (!message) return false;
+  if (
+    /missing video file|sha-256 mismatch|unknown channel|missing or disabled|connection '.*' is disabled|already said|rejected post|unsupported/i.test(
+      message,
+    )
+  ) {
+    return false;
+  }
+  return /timeout|timed out|oops,\s*something went wrong|unexpected problems|net::|err_|econnreset|etimedout|target closed|execution context|navigation|locked|busy|locator\.waitfor/i.test(
+    message,
+  );
+}
 
 export interface WorkerRunOptions extends AdapterExecutionOptions {
   channelId?: string;
@@ -112,12 +128,104 @@ export class PublishWorker {
       return result;
     }
 
+    // Truthful session sync based on actual execution outcome.
+    if (result.status === "needs_login") {
+      this.store.saveSessionCheck({
+        channelId: channel.id,
+        platform: job.platform,
+        status: "logged_out",
+        expectedHandle: connection.handle,
+        checkedAt: finishedAt,
+        screenshotFile: result.screenshotFile,
+        note: formatFriendlyError(result.message),
+      });
+      await dispatchWebhookEvent(this.store, "session.expired", {
+        channelId: channel.id,
+        platform: job.platform,
+        handle: connection.handle,
+        jobId: job.id,
+        title: job.title,
+        message: formatFriendlyError(result.message),
+      }).catch(() => {});
+    } else if (
+      result.status === "needs_human_action"
+      && /verify it's you|confirm it's really you|challenge|captcha|security check|suspended/i.test(result.message)
+    ) {
+      this.store.saveSessionCheck({
+        channelId: channel.id,
+        platform: job.platform,
+        status: "challenge",
+        expectedHandle: connection.handle,
+        checkedAt: finishedAt,
+        screenshotFile: result.screenshotFile,
+        note: formatFriendlyError(result.message),
+      });
+      await dispatchWebhookEvent(this.store, "session.challenge", {
+        channelId: channel.id,
+        platform: job.platform,
+        handle: connection.handle,
+        jobId: job.id,
+        title: job.title,
+        message: formatFriendlyError(result.message),
+      }).catch(() => {});
+    } else if (result.status === "published" || result.status === "scheduled") {
+      this.store.touchConnectionVerified(channel.id, job.platform, finishedAt);
+    }
+
+    const shouldAutoRetry =
+      result.status === "failed"
+      && isTransientRetryableError(result.message)
+      && job.attemptsCount < AUTO_RETRY_BACKOFF_MINUTES.length;
+
+    if (shouldAutoRetry) {
+      const delayMin = AUTO_RETRY_BACKOFF_MINUTES[job.attemptsCount] ?? 30;
+      const nextRetryAt = new Date(Date.now() + delayMin * 60_000).toISOString();
+      const attemptNum = job.attemptsCount + 1;
+      const retryNote = `${result.message} (Auto-retry ${attemptNum}/${AUTO_RETRY_BACKOFF_MINUTES.length} scheduled in ${delayMin}m)`;
+      const retryJob: PublishJob = {
+        ...preparedJob,
+        status: "queued",
+        lastError: retryNote,
+        nextRetryAt,
+        evidencePaths,
+        attemptsCount: attemptNum,
+        executedAt: finishedAt,
+        updatedAt: finishedAt,
+      };
+      this.store.saveJob(retryJob);
+      this.store.recordAttempt({
+        jobId: job.id,
+        adapter: connection.adapter,
+        startedAt,
+        finishedAt,
+        outcome: "failed",
+        screenshotFile: result.screenshotFile,
+        message: retryNote,
+      });
+      await dispatchWebhookEvent(this.store, "job.retrying", {
+        jobId: retryJob.id,
+        channelId: retryJob.channelId,
+        platform: retryJob.platform,
+        title: retryJob.title,
+        attempt: attemptNum,
+        maxAttempts: AUTO_RETRY_BACKOFF_MINUTES.length,
+        nextRetryAt,
+        message: formatFriendlyError(result.message),
+      }).catch(() => {});
+
+      console.log(
+        `[worker] retry-scheduled channel=${retryJob.channelId} platform=${retryJob.platform} job=${retryJob.id} attempt=${attemptNum}/${AUTO_RETRY_BACKOFF_MINUTES.length} nextRetryAt=${nextRetryAt}`,
+      );
+      return result;
+    }
+
     const nextJob: PublishJob = {
       ...preparedJob,
       status: result.status,
       remoteId: result.remoteId ?? job.remoteId,
       remoteUrl: result.remoteUrl ?? job.remoteUrl,
       lastError: result.status === "scheduled" || result.status === "published" ? undefined : result.message,
+      nextRetryAt: undefined,
       evidencePaths,
       attemptsCount: job.attemptsCount + 1,
       executedAt: finishedAt,
@@ -143,7 +251,7 @@ export class PublishWorker {
       platform: nextJob.platform,
       title: nextJob.title,
       remoteUrl: nextJob.remoteUrl,
-      message: result.message,
+      message: formatFriendlyError(result.message) || result.message,
     }).catch(() => {});
 
     console.log(

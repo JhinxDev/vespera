@@ -94,3 +94,67 @@ export function formatBytesCompact(bytes?: number): string {
   const mb = bytes / (1024 * 1024);
   return `${mb.toFixed(1)} MB`;
 }
+
+export function formatFriendlyError(raw?: string): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.includes("accounts.google.com") || lower.includes("accountchooser") || lower.includes("redirected to youtube sign-in")) {
+    return "YouTube session expired — click Fix Login to sign in once via Live Browser.";
+  }
+  if (lower.includes("redirected to ") && lower.includes("sign-in")) {
+    return trimmed.replace(/\s*\(https?:\/\/[^)]+\)/g, "");
+  }
+  if (lower.includes("oops, something went wrong") || lower.includes("unexpected problems")) {
+    return "YouTube Studio failed to load ('Oops, something went wrong'). Sign in once via Live Browser or retry.";
+  }
+  if (lower.includes("locator('#textbox')") || (lower.includes("locator.waitfor") && lower.includes("textbox"))) {
+    return "YouTube Studio upload dialog stayed blank before title entry (likely stale session or Studio hiccup).";
+  }
+  if (lower.includes("verify it's you") || lower.includes("confirm it's really you")) {
+    return "Google requested 'Verify it's you' 2FA confirmation — open Live Browser once to verify.";
+  }
+  if (lower.includes("timeout") && lower.includes("exceeded")) {
+    const firstLine = trimmed.split(/\r?\n/)[0] ?? trimmed;
+    return `Browser timed out waiting for page element (${firstLine.slice(0, 100)}).`;
+  }
+  return trimmed.split(/\r?\n/)[0]?.slice(0, 180) ?? trimmed;
+}
+
+export function formatRelativeTime(iso?: string): string {
+  if (!iso) return "Never";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "Unknown";
+  const diffSec = Math.round((Date.now() - ms) / 1000);
+  if (Math.abs(diffSec) < 60) return diffSec >= 0 ? "Just now" : "In <1m";
+  const diffMin = Math.round(diffSec / 60);
+  if (Math.abs(diffMin) < 60) return diffMin > 0 ? `${diffMin}m ago` : `In ${Math.abs(diffMin)}m`;
+  const diffHr = Math.round(diffMin / 60);
+  if (Math.abs(diffHr) < 48) return diffHr > 0 ? `${diffHr}h ago` : `In ${Math.abs(diffHr)}h`;
+  const diffDay = Math.round(diffHr / 24);
+  return diffDay > 0 ? `${diffDay}d ago` : `In ${Math.abs(diffDay)}d`;
+}
+
+export function buildChannelZonedIso(targetDate: string, timeHHMM: string, timeZone?: string): string {
+  const safeTime = /^\d{2}:\d{2}$/.test(timeHHMM) ? timeHHMM : "10:00";
+  const base = `${targetDate}T${safeTime}:00`;
+  if (!timeZone) return base;
+  try {
+    const [y, m, d] = targetDate.split("-").map(Number);
+    const [hh, mm] = safeTime.split(":").map(Number);
+    const approxUtc = new Date(Date.UTC(y, (m || 1) - 1, d || 1, hh || 10, mm || 0));
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      timeZoneName: "shortOffset",
+    }).formatToParts(approxUtc);
+    const tzPart = parts.find(p => p.type === "timeZoneName")?.value ?? "";
+    const match = /^GMT([+-])(\d{1,2})(?::?(\d{2}))?$/i.exec(tzPart);
+    if (!match) return base;
+    const sign = match[1];
+    const hrs = match[2].padStart(2, "0");
+    const mins = (match[3] ?? "00").padStart(2, "0");
+    return `${base}${sign}${hrs}:${mins}`;
+  } catch {
+    return base;
+  }
+}

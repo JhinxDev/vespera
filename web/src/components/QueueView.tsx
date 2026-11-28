@@ -1,7 +1,7 @@
-import { Pause, Play, Search, Sparkles } from "lucide-react";
+import { Calendar, CheckSquare, Monitor, Pause, Play, RefreshCw, Search, Sparkles, Trash2, XCircle } from "lucide-react";
 import { useMemo, useState } from "react";
-import { api, formatBytesCompact, formatTimeDisplay, statusColorClasses } from "../api";
-import type { BootstrapPayload, PlatformDefinition, PublishJob } from "../types";
+import { api, buildChannelZonedIso, formatBytesCompact, formatFriendlyError, formatRelativeTime, formatTimeDisplay, statusColorClasses } from "../api";
+import type { BootstrapPayload, LiveBrowserSession, PlatformDefinition, PublishJob } from "../types";
 import { PlatformBadge } from "./PlatformPill";
 
 interface Props {
@@ -9,14 +9,39 @@ interface Props {
   activeChannelId: string;
   onSelectChannel: (channelId: string) => void;
   onSelectJob: (job: PublishJob) => void;
+  onOpenLiveBrowser?: (session: LiveBrowserSession) => void;
   onNotify: (tone: "info" | "success" | "warning" | "error", text: string) => void;
   onRefresh: () => Promise<void>;
 }
 
-export function QueueView({ data, activeChannelId, onSelectChannel, onSelectJob, onNotify, onRefresh }: Props) {
+const QUICK_FILTERS = [
+  { id: "all", label: "All" },
+  { id: "attention", label: "Needs Attention" },
+  { id: "queued", label: "Queued" },
+  { id: "published", label: "Published" },
+  { id: "failed", label: "Failed" },
+  { id: "draft", label: "Draft" },
+] as const;
+
+export function QueueView({
+  data,
+  activeChannelId,
+  onSelectChannel,
+  onSelectJob,
+  onOpenLiveBrowser,
+  onNotify,
+  onRefresh,
+}: Props) {
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [platformFilter, setPlatformFilter] = useState("all");
   const [schedulerBusy, setSchedulerBusy] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [rescheduleOpen, setRescheduleOpen] = useState(false);
+  const [rescheduleDate, setRescheduleDate] = useState(() => new Date().toLocaleDateString("en-CA"));
+  const [rescheduleTime, setRescheduleTime] = useState("10:00");
+  const [rowBusyId, setRowBusyId] = useState<string | null>(null);
 
   const scheduler = data.scheduler;
 
@@ -78,15 +103,120 @@ export function QueueView({ data, activeChannelId, onSelectChannel, onSelectJob,
     return map;
   }, [data.platforms]);
 
+  const channelById = useMemo(() => {
+    const map = new Map(data.channels.map(c => [c.id, c]));
+    return map;
+  }, [data.channels]);
+
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
     return data.jobs.filter(j => {
-      if (statusFilter !== "all" && j.status !== statusFilter) return false;
+      if (statusFilter === "attention") {
+        if (j.status !== "failed" && j.status !== "needs_login" && j.status !== "needs_human_action") return false;
+      } else if (statusFilter !== "all" && j.status !== statusFilter) {
+        return false;
+      }
+      if (platformFilter !== "all" && j.platform !== platformFilter) return false;
       if (activeChannelId !== "all" && j.channelId !== activeChannelId) return false;
-      if (q && !`${j.title} ${j.episode} ${j.platform} ${j.handle}`.toLowerCase().includes(q)) return false;
+      if (q && !`${j.title} ${j.episode} ${j.platform} ${j.handle} ${j.lastError ?? ""}`.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [data.jobs, query, statusFilter, activeChannelId]);
+  }, [data.jobs, query, statusFilter, platformFilter, activeChannelId]);
+
+  const attentionCount = useMemo(
+    () =>
+      data.jobs.filter(
+        j =>
+          (activeChannelId === "all" || j.channelId === activeChannelId) &&
+          (j.status === "failed" || j.status === "needs_login" || j.status === "needs_human_action"),
+      ).length,
+    [data.jobs, activeChannelId],
+  );
+
+  const failedCount = useMemo(
+    () =>
+      data.jobs.filter(
+        j => (activeChannelId === "all" || j.channelId === activeChannelId) && j.status === "failed",
+      ).length,
+    [data.jobs, activeChannelId],
+  );
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const allVisibleSelected = rows.length > 0 && rows.every(r => selectedSet.has(r.id));
+
+  function toggleRow(id: string) {
+    setSelectedIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+  }
+
+  function toggleSelectAllVisible() {
+    if (allVisibleSelected) {
+      const visibleSet = new Set(rows.map(r => r.id));
+      setSelectedIds(prev => prev.filter(id => !visibleSet.has(id)));
+    } else {
+      setSelectedIds(Array.from(new Set([...selectedIds, ...rows.map(r => r.id)])));
+    }
+  }
+
+  async function runBulkAction(action: "retry" | "cancel" | "delete" | "reschedule", overrideIds?: string[]) {
+    const targetIds = overrideIds ?? selectedIds;
+    if (action !== "retry" && targetIds.length === 0) return;
+    setBulkBusy(true);
+    try {
+      const tz = activeChannelId !== "all" ? channelById.get(activeChannelId)?.timezone : data.channels[0]?.timezone;
+      const body: Record<string, unknown> = {
+        action,
+        jobIds: targetIds,
+      };
+      if (action === "retry" && targetIds.length === 0) {
+        body.filterStatus = "failed";
+        if (activeChannelId !== "all") body.channelId = activeChannelId;
+      }
+      if (action === "reschedule") {
+        body.targetDate = rescheduleDate;
+        body.publishAt = buildChannelZonedIso(rescheduleDate, rescheduleTime, tz);
+      }
+      const res = await api.post<{ ok: boolean; affected: number }>("/api/jobs/bulk", body);
+      setSelectedIds([]);
+      setRescheduleOpen(false);
+      await onRefresh();
+      onNotify("success", `Bulk ${action}: updated ${res.affected} job(s).`);
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function handleRowFixLogin(job: PublishJob) {
+    setRowBusyId(job.id);
+    try {
+      const res = await api.post<{ ok: boolean; session?: LiveBrowserSession }>("/api/live-browser/start", {
+        channelId: job.channelId,
+        platform: job.platform,
+      });
+      if (res.session && onOpenLiveBrowser) {
+        onOpenLiveBrowser(res.session);
+      }
+      await onRefresh();
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setRowBusyId(null);
+    }
+  }
+
+  async function handleRowRetry(job: PublishJob) {
+    setRowBusyId(job.id);
+    try {
+      await api.post("/api/jobs/bulk", { action: "retry", jobIds: [job.id] });
+      await onRefresh();
+      onNotify("success", `Re-queued '${job.title}' (${job.platform}).`);
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setRowBusyId(null);
+    }
+  }
 
   return (
     <div className="space-y-4">
@@ -97,7 +227,7 @@ export function QueueView({ data, activeChannelId, onSelectChannel, onSelectJob,
             type="text"
             value={query}
             onChange={e => setQuery(e.target.value)}
-            placeholder="Filter by title, episode, handle..."
+            placeholder="Filter by title, episode, handle, error..."
             className="vsp-input w-full rounded-xl pl-8 pr-3 py-1.5 text-xs"
           />
         </div>
@@ -114,18 +244,43 @@ export function QueueView({ data, activeChannelId, onSelectChannel, onSelectJob,
             ))}
           </select>
           <select
+            aria-label="Platform filter"
+            value={platformFilter}
+            onChange={e => setPlatformFilter(e.target.value)}
+            className="vsp-input rounded-xl px-2.5 py-1.5 text-xs"
+          >
+            <option value="all">All Platforms</option>
+            {data.platforms
+              .filter(p => p.featuredOrder || p.category === "custom")
+              .map(p => (
+                <option key={p.id} value={p.id}>{p.name}</option>
+              ))}
+          </select>
+          <select
             aria-label="Status filter"
             value={statusFilter}
             onChange={e => setStatusFilter(e.target.value)}
             className="vsp-input rounded-xl px-2.5 py-1.5 text-xs"
           >
             <option value="all">All Statuses ({data.jobs.length})</option>
+            <option value="attention">Needs Attention ({attentionCount})</option>
             {["queued", "running", "scheduled", "published", "draft", "needs_login", "needs_human_action", "failed", "cancelled"].map(s => (
               <option key={s} value={s}>
                 {s.replace(/_/g, " ")} ({data.summary.jobsByStatus[s] ?? 0})
               </option>
             ))}
           </select>
+          {failedCount > 0 && (
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction("retry", [])}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${bulkBusy ? "animate-spin" : ""}`} />
+              Retry All Failed ({failedCount})
+            </button>
+          )}
           {scheduler && (
             <>
               <button
@@ -164,67 +319,246 @@ export function QueueView({ data, activeChannelId, onSelectChannel, onSelectJob,
         </div>
       </div>
 
+      {/* Quick status filter pills */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {QUICK_FILTERS.map(pill => {
+          const active = statusFilter === pill.id;
+          const badge = pill.id === "attention" ? attentionCount : undefined;
+          return (
+            <button
+              key={pill.id}
+              type="button"
+              onClick={() => setStatusFilter(pill.id)}
+              className={`vsp-transition inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
+                active
+                  ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              }`}
+            >
+              <span>{pill.label}</span>
+              {badge !== undefined && badge > 0 && (
+                <span className="rounded-full bg-rose-500/20 px-1.5 font-mono-num text-[10px] font-semibold text-rose-400">
+                  {badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Bulk action bar when rows are selected */}
+      {selectedIds.length > 0 && (
+        <div className="vsp-card flex flex-wrap items-center justify-between gap-3 border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-4 py-2.5 text-xs">
+          <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+            <CheckSquare className="h-4 w-4 text-[var(--accent-primary)]" />
+            <span className="font-mono-num">{selectedIds.length}</span>
+            <span>selected</span>
+            <button
+              type="button"
+              onClick={() => setSelectedIds([])}
+              className="ml-2 text-[11px] font-normal text-[var(--text-secondary)] underline hover:text-[var(--text-primary)]"
+            >
+              Clear
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction("retry")}
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            >
+              <RefreshCw className="h-3 w-3" />
+              Retry Selected
+            </button>
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => setRescheduleOpen(v => !v)}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+            >
+              <Calendar className="h-3 w-3" />
+              Reschedule
+            </button>
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction("cancel")}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            >
+              <XCircle className="h-3 w-3" />
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction("delete")}
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/25 disabled:opacity-50"
+            >
+              <Trash2 className="h-3 w-3" />
+              Delete
+            </button>
+          </div>
+
+          {rescheduleOpen && (
+            <div className="flex w-full flex-wrap items-center gap-2 border-t border-[var(--border-subtle)] pt-2">
+              <span className="text-[11px] text-[var(--text-secondary)]">New slot:</span>
+              <input
+                type="date"
+                value={rescheduleDate}
+                onChange={e => setRescheduleDate(e.target.value)}
+                className="vsp-input rounded-lg px-2 py-1 text-xs font-mono-num"
+              />
+              <input
+                type="time"
+                value={rescheduleTime}
+                onChange={e => setRescheduleTime(e.target.value)}
+                className="vsp-input rounded-lg px-2 py-1 text-xs font-mono-num"
+              />
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => void runBulkAction("reschedule")}
+                className="rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                Apply Slot
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="vsp-card overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
               <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
-                <th className="px-4 py-2.5 font-medium">Media / Title</th>
+                <th className="w-9 px-3 py-2.5">
+                  <input
+                    type="checkbox"
+                    aria-label="Select all visible jobs"
+                    checked={allVisibleSelected}
+                    onChange={toggleSelectAllVisible}
+                    className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
+                  />
+                </th>
+                <th className="px-3 py-2.5 font-medium">Media / Title</th>
                 <th className="px-3 py-2.5 font-medium">Workspace</th>
                 <th className="px-3 py-2.5 font-medium">Platform</th>
                 <th className="px-3 py-2.5 font-medium">Target Slot</th>
-                <th className="px-3 py-2.5 font-medium">Status</th>
+                <th className="px-3 py-2.5 font-medium">Status &amp; Recovery</th>
                 <th className="px-3 py-2.5 font-medium text-right">Size</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
-              {rows.map(job => (
-                <tr
-                  key={job.id}
-                  onClick={() => onSelectJob(job)}
-                  className="vsp-transition cursor-pointer hover:bg-[var(--bg-hover)]"
-                >
-                  <td className="px-4 py-2.5">
-                    <div className="flex items-center gap-3">
-                      <div className="h-10 w-7 shrink-0 overflow-hidden rounded border border-[var(--border-subtle)] bg-black/30">
-                        {job.coverPath && (
-                          <img src={`/api/media/thumb/${job.id}`} alt="" className="h-full w-full object-cover" />
+              {rows.map(job => {
+                const isSelected = selectedSet.has(job.id);
+                const hasRetryScheduled =
+                  job.status === "queued" && job.nextRetryAt && Date.parse(job.nextRetryAt) > Date.now();
+                const isAuthIssue = job.status === "needs_login" || job.status === "needs_human_action";
+                const isFailed = job.status === "failed";
+                const friendlyErr = job.lastError ? formatFriendlyError(job.lastError) : "";
+
+                return (
+                  <tr
+                    key={job.id}
+                    onClick={() => onSelectJob(job)}
+                    className={`vsp-transition cursor-pointer hover:bg-[var(--bg-hover)] ${
+                      isSelected ? "bg-[var(--accent-soft)]/50" : ""
+                    }`}
+                  >
+                    <td className="px-3 py-2.5" onClick={e => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${job.title}`}
+                        checked={isSelected}
+                        onChange={() => toggleRow(job.id)}
+                        className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
+                      />
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <div className="flex items-center gap-3">
+                        <div className="h-10 w-7 shrink-0 overflow-hidden rounded border border-[var(--border-subtle)] bg-black/30">
+                          {job.coverPath && (
+                            <img src={`/api/media/thumb/${job.id}`} alt="" className="h-full w-full object-cover" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="truncate font-medium max-w-[300px]">{job.title}</div>
+                          <div className="text-[11px] text-[var(--text-muted)] font-mono-num">
+                            {job.episode}
+                            {job.attemptsCount > 0 ? ` · ${job.attemptsCount} attempt${job.attemptsCount === 1 ? "" : "s"}` : ""}
+                          </div>
+                          {friendlyErr && (
+                            <div className="mt-0.5 truncate max-w-[340px] text-[11px] text-rose-400" title={friendlyErr}>
+                              {friendlyErr}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 text-[var(--text-secondary)]">{job.channelId}</td>
+                    <td className="px-3 py-2.5">
+                      <div className="flex items-center gap-1.5">
+                        <PlatformBadge platformId={job.platform} platform={platformById.get(job.platform)} size="xs" />
+                        <span className="text-[var(--text-secondary)]">{job.handle}</span>
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 font-mono-num text-[var(--text-secondary)]">
+                      <span>{job.targetDate} {formatTimeDisplay(job.publishAt)}</span>
+                      {job.status === "queued" && !hasRetryScheduled && Number.isFinite(Date.parse(job.publishAt)) && Date.parse(job.publishAt) < Date.now() - 60_000 && (
+                        <span className="ml-2 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-amber-300">
+                          Overdue
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-3 py-2.5" onClick={e => e.stopPropagation()}>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onSelectJob(job)}
+                          className={`inline-block rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusColorClasses(job.status)}`}
+                        >
+                          {job.status.replace(/_/g, " ")}
+                        </button>
+                        {hasRetryScheduled && (
+                          <span className="rounded-full border border-indigo-500/35 bg-indigo-500/12 px-2 py-0.5 text-[10px] font-medium text-indigo-300 font-mono-num">
+                            Retry {formatRelativeTime(job.nextRetryAt)}
+                          </span>
+                        )}
+                        {isAuthIssue && onOpenLiveBrowser && (
+                          <button
+                            type="button"
+                            disabled={rowBusyId === job.id}
+                            onClick={() => void handleRowFixLogin(job)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-rose-500 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-400 disabled:opacity-50"
+                          >
+                            <Monitor className="h-2.5 w-2.5" />
+                            Fix Login
+                          </button>
+                        )}
+                        {(isFailed || hasRetryScheduled) && (
+                          <button
+                            type="button"
+                            disabled={rowBusyId === job.id}
+                            onClick={() => void handleRowRetry(job)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                          >
+                            <RefreshCw className={`h-2.5 w-2.5 ${rowBusyId === job.id ? "animate-spin" : ""}`} />
+                            Retry
+                          </button>
                         )}
                       </div>
-                      <div className="min-w-0">
-                        <div className="truncate font-medium max-w-[320px]">{job.title}</div>
-                        <div className="text-[11px] text-[var(--text-muted)] font-mono-num">{job.episode}</div>
-                      </div>
-                    </div>
-                  </td>
-                  <td className="px-3 py-2.5 text-[var(--text-secondary)]">{job.channelId}</td>
-                  <td className="px-3 py-2.5">
-                    <div className="flex items-center gap-1.5">
-                      <PlatformBadge platformId={job.platform} platform={platformById.get(job.platform)} size="xs" />
-                      <span className="text-[var(--text-secondary)]">{job.handle}</span>
-                    </div>
-                  </td>
-                  <td className="px-3 py-2.5 font-mono-num text-[var(--text-secondary)]">
-                    <span>{job.targetDate} {formatTimeDisplay(job.publishAt)}</span>
-                    {job.status === "queued" && Number.isFinite(Date.parse(job.publishAt)) && Date.parse(job.publishAt) < Date.now() - 60_000 && (
-                      <span className="ml-2 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-amber-300">
-                        Overdue
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-3 py-2.5">
-                    <span className={`inline-block rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusColorClasses(job.status)}`}>
-                      {job.status.replace(/_/g, " ")}
-                    </span>
-                  </td>
-                  <td className="px-3 py-2.5 text-right font-mono-num text-[var(--text-muted)]">
-                    {formatBytesCompact(job.videoBytes)}
-                  </td>
-                </tr>
-              ))}
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-mono-num text-[var(--text-muted)]">
+                      {formatBytesCompact(job.videoBytes)}
+                    </td>
+                  </tr>
+                );
+              })}
               {rows.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-[var(--text-muted)]">
+                  <td colSpan={7} className="px-4 py-8 text-center text-[var(--text-muted)]">
                     No matching queue items.
                   </td>
                 </tr>

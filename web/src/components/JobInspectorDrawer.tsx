@@ -1,6 +1,6 @@
-import { CheckCircle2, ExternalLink, Monitor, Play, RefreshCw, ShieldAlert, Trash2, X } from "lucide-react";
+import { CheckCircle2, ChevronDown, ChevronRight, ExternalLink, Monitor, Play, RefreshCw, ShieldAlert, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { api, formatBytesCompact, statusColorClasses } from "../api";
+import { api, formatBytesCompact, formatFriendlyError, formatRelativeTime, statusColorClasses } from "../api";
 import type { JobStatus, LiveBrowserSession, PlatformDefinition, PublishAttempt, PublishJob } from "../types";
 import { PlatformBadge } from "./PlatformPill";
 import type { NotifyFn } from "./ToastStack";
@@ -46,6 +46,7 @@ export function JobInspectorDrawer({ job, platformDef, onClose, onOpenLiveBrowse
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [lightboxShot, setLightboxShot] = useState<string | null>(null);
+  const [showRawError, setShowRawError] = useState(false);
 
   useEffect(() => {
     if (!job) return;
@@ -111,6 +112,7 @@ export function JobInspectorDrawer({ job, platformDef, onClose, onOpenLiveBrowse
         targetDate,
         publishAt,
         publishNowIfPastSlot,
+        ...(status === "queued" ? { lastError: null, nextRetryAt: null } : {}),
         payload: {
           title,
           ...copyPatch,
@@ -260,11 +262,44 @@ export function JobInspectorDrawer({ job, platformDef, onClose, onOpenLiveBrowse
             </a>
           )}
 
+          {job.nextRetryAt && job.status === "queued" && Date.parse(job.nextRetryAt) > Date.now() && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-3 py-2 text-xs text-indigo-200">
+              <span>
+                <strong>Auto-retry scheduled</strong> ({formatRelativeTime(job.nextRetryAt)} · attempt {job.attemptsCount}/3)
+              </span>
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => void handleRun(false)}
+                className="rounded-lg bg-indigo-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-400 disabled:opacity-50"
+              >
+                Retry Now
+              </button>
+            </div>
+          )}
+
           {job.lastError && (
             <div className="space-y-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
               <div className="flex items-start gap-2">
                 <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-rose-400" />
-                <span>{job.lastError}</span>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="font-medium text-rose-200">{formatFriendlyError(job.lastError)}</div>
+                  {formatFriendlyError(job.lastError) !== job.lastError.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => setShowRawError(v => !v)}
+                      className="inline-flex items-center gap-1 text-[11px] text-rose-300/80 hover:text-rose-200"
+                    >
+                      {showRawError ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                      Technical details
+                    </button>
+                  )}
+                  {showRawError && (
+                    <pre className="mt-1 max-h-32 overflow-auto rounded bg-black/40 p-2 font-mono text-[10px] whitespace-pre-wrap text-rose-200/90">
+                      {job.lastError}
+                    </pre>
+                  )}
+                </div>
               </div>
               {(job.status === "needs_human_action" || job.status === "needs_login") && onOpenLiveBrowser && (
                 <button

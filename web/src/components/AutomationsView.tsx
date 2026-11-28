@@ -1,7 +1,7 @@
-import { Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Bell, Plus, RefreshCw, Send, ShieldCheck, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { api } from "../api";
-import type { BootstrapPayload } from "../types";
+import { api, formatRelativeTime } from "../api";
+import type { AutomationSettings, BootstrapPayload } from "../types";
 import type { NotifyFn } from "./ToastStack";
 
 interface Props {
@@ -10,8 +10,38 @@ interface Props {
   onRefresh: () => Promise<void>;
 }
 
+const WEBHOOK_EVENT_OPTIONS = [
+  { id: "*", label: "All Events (*)" },
+  { id: "job.failed", label: "Job Failed" },
+  { id: "job.needs_login", label: "Needs Login" },
+  { id: "job.needs_human_action", label: "Needs Action / 2FA" },
+  { id: "job.retrying", label: "Auto-Retry Scheduled" },
+  { id: "session.expired", label: "Session Expired (Watchdog)" },
+  { id: "session.challenge", label: "Session Challenge" },
+  { id: "job.published", label: "Post Published" },
+] as const;
+
+function isDiscordUrl(url: string): boolean {
+  return /^https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/webhooks\//i.test(url.trim());
+}
+
 export function AutomationsView({ data, onNotify, onRefresh }: Props) {
-  const [tab, setTab] = useState<"sets" | "signatures" | "plugs" | "rss" | "webhooks">("sets");
+  const [tab, setTab] = useState<"watchdog" | "sets" | "signatures" | "plugs" | "rss" | "webhooks">("watchdog");
+
+  // Watchdog & Sync settings
+  const [settingsDraft, setSettingsDraft] = useState<AutomationSettings>(() => ({
+    sessionWatchdogEnabled: data.automationSettings?.sessionWatchdogEnabled ?? true,
+    sessionWatchdogHours: data.automationSettings?.sessionWatchdogHours ?? 12,
+    sessionWatchdogLastAt: data.automationSettings?.sessionWatchdogLastAt,
+    sessionWatchdogLastSummary: data.automationSettings?.sessionWatchdogLastSummary,
+    analyticsAutoSyncEnabled: data.automationSettings?.analyticsAutoSyncEnabled ?? true,
+    analyticsAutoSyncHours: data.automationSettings?.analyticsAutoSyncHours ?? 24,
+    analyticsAutoSyncLastAt: data.automationSettings?.analyticsAutoSyncLastAt,
+    rssAutoSyncEnabled: data.automationSettings?.rssAutoSyncEnabled ?? true,
+    rssAutoSyncMinutes: data.automationSettings?.rssAutoSyncMinutes ?? 60,
+    rssAutoSyncLastAt: data.automationSettings?.rssAutoSyncLastAt,
+  }));
+  const [watchdogBusy, setWatchdogBusy] = useState(false);
 
   // Forms
   const [setName, setSetName] = useState("");
@@ -25,12 +55,20 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
   const [rssChannel, setRssChannel] = useState(data.channels[0]?.id ?? "");
   const [hookName, setHookName] = useState("");
   const [hookUrl, setHookUrl] = useState("");
+  const [hookEvents, setHookEvents] = useState<string[]>(["job.failed", "job.needs_login", "session.expired", "job.needs_human_action"]);
+  const [testingHookId, setTestingHookId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!rssChannel && data.channels[0]?.id) {
       setRssChannel(data.channels[0].id);
     }
   }, [data.channels, rssChannel]);
+
+  useEffect(() => {
+    if (data.automationSettings) {
+      setSettingsDraft(data.automationSettings);
+    }
+  }, [data.automationSettings]);
 
   async function runAction(label: string, fn: () => Promise<void>) {
     try {
@@ -41,10 +79,73 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
     }
   }
 
+  async function handleSaveSettings(e: React.FormEvent) {
+    e.preventDefault();
+    setWatchdogBusy(true);
+    try {
+      await api.patch("/api/automation-settings", {
+        sessionWatchdogEnabled: settingsDraft.sessionWatchdogEnabled,
+        sessionWatchdogHours: settingsDraft.sessionWatchdogHours,
+        analyticsAutoSyncEnabled: settingsDraft.analyticsAutoSyncEnabled,
+        analyticsAutoSyncHours: settingsDraft.analyticsAutoSyncHours,
+        rssAutoSyncEnabled: settingsDraft.rssAutoSyncEnabled,
+        rssAutoSyncMinutes: settingsDraft.rssAutoSyncMinutes,
+      });
+      await onRefresh();
+      onNotify("success", "Saved Watchdog & Sync automation settings.");
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setWatchdogBusy(false);
+    }
+  }
+
+  async function handleRunWatchdogNow() {
+    setWatchdogBusy(true);
+    try {
+      const res = await api.post<{ ok: boolean; summary: string; degraded: number }>("/api/watchdog/run", {});
+      await onRefresh();
+      onNotify(res.degraded === 0 ? "success" : "warning", `Watchdog complete: ${res.summary}.`);
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setWatchdogBusy(false);
+    }
+  }
+
+  function toggleHookEvent(eventId: string) {
+    setHookEvents(prev => {
+      if (eventId === "*") {
+        return prev.includes("*") ? [] : ["*"];
+      }
+      const withoutStar = prev.filter(e => e !== "*");
+      return withoutStar.includes(eventId)
+        ? withoutStar.filter(e => e !== eventId)
+        : [...withoutStar, eventId];
+    });
+  }
+
+  async function handleTestWebhook(id: string) {
+    setTestingHookId(id);
+    try {
+      const res = await api.post<{ ok: boolean; status: number; body?: string }>(`/api/webhooks/${id}/test`, {});
+      await onRefresh();
+      onNotify(
+        res.ok ? "success" : "warning",
+        res.ok ? `Test notification delivered (HTTP ${res.status}).` : `Webhook responded HTTP ${res.status}: ${res.body || "failed"}`,
+      );
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setTestingHookId(null);
+    }
+  }
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap gap-1.5 border-b border-[var(--border-subtle)] pb-3">
         {[
+          { id: "watchdog", label: "Watchdog & Sync" },
           { id: "sets", label: `Posting Sets (${data.postingSets.length})` },
           { id: "signatures", label: `Signatures (${data.signatures.length})` },
           { id: "plugs", label: `Plugs (${data.plugs.length})` },
@@ -63,6 +164,152 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
           </button>
         ))}
       </div>
+
+      {tab === "watchdog" && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+          <form onSubmit={handleSaveSettings} className="vsp-card space-y-4 rounded-xl p-5 lg:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-emerald-400" />
+                <h3 className="text-sm font-semibold">Self-Healing Background Automation</h3>
+              </div>
+              <button
+                type="button"
+                disabled={watchdogBusy}
+                onClick={() => void handleRunWatchdogNow()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${watchdogBusy ? "animate-spin" : ""}`} />
+                Run Watchdog Now
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div className="vsp-subcard flex flex-wrap items-center justify-between gap-3 p-3.5">
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settingsDraft.sessionWatchdogEnabled}
+                    onChange={e => setSettingsDraft(s => ({ ...s, sessionWatchdogEnabled: e.target.checked }))}
+                    className="h-4 w-4 rounded accent-[var(--accent-primary)]"
+                  />
+                  <div>
+                    <div className="font-semibold text-[var(--text-primary)]">Proactive Session Health Watchdog</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      Verifies enabled logins in the background and alerts Discord/webhooks before a scheduled post fails.
+                    </div>
+                  </div>
+                </label>
+                <div className="flex items-center gap-1.5 font-mono-num">
+                  <span className="text-[var(--text-muted)]">Every</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={168}
+                    value={settingsDraft.sessionWatchdogHours}
+                    onChange={e => setSettingsDraft(s => ({ ...s, sessionWatchdogHours: Number(e.target.value) || 12 }))}
+                    className="vsp-input w-16 rounded-lg px-2 py-1 text-center text-xs"
+                  />
+                  <span className="text-[var(--text-muted)]">hrs</span>
+                </div>
+              </div>
+
+              <div className="vsp-subcard flex flex-wrap items-center justify-between gap-3 p-3.5">
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settingsDraft.analyticsAutoSyncEnabled}
+                    onChange={e => setSettingsDraft(s => ({ ...s, analyticsAutoSyncEnabled: e.target.checked }))}
+                    className="h-4 w-4 rounded accent-[var(--accent-primary)]"
+                  />
+                  <div>
+                    <div className="font-semibold text-[var(--text-primary)]">Scheduled Analytics Snapshot Sync</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      Captures views, followers, and per-video engagement automatically during idle scheduler windows.
+                    </div>
+                  </div>
+                </label>
+                <div className="flex items-center gap-1.5 font-mono-num">
+                  <span className="text-[var(--text-muted)]">Every</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={168}
+                    value={settingsDraft.analyticsAutoSyncHours}
+                    onChange={e => setSettingsDraft(s => ({ ...s, analyticsAutoSyncHours: Number(e.target.value) || 24 }))}
+                    className="vsp-input w-16 rounded-lg px-2 py-1 text-center text-xs"
+                  />
+                  <span className="text-[var(--text-muted)]">hrs</span>
+                </div>
+              </div>
+
+              <div className="vsp-subcard flex flex-wrap items-center justify-between gap-3 p-3.5">
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settingsDraft.rssAutoSyncEnabled}
+                    onChange={e => setSettingsDraft(s => ({ ...s, rssAutoSyncEnabled: e.target.checked }))}
+                    className="h-4 w-4 rounded accent-[var(--accent-primary)]"
+                  />
+                  <div>
+                    <div className="font-semibold text-[var(--text-primary)]">Automatic RSS / Atom Feed Polling</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      Polls enabled RSS feeds automatically without manual clicks.
+                    </div>
+                  </div>
+                </label>
+                <div className="flex items-center gap-1.5 font-mono-num">
+                  <span className="text-[var(--text-muted)]">Every</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={1440}
+                    value={settingsDraft.rssAutoSyncMinutes}
+                    onChange={e => setSettingsDraft(s => ({ ...s, rssAutoSyncMinutes: Number(e.target.value) || 60 }))}
+                    className="vsp-input w-16 rounded-lg px-2 py-1 text-center text-xs"
+                  />
+                  <span className="text-[var(--text-muted)]">min</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={watchdogBusy}
+                className="rounded-lg bg-[var(--accent-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+              >
+                Save Automation Schedule
+              </button>
+            </div>
+          </form>
+
+          <div className="vsp-card space-y-3 rounded-xl p-5 text-xs">
+            <h3 className="text-sm font-semibold">Recent Background Telemetry</h3>
+            <div className="vsp-subcard p-3 space-y-1">
+              <div className="text-[11px] text-[var(--text-muted)]">Last Session Watchdog</div>
+              <div className="font-mono-num font-semibold">{formatRelativeTime(data.automationSettings?.sessionWatchdogLastAt)}</div>
+              {data.automationSettings?.sessionWatchdogLastSummary && (
+                <div className="text-[11px] text-[var(--text-secondary)]">{data.automationSettings.sessionWatchdogLastSummary}</div>
+              )}
+            </div>
+            <div className="vsp-subcard p-3 space-y-1">
+              <div className="text-[11px] text-[var(--text-muted)]">Last Analytics Auto-Sync</div>
+              <div className="font-mono-num font-semibold">{formatRelativeTime(data.automationSettings?.analyticsAutoSyncLastAt)}</div>
+            </div>
+            <div className="vsp-subcard p-3 space-y-1">
+              <div className="text-[11px] text-[var(--text-muted)]">Last RSS Poll</div>
+              <div className="font-mono-num font-semibold">{formatRelativeTime(data.automationSettings?.rssAutoSyncLastAt)}</div>
+            </div>
+            <div className="vsp-subcard p-3 space-y-1 border-indigo-500/25">
+              <div className="text-[11px] font-semibold text-indigo-300">Auto-Retry Policy</div>
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                Transient timeouts &amp; Studio errors auto-retry at 5m, 15m, and 30m (up to 3 attempts). Login expirations pause cleanly for 1-click Live Browser sign-in.
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {tab === "sets" && (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
@@ -255,7 +502,11 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
               e.preventDefault();
               if (!hookName.trim() || !hookUrl.trim()) return;
               await runAction("Webhook added.", async () => {
-                await api.post("/api/webhooks", { name: hookName.trim(), targetUrl: hookUrl.trim(), events: ["*"] });
+                await api.post("/api/webhooks", {
+                  name: hookName.trim(),
+                  targetUrl: hookUrl.trim(),
+                  events: hookEvents.length > 0 ? hookEvents : ["*"],
+                });
                 setHookName("");
                 setHookUrl("");
                 await onRefresh();
@@ -263,24 +514,80 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
             }}
             className="vsp-card space-y-3 rounded-xl p-4"
           >
-            <h3 className="text-sm font-semibold">Add Outbound Webhook</h3>
-            <input required placeholder="Notifications Receiver" value={hookName} onChange={e => setHookName(e.target.value)} className="vsp-input w-full rounded-lg px-3 py-1.5 text-xs" />
-            <input required placeholder="https://example.com/webhook" value={hookUrl} onChange={e => setHookUrl(e.target.value)} className="vsp-input w-full rounded-lg px-3 py-1.5 text-xs" />
+            <div className="flex items-center justify-between">
+              <h3 className="flex items-center gap-1.5 text-sm font-semibold">
+                <Bell className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                Add Alert Webhook
+              </h3>
+              {isDiscordUrl(hookUrl) && (
+                <span className="rounded-full border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-300">
+                  Discord Embeds
+                </span>
+              )}
+            </div>
+            <input required placeholder="Discord Alerts" value={hookName} onChange={e => setHookName(e.target.value)} className="vsp-input w-full rounded-lg px-3 py-1.5 text-xs" />
+            <input required placeholder="https://discord.com/api/webhooks/..." value={hookUrl} onChange={e => setHookUrl(e.target.value)} className="vsp-input w-full rounded-lg px-3 py-1.5 text-xs" />
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-medium text-[var(--text-secondary)]">Trigger Events</div>
+              <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                {WEBHOOK_EVENT_OPTIONS.map(ev => (
+                  <label key={ev.id} className="flex items-center gap-1.5 cursor-pointer text-[var(--text-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={hookEvents.includes(ev.id)}
+                      onChange={() => toggleHookEvent(ev.id)}
+                      className="h-3 w-3 rounded accent-[var(--accent-primary)]"
+                    />
+                    <span className="truncate">{ev.label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
             <button type="submit" className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent-primary)] py-2 text-xs font-semibold text-white">
               <Plus className="h-3.5 w-3.5" /> Add Webhook
             </button>
           </form>
           <div className="space-y-2 lg:col-span-2">
             {data.webhooks.map(w => (
-              <div key={w.id} className="vsp-card flex items-center justify-between rounded-xl px-4 py-3 text-xs">
-                <div className="min-w-0">
-                  <div className="font-semibold">{w.name}</div>
+              <div key={w.id} className="vsp-card flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3 text-xs">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold">{w.name}</span>
+                    {isDiscordUrl(w.targetUrl) && (
+                      <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-300">
+                        Discord
+                      </span>
+                    )}
+                    {typeof w.lastStatus === "number" && (
+                      <span className={`rounded px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${
+                        w.lastStatus >= 200 && w.lastStatus < 300
+                          ? "bg-emerald-500/15 text-emerald-400"
+                          : "bg-rose-500/15 text-rose-400"
+                      }`}>
+                        HTTP {w.lastStatus}
+                      </span>
+                    )}
+                  </div>
                   <div className="truncate font-mono text-[11px] text-[var(--text-muted)]">{w.targetUrl}</div>
-                  <div className="font-mono text-[10px] text-[var(--text-secondary)]">HMAC prefix: {w.secret}</div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px] text-[var(--text-secondary)]">
+                    <span>Events: {w.events.join(", ")}</span>
+                    {w.lastDeliveredAt && <span>· Last sent {formatRelativeTime(w.lastDeliveredAt)}</span>}
+                  </div>
                 </div>
-                <button type="button" onClick={() => api.del(`/api/webhooks/${w.id}`).then(onRefresh)} className="text-rose-400" aria-label="Delete webhook">
-                  <Trash2 className="h-4 w-4" />
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={testingHookId === w.id}
+                    onClick={() => void handleTestWebhook(w.id)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  >
+                    <Send className="h-3 w-3 text-[var(--accent-primary)]" />
+                    {testingHookId === w.id ? "Sending..." : "Send Test"}
+                  </button>
+                  <button type="button" onClick={() => api.del(`/api/webhooks/${w.id}`).then(onRefresh)} className="text-rose-400" aria-label="Delete webhook">
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
               </div>
             ))}
             {data.webhooks.length === 0 && <div className="vsp-card rounded-xl p-6 text-center text-xs text-[var(--text-muted)]">No outbound webhooks registered.</div>}

@@ -6,7 +6,9 @@ import { getBuiltinPlatform, mergePlatformRegistry } from "./platforms/registry.
 import type {
   AdapterKind,
   ApiKeyRecord,
+  AuthMethod,
   AutomationPlug,
+  AutomationSettings,
   ChannelAnalyticsSnapshot,
   ChannelConfig,
   ChannelConnection,
@@ -382,6 +384,11 @@ export class VesperaStore {
       CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, publish_at);
       CREATE INDEX IF NOT EXISTS idx_metrics_channel_views ON analytics_video_metrics(channel_id, views DESC);
     `);
+
+    const jobColumns = this.db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name?: string }>;
+    if (!jobColumns.some(col => col.name === "next_retry_at")) {
+      this.db.exec("ALTER TABLE jobs ADD COLUMN next_retry_at TEXT;");
+    }
   }
 
   // ---------------- Platforms ----------------
@@ -543,6 +550,12 @@ export class VesperaStore {
   // ---------------- Channels & Connections ----------------
 
   private mapConnection(row: Record<string, unknown>): ChannelConnection {
+    const metadata = safeJsonParse<Record<string, unknown>>(String(row.metadata_json ?? "{}"), {});
+    const rawAuthMethod = typeof metadata.authMethod === "string" ? metadata.authMethod : undefined;
+    const authMethod: AuthMethod | undefined =
+      rawAuthMethod === "live_browser" || rawAuthMethod === "oauth" || rawAuthMethod === "cookie_sync" || rawAuthMethod === "unknown"
+        ? rawAuthMethod
+        : undefined;
     return {
       id: String(row.id),
       channelId: String(row.channel_id),
@@ -555,11 +568,12 @@ export class VesperaStore {
       customAnalyticsUrl: row.custom_analytics_url ? String(row.custom_analytics_url) : undefined,
       webhookUrl: row.webhook_url ? String(row.webhook_url) : undefined,
       sessionStatus: String(row.session_status) as ChannelConnection["sessionStatus"],
+      authMethod,
       observedHandle: row.observed_handle ? String(row.observed_handle) : undefined,
       lastCheckedAt: row.last_checked_at ? String(row.last_checked_at) : undefined,
       evidenceFile: row.evidence_file ? String(row.evidence_file) : undefined,
       sessionNote: row.session_note ? String(row.session_note) : undefined,
-      metadata: safeJsonParse<Record<string, unknown>>(String(row.metadata_json ?? "{}"), {}),
+      metadata,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -745,15 +759,69 @@ export class VesperaStore {
     return Number(res.changes ?? 0) > 0;
   }
 
+  setConnectionAuthMethod(
+    channelId: string,
+    platform: string | undefined,
+    authMethod: Exclude<AuthMethod, "unknown">,
+  ): void {
+    const channel = this.getChannel(channelId);
+    if (!channel) return;
+    const now = new Date().toISOString();
+    for (const conn of channel.connections) {
+      if (platform && conn.platform !== platform) continue;
+      if (!platform && !conn.enabled) continue;
+      if (!platform && (conn.authMethod === "live_browser" || conn.authMethod === "oauth")) continue;
+      const nextMeta = { ...conn.metadata, authMethod };
+      this.db
+        .prepare("UPDATE channel_connections SET metadata_json = ?, updated_at = ? WHERE id = ?")
+        .run(JSON.stringify(nextMeta), now, conn.id);
+    }
+  }
+
+  touchConnectionVerified(channelId: string, platform: string, checkedAt = new Date().toISOString()): void {
+    this.db
+      .prepare(`
+        UPDATE channel_connections SET
+          session_status = 'signed_in',
+          last_checked_at = ?,
+          session_note = NULL,
+          updated_at = ?
+        WHERE channel_id = ? AND platform = ?
+      `)
+      .run(checkedAt, checkedAt, channelId, platform);
+  }
+
   requeueNeedsLoginJobs(channelId: string, platform: string): number {
     const now = new Date().toISOString();
     const res = this.db
       .prepare(`
-        UPDATE jobs SET status = 'queued', last_error = NULL, updated_at = ?
+        UPDATE jobs SET status = 'queued', last_error = NULL, next_retry_at = NULL, updated_at = ?
         WHERE channel_id = ? AND platform = ? AND status = 'needs_login'
       `)
       .run(now, channelId, platform);
     return Number(res.changes ?? 0);
+  }
+
+  requeueSessionBrokenFailedJobs(channelId: string, platform: string): number {
+    const now = new Date().toISOString();
+    const rows = this.db
+      .prepare(`
+        SELECT id, last_error FROM jobs
+        WHERE channel_id = ? AND platform = ? AND status = 'failed'
+      `)
+      .all(channelId, platform) as Array<{ id: string; last_error?: string | null }>;
+    const brokenRx = /oops,\s*something went wrong|unexpected problems|sign-in|logged out|locator\('#textbox'\)/i;
+    let count = 0;
+    const stmt = this.db.prepare(
+      "UPDATE jobs SET status = 'queued', last_error = NULL, next_retry_at = NULL, attempts_count = 0, updated_at = ? WHERE id = ?",
+    );
+    for (const row of rows) {
+      if (row.last_error && brokenRx.test(String(row.last_error))) {
+        stmt.run(now, row.id);
+        count += 1;
+      }
+    }
+    return count;
   }
 
   saveSessionCheck(result: SessionCheckResult): void {
@@ -763,7 +831,7 @@ export class VesperaStore {
         session_status = ?,
         observed_handle = ?,
         last_checked_at = ?,
-        evidence_file = ?,
+        evidence_file = COALESCE(?, evidence_file),
         session_note = ?,
         updated_at = ?
       WHERE channel_id = ? AND platform = ?
@@ -779,8 +847,11 @@ export class VesperaStore {
     );
     if (result.status === "signed_in") {
       const requeued = this.requeueNeedsLoginJobs(result.channelId, result.platform);
-      if (requeued > 0) {
-        console.log(`[auth] Re-queued ${requeued} needs_login job(s) for ${result.channelId}/${result.platform}`);
+      const requeuedFailed = this.requeueSessionBrokenFailedJobs(result.channelId, result.platform);
+      if (requeued + requeuedFailed > 0) {
+        console.log(
+          `[auth] Re-queued ${requeued} needs_login and ${requeuedFailed} broken-session failed job(s) for ${result.channelId}/${result.platform}`,
+        );
       }
     }
   }
@@ -811,6 +882,7 @@ export class VesperaStore {
       remoteId: row.remote_id ? String(row.remote_id) : undefined,
       remoteUrl: row.remote_url ? String(row.remote_url) : undefined,
       lastError: row.last_error ? String(row.last_error) : undefined,
+      nextRetryAt: row.next_retry_at ? String(row.next_retry_at) : undefined,
       evidencePaths: safeJsonParse<string[]>(String(row.evidence_paths_json ?? "[]"), []),
       attemptsCount: Number(row.attempts_count ?? 0),
       payload: safeJsonParse<PublishJobPayload>(String(row.payload_json ?? "{}"), {}),
@@ -858,9 +930,9 @@ export class VesperaStore {
         id, idempotency_key, channel_id, video_id, current_version_id, episode, title,
         platform, handle, adapter, target_date, publish_at, publish_now_if_past_slot,
         video_path, video_sha256, video_bytes, cover_path, cover_sha256, status,
-        remote_id, remote_url, last_error, evidence_paths_json, attempts_count,
+        remote_id, remote_url, last_error, next_retry_at, evidence_paths_json, attempts_count,
         payload_json, created_at, updated_at, executed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         title = excluded.title,
         platform = excluded.platform,
@@ -878,6 +950,7 @@ export class VesperaStore {
         remote_id = excluded.remote_id,
         remote_url = excluded.remote_url,
         last_error = excluded.last_error,
+        next_retry_at = excluded.next_retry_at,
         evidence_paths_json = excluded.evidence_paths_json,
         attempts_count = excluded.attempts_count,
         payload_json = excluded.payload_json,
@@ -906,6 +979,7 @@ export class VesperaStore {
       job.remoteId ?? null,
       job.remoteUrl ?? null,
       job.lastError ?? null,
+      job.nextRetryAt ?? null,
       JSON.stringify(job.evidencePaths),
       job.attemptsCount,
       JSON.stringify(job.payload),
@@ -968,6 +1042,8 @@ export class VesperaStore {
       publishNowIfPastSlot: boolean;
       payload: PublishJobPayload;
       lastError: string | null;
+      nextRetryAt: string | null;
+      attemptsCount: number;
     }>,
   ): PublishJob | undefined {
     const job = this.getJob(id);
@@ -981,6 +1057,8 @@ export class VesperaStore {
       publishNowIfPastSlot: patch.publishNowIfPastSlot ?? job.publishNowIfPastSlot,
       payload: patch.payload ? { ...job.payload, ...patch.payload } : job.payload,
       lastError: patch.lastError === undefined ? job.lastError : patch.lastError ?? undefined,
+      nextRetryAt: patch.nextRetryAt === undefined ? job.nextRetryAt : patch.nextRetryAt ?? undefined,
+      attemptsCount: patch.attemptsCount !== undefined ? patch.attemptsCount : job.attemptsCount,
       updatedAt: new Date().toISOString(),
     };
     this.saveJob(updated);
@@ -990,6 +1068,70 @@ export class VesperaStore {
   deleteJob(id: string): boolean {
     const res = this.db.prepare("DELETE FROM jobs WHERE id = ?").run(id);
     return Number(res.changes ?? 0) > 0;
+  }
+
+  private resolveBulkTargetIds(
+    jobIds?: string[],
+    filter?: { channelId?: string; status?: JobStatus },
+  ): string[] {
+    if (Array.isArray(jobIds) && jobIds.length > 0) {
+      return jobIds;
+    }
+    return this.listJobs({
+      channelId: filter?.channelId,
+      status: filter?.status,
+    }).map(j => j.id);
+  }
+
+  bulkRetryJobs(jobIds?: string[], filter?: { channelId?: string; status?: JobStatus }): number {
+    const ids = this.resolveBulkTargetIds(jobIds, filter);
+    const now = new Date().toISOString();
+    let changed = 0;
+    const stmt = this.db.prepare(`
+      UPDATE jobs
+      SET status = 'queued', last_error = NULL, next_retry_at = NULL, attempts_count = 0, updated_at = ?
+      WHERE id = ? AND status IN ('failed', 'needs_login', 'needs_human_action', 'cancelled', 'draft')
+    `);
+    for (const id of ids) {
+      changed += Number(stmt.run(now, id).changes ?? 0);
+    }
+    return changed;
+  }
+
+  bulkCancelJobs(jobIds: string[]): number {
+    const now = new Date().toISOString();
+    let changed = 0;
+    const stmt = this.db.prepare(
+      "UPDATE jobs SET status = 'cancelled', next_retry_at = NULL, updated_at = ? WHERE id = ? AND status NOT IN ('published', 'running')",
+    );
+    for (const id of jobIds) {
+      changed += Number(stmt.run(now, id).changes ?? 0);
+    }
+    return changed;
+  }
+
+  bulkDeleteJobs(jobIds: string[]): number {
+    let changed = 0;
+    const stmt = this.db.prepare("DELETE FROM jobs WHERE id = ?");
+    for (const id of jobIds) {
+      changed += Number(stmt.run(id).changes ?? 0);
+    }
+    return changed;
+  }
+
+  bulkRescheduleJobs(jobIds: string[], targetDate: string, publishAt: string): number {
+    const now = new Date().toISOString();
+    let changed = 0;
+    const stmt = this.db.prepare(`
+      UPDATE jobs
+      SET target_date = ?, publish_at = ?, status = CASE WHEN status IN ('failed', 'needs_human_action', 'cancelled', 'draft') THEN 'queued' ELSE status END,
+          next_retry_at = NULL, last_error = NULL, updated_at = ?
+      WHERE id = ? AND status NOT IN ('published', 'running')
+    `);
+    for (const id of jobIds) {
+      changed += Number(stmt.run(targetDate, publishAt, now, id).changes ?? 0);
+    }
+    return changed;
   }
 
   recordAttempt(attempt: Omit<PublishAttempt, "id">): PublishAttempt {
@@ -1077,6 +1219,10 @@ export class VesperaStore {
       const channel = channelsById.get(job.channelId);
       const conn = channel?.connections.find(c => c.platform === job.platform);
       if (!conn?.enabled) return false;
+      if (job.nextRetryAt) {
+        const retryMs = Date.parse(job.nextRetryAt);
+        if (Number.isFinite(retryMs) && retryMs > nowMs) return false;
+      }
       const publishMs = Date.parse(job.publishAt);
       if (!Number.isFinite(publishMs)) return false;
       return nowMs >= publishMs;
@@ -1870,6 +2016,65 @@ export class VesperaStore {
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
       `)
       .run(key, value, now);
+  }
+
+  getAutomationSettings(): AutomationSettings {
+    const readBool = (key: string, fallback: boolean): boolean => {
+      const raw = this.getSetting(key);
+      if (raw === undefined) return fallback;
+      return raw === "true";
+    };
+    const readPositiveInt = (key: string, fallback: number, min: number, max: number): number => {
+      const raw = Number(this.getSetting(key));
+      if (!Number.isFinite(raw)) return fallback;
+      return Math.min(max, Math.max(min, Math.round(raw)));
+    };
+    return {
+      sessionWatchdogEnabled: readBool("session_watchdog_enabled", true),
+      sessionWatchdogHours: readPositiveInt("session_watchdog_hours", 12, 1, 168),
+      sessionWatchdogLastAt: this.getSetting("session_watchdog_last_at"),
+      sessionWatchdogLastSummary: this.getSetting("session_watchdog_last_summary"),
+      analyticsAutoSyncEnabled: readBool("analytics_auto_sync_enabled", true),
+      analyticsAutoSyncHours: readPositiveInt("analytics_auto_sync_hours", 24, 1, 168),
+      analyticsAutoSyncLastAt: this.getSetting("analytics_auto_sync_last_at"),
+      rssAutoSyncEnabled: readBool("rss_auto_sync_enabled", true),
+      rssAutoSyncMinutes: readPositiveInt("rss_auto_sync_minutes", 60, 5, 1440),
+      rssAutoSyncLastAt: this.getSetting("rss_auto_sync_last_at"),
+    };
+  }
+
+  updateAutomationSettings(patch: Partial<AutomationSettings>): AutomationSettings {
+    if (typeof patch.sessionWatchdogEnabled === "boolean") {
+      this.setSetting("session_watchdog_enabled", patch.sessionWatchdogEnabled ? "true" : "false");
+    }
+    if (typeof patch.sessionWatchdogHours === "number" && Number.isFinite(patch.sessionWatchdogHours)) {
+      this.setSetting("session_watchdog_hours", String(Math.min(168, Math.max(1, Math.round(patch.sessionWatchdogHours)))));
+    }
+    if (typeof patch.sessionWatchdogLastAt === "string") {
+      this.setSetting("session_watchdog_last_at", patch.sessionWatchdogLastAt);
+    }
+    if (typeof patch.sessionWatchdogLastSummary === "string") {
+      this.setSetting("session_watchdog_last_summary", patch.sessionWatchdogLastSummary);
+    }
+    if (typeof patch.analyticsAutoSyncEnabled === "boolean") {
+      this.setSetting("analytics_auto_sync_enabled", patch.analyticsAutoSyncEnabled ? "true" : "false");
+    }
+    if (typeof patch.analyticsAutoSyncHours === "number" && Number.isFinite(patch.analyticsAutoSyncHours)) {
+      this.setSetting("analytics_auto_sync_hours", String(Math.min(168, Math.max(1, Math.round(patch.analyticsAutoSyncHours)))));
+    }
+    if (typeof patch.analyticsAutoSyncLastAt === "string") {
+      this.setSetting("analytics_auto_sync_last_at", patch.analyticsAutoSyncLastAt);
+    }
+    if (typeof patch.rssAutoSyncEnabled === "boolean") {
+      this.setSetting("rss_auto_sync_enabled", patch.rssAutoSyncEnabled ? "true" : "false");
+    }
+    if (typeof patch.rssAutoSyncMinutes === "number" && Number.isFinite(patch.rssAutoSyncMinutes)) {
+      this.setSetting("rss_auto_sync_minutes", String(Math.min(1440, Math.max(5, Math.round(patch.rssAutoSyncMinutes)))));
+    }
+    if (typeof patch.rssAutoSyncLastAt === "string") {
+      this.setSetting("rss_auto_sync_last_at", patch.rssAutoSyncLastAt);
+    }
+    return this.getAutomationSettings();
   }
 
   statusSummary(): {

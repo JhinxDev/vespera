@@ -1,6 +1,6 @@
-import { Check, ExternalLink, Eye, FolderPlus, Globe, Link2, Pencil, Plus, RefreshCw, Terminal, Trash2, X } from "lucide-react";
+import { Check, ExternalLink, Eye, FolderPlus, Globe, Link2, Monitor, Pencil, Plus, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, normalizeUrlInput, statusColorClasses } from "../api";
+import { api, formatRelativeTime, normalizeUrlInput, statusColorClasses } from "../api";
 import type { BootstrapPayload, ChannelConfig, ChannelConnection, LiveBrowserSession, PlatformDefinition } from "../types";
 import { NewChannelModal } from "./NewChannelModal";
 import { PlatformIcon } from "./PlatformIcon";
@@ -109,6 +109,25 @@ export function ChannelsView({ data, activeChannelId = "all", onOpenLiveBrowser,
         }, tick * 4000);
         pollTimersRef.current.push(t);
       }
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleCheckAllWorkspaces() {
+    setBusyKey("check-all-workspaces");
+    try {
+      const res = await api.post<{ ok: boolean; checked: number; signedIn: number; degraded: number; summary: string }>(
+        "/api/channels/check-all",
+        {},
+      );
+      await onRefresh();
+      onNotify(
+        res.degraded === 0 ? "success" : "warning",
+        `Verified all workspaces: ${res.summary}.`,
+      );
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -258,6 +277,24 @@ export function ChannelsView({ data, activeChannelId = "all", onOpenLiveBrowser,
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {data.automationSettings && (
+              <span className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                <span>
+                  Watchdog: {data.automationSettings.sessionWatchdogEnabled ? `Every ${data.automationSettings.sessionWatchdogHours}h` : "Off"}
+                  {data.automationSettings.sessionWatchdogLastAt ? ` · ${formatRelativeTime(data.automationSettings.sessionWatchdogLastAt)}` : ""}
+                </span>
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleCheckAllWorkspaces()}
+              disabled={busyKey === "check-all-workspaces"}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${busyKey === "check-all-workspaces" ? "animate-spin" : ""}`} />
+              {busyKey === "check-all-workspaces" ? "Verifying All..." : "Verify All Workspaces"}
+            </button>
             <button
               type="button"
               onClick={() => setShowCatalogAll(v => !v)}
@@ -480,6 +517,24 @@ export function ChannelsView({ data, activeChannelId = "all", onOpenLiveBrowser,
                               {conn.sessionNote}
                             </p>
                           )}
+                          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[10px] text-[var(--text-muted)] font-mono-num">
+                            <span>Verified {formatRelativeTime(conn.lastCheckedAt)}</span>
+                            {conn.authMethod && conn.authMethod !== "unknown" && (
+                              <span
+                                className={`rounded px-1.5 py-0.2 border ${
+                                  conn.authMethod === "cookie_sync"
+                                    ? "border-amber-500/35 bg-amber-500/10 text-amber-300"
+                                    : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                                }`}
+                              >
+                                {conn.authMethod === "live_browser"
+                                  ? "Live Browser"
+                                  : conn.authMethod === "oauth"
+                                    ? "OAuth2"
+                                    : "Cookie Sync (re-login recommended)"}
+                              </span>
+                            )}
+                          </div>
                         </div>
                       </div>
 
@@ -578,12 +633,10 @@ export function ChannelsView({ data, activeChannelId = "all", onOpenLiveBrowser,
 
       <div className="vsp-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
         <div className="flex items-center gap-2.5">
-          <Terminal className="h-4 w-4 text-[var(--accent-primary)]" />
+          <Monitor className="h-4 w-4 text-emerald-400" />
           <span>
-            <strong>Fast Session Sync:</strong>{" "}
-            Sign in with your native Edge browser on Windows and stream cookies straight to Vespera via CLI or open the focused{" "}
-            <code>/connect</code>{" "}
-            web view.
+            <strong>One-Time Container Live Browser Sign-In:</strong>{" "}
+            Click <strong>Connect</strong> on any platform to sign in once directly inside the container&apos;s Chromium profile — Google &amp; studio sessions persist reliably without desktop cookie imports.
           </span>
         </div>
         <div className="flex items-center gap-2">
