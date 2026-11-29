@@ -23,6 +23,14 @@ import {
   verifyNonYouTubeHandleIfObserved,
   verifyYouTubeChannelIdentity,
 } from "../src/adapters/edge-studio.js";
+import {
+  parseInstagramProfileSummary,
+  parseRedditAboutJson,
+  parseTikTokRehydrationJson,
+  parseXProfileMetrics,
+  parseYouTubeLikesCell,
+  parseYouTubePublicChannelHtml,
+} from "../src/analytics/collector.js";
 import { parseCompactMetric } from "../src/analytics/collector.js";
 import { buildWebhookRequestBody, isDiscordWebhookUrl } from "../src/automations/engine.js";
 import { PRIORITY_PLATFORM_IDS } from "../src/platforms/registry.js";
@@ -335,4 +343,57 @@ test("Fail-closed YouTube channel ID lock and wrong_account guards reject mismat
   ) as { embeds: Array<{ title: string; color: number }> };
   assert.match(wrongDiscord.embeds[0].title, /Wrong Channel/i);
   assert.equal(wrongDiscord.embeds[0].color, 0xf43f5e);
+});
+
+test("multi-platform analytics collector parsers extract followers, likes, views, and videos cleanly", () => {
+  assert.equal(parseYouTubeLikesCell("100.0%\n12 likes"), 12);
+  assert.equal(parseYouTubeLikesCell("94.1% (16)"), 16);
+  assert.equal(parseYouTubeLikesCell("98.0%"), 0);
+
+  const ytHtml = `
+    {"subscriberCountText":{"simpleText":"1.24K subscribers"},
+     "videosCountText":{"runs":[{"text":"42 videos"}]},
+     "viewCountText":"19,450 views"}
+  `;
+  const ytParsed = parseYouTubePublicChannelHtml(ytHtml);
+  assert.equal(ytParsed.followers, 1240);
+  assert.equal(ytParsed.totalVideos, 42);
+  assert.equal(ytParsed.totalViews, 19450);
+
+  const ttHtml = `<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">${JSON.stringify({
+    __DEFAULT_SCOPE__: {
+      "webapp.user-detail": {
+        userInfo: { stats: { followerCount: 312, heartCount: 4890, videoCount: 27 } },
+      },
+    },
+  })}</script>`;
+  const ttParsed = parseTikTokRehydrationJson(ttHtml);
+  assert.equal(ttParsed.followers, 312);
+  assert.equal(ttParsed.totalLikes, 4890);
+  assert.equal(ttParsed.totalVideos, 27);
+
+  const igHtml = `<meta name="description" content="15 Followers, 2 Following, 24 Posts - See Instagram photos">`;
+  const igParsed = parseInstagramProfileSummary(igHtml, "");
+  assert.equal(igParsed.followers, 15);
+  assert.equal(igParsed.totalVideos, 24);
+
+  const xParsed = parseXProfileMetrics("38 posts\n112 Following\n245 Followers");
+  assert.equal(xParsed.followers, 245);
+  assert.equal(xParsed.totalVideos, 38);
+
+  const rdParsed = parseRedditAboutJson(
+    { data: { total_karma: 184, subreddit: { subscribers: 19 } } },
+    {
+      data: {
+        children: [
+          { data: { id: "abc123", title: "Vespera Showcase", permalink: "/r/selfhosted/comments/abc123/vespera/", ups: 45, num_comments: 9 } },
+        ],
+      },
+    },
+  );
+  assert.equal(rdParsed.followers, 19);
+  assert.equal(rdParsed.karma, 184);
+  assert.equal(rdParsed.totalVideos, 1);
+  assert.equal(rdParsed.posts[0].likes, 45);
+  assert.equal(rdParsed.posts[0].comments, 9);
 });

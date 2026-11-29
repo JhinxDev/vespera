@@ -308,6 +308,48 @@ export interface VideoAnalyticsMetric {
   capturedAt: string;
 }
 
+export interface ChannelPlatformAnalytics {
+  platform: string;
+  handle: string;
+  enabled: boolean;
+  sessionStatus: SessionState;
+  followers?: number;
+  views: number;
+  likes: number;
+  comments: number;
+  videos?: number;
+  trackedVideos: number;
+  avgEngagementRate: number;
+  extraLabel?: string;
+  extraValue?: number;
+  lastCapturedAt?: string;
+  note?: string;
+  syncOk: boolean;
+}
+
+export interface ChannelAnalyticsGroup {
+  channelId: string;
+  channelName: string;
+  timezone: string;
+  defaultPostTime: string;
+  totalFollowers: number;
+  totalViews: number;
+  totalLikes: number;
+  totalComments: number;
+  totalVideos: number;
+  trackedVideos: number;
+  avgEngagementRate: number;
+  publishedJobs: number;
+  queuedJobs: number;
+  queuedEpisodes: number;
+  failedJobs: number;
+  nextPublishAt?: string;
+  activePlatformCount: number;
+  pausedPlatformCount: number;
+  topVideo?: VideoAnalyticsMetric;
+  platforms: ChannelPlatformAnalytics[];
+}
+
 export interface VideoIntelligenceReport {
   generatedAt: string;
   hasLiveData: boolean;
@@ -315,9 +357,12 @@ export interface VideoIntelligenceReport {
     trackedVideos: number;
     totalViews: number;
     totalFollowers: number;
+    totalLikes: number;
+    totalComments: number;
     avgEngagementRate: number;
     topPlatform?: string;
   };
+  channelBreakdown: ChannelAnalyticsGroup[];
   platformBreakdown: Array<{
     platform: string;
     followers: number;

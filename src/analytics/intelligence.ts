@@ -1,5 +1,9 @@
 import type { VesperaStore } from "../db.js";
-import type { VideoIntelligenceReport } from "../types.js";
+import type {
+  ChannelAnalyticsGroup,
+  ChannelPlatformAnalytics,
+  VideoIntelligenceReport,
+} from "../types.js";
 
 function normalizeTitleKey(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -20,40 +24,137 @@ export function buildVideoIntelligence(
 ): VideoIntelligenceReport {
   const now = new Date().toISOString();
   const snapshots = store.listLatestChannelSnapshots(filters?.channelId);
-  const filteredSnaps = filters?.platform ? snapshots.filter(s => s.platform === filters.platform) : snapshots;
-  const metrics = store.listVideoMetrics(filters);
-  const jobs = store.listJobs({ channelId: filters?.channelId });
+  const allChannels = store.listChannels();
   const channels = filters?.channelId
-    ? store.listChannels().filter(c => c.id === filters.channelId)
-    : store.listChannels();
+    ? allChannels.filter(c => c.id === filters.channelId)
+    : allChannels;
+  const allMetrics = store.listVideoMetrics(filters);
+  const jobs = store.listJobs({ channelId: filters?.channelId });
 
+  // Build enabled-platform membership so paused/disabled connections do not pollute active metrics.
+  const enabledSetByChannel = new Map<string, Set<string>>();
+  for (const ch of channels) {
+    enabledSetByChannel.set(
+      ch.id,
+      new Set(ch.connections.filter(c => c.enabled).map(c => c.platform)),
+    );
+  }
+
+  const activeMetrics = allMetrics.filter(m => {
+    const enabledPlats = enabledSetByChannel.get(m.channelId);
+    return enabledPlats ? enabledPlats.has(m.platform) : true;
+  });
+
+  const channelBreakdown: ChannelAnalyticsGroup[] = channels.map(ch => {
+    const enabledConns = ch.connections.filter(c => c.enabled && (!filters?.platform || c.platform === filters.platform));
+    const pausedPlatformCount = ch.connections.filter(c => !c.enabled).length;
+    const chSnaps = snapshots.filter(s => s.channelId === ch.id);
+    const chMetrics = activeMetrics.filter(m => m.channelId === ch.id);
+    const chJobs = jobs.filter(j => j.channelId === ch.id);
+
+    const publishedJobs = chJobs.filter(j => j.status === "published").length;
+    const activeQueuedJobs = chJobs
+      .filter(j => j.status === "queued" || j.status === "scheduled" || j.status === "running")
+      .sort((a, b) => a.publishAt.localeCompare(b.publishAt));
+    const queuedEpisodeKeys = new Set(
+      activeQueuedJobs.map(j => `${j.targetDate}:${j.episode || j.videoId || j.title}`),
+    );
+    const failedJobs = chJobs.filter(
+      j => j.status === "failed" || j.status === "needs_login" || j.status === "needs_human_action",
+    ).length;
+
+    const platforms: ChannelPlatformAnalytics[] = enabledConns.map(conn => {
+      const snap = chSnaps.find(s => s.platform === conn.platform);
+      const platVideos = chMetrics.filter(m => m.platform === conn.platform);
+      const vidViews = platVideos.reduce((sum, v) => sum + v.views, 0);
+      const vidLikes = platVideos.reduce((sum, v) => sum + v.likes, 0);
+      const vidComments = platVideos.reduce((sum, v) => sum + v.comments, 0);
+      const engAvg = platVideos.length > 0
+        ? Number((platVideos.reduce((sum, v) => sum + v.engagementRate, 0) / platVideos.length).toFixed(2))
+        : 0;
+
+      const views = (snap?.totalViews ?? 0) > 0 ? snap!.totalViews! : vidViews;
+      const likes = (snap?.totalLikes ?? 0) > 0 ? snap!.totalLikes! : vidLikes;
+      const videos = snap?.totalVideos ?? (platVideos.length > 0 ? platVideos.length : undefined);
+      const rawSyncOk = snap?.rawJson?.syncOk;
+      const inferredOk = typeof rawSyncOk === "boolean"
+        ? rawSyncOk
+        : Boolean(snap) && !/not signed in|redirected|wrong_account|wrong youtube|unavailable|challenge/i.test(snap?.note ?? "");
+      const karmaVal = typeof snap?.rawJson?.karma === "number" ? snap.rawJson.karma : undefined;
+
+      return {
+        platform: conn.platform,
+        handle: conn.handle,
+        enabled: conn.enabled,
+        sessionStatus: conn.sessionStatus,
+        followers: snap?.followers,
+        views,
+        likes,
+        comments: vidComments,
+        videos,
+        trackedVideos: platVideos.length,
+        avgEngagementRate: engAvg,
+        extraLabel: conn.platform === "reddit" && karmaVal !== undefined ? "Karma" : undefined,
+        extraValue: conn.platform === "reddit" && karmaVal !== undefined ? karmaVal : undefined,
+        lastCapturedAt: snap?.capturedAt,
+        note: snap?.note,
+        syncOk: inferredOk,
+      };
+    }).sort((a, b) => b.views - a.views || (b.followers ?? 0) - (a.followers ?? 0));
+
+    const totalFollowers = platforms.reduce((sum, p) => sum + (p.followers ?? 0), 0);
+    const totalViews = platforms.reduce((sum, p) => sum + p.views, 0);
+    const totalLikes = platforms.reduce((sum, p) => sum + p.likes, 0);
+    const totalComments = platforms.reduce((sum, p) => sum + p.comments, 0);
+    const totalVideos = platforms.reduce((sum, p) => sum + (p.videos ?? p.trackedVideos), 0);
+    const avgEngagementRate = chMetrics.length > 0
+      ? Number((chMetrics.reduce((sum, m) => sum + m.engagementRate, 0) / chMetrics.length).toFixed(2))
+      : 0;
+
+    return {
+      channelId: ch.id,
+      channelName: ch.name,
+      timezone: ch.timezone,
+      defaultPostTime: ch.defaultPostTime,
+      totalFollowers,
+      totalViews,
+      totalLikes,
+      totalComments,
+      totalVideos,
+      trackedVideos: chMetrics.length,
+      avgEngagementRate,
+      publishedJobs,
+      queuedJobs: activeQueuedJobs.length,
+      queuedEpisodes: queuedEpisodeKeys.size,
+      failedJobs,
+      nextPublishAt: activeQueuedJobs[0]?.publishAt,
+      activePlatformCount: enabledConns.length,
+      pausedPlatformCount,
+      topVideo: chMetrics[0],
+      platforms,
+    };
+  });
+
+  // Aggregate platform breakdown strictly across active channel connections
   const platformMap = new Map<
     string,
     { followers: number; views: number; videos: number; engSum: number; engCount: number; lastCapturedAt?: string }
   >();
-
-  for (const snap of filteredSnaps) {
-    const entry = platformMap.get(snap.platform) ?? { followers: 0, views: 0, videos: 0, engSum: 0, engCount: 0 };
-    entry.followers += snap.followers ?? 0;
-    entry.views += snap.totalViews ?? 0;
-    entry.videos += snap.totalVideos ?? 0;
-    if (!entry.lastCapturedAt || snap.capturedAt > entry.lastCapturedAt) {
-      entry.lastCapturedAt = snap.capturedAt;
+  for (const grp of channelBreakdown) {
+    for (const plat of grp.platforms) {
+      const cur = platformMap.get(plat.platform) ?? { followers: 0, views: 0, videos: 0, engSum: 0, engCount: 0 };
+      cur.followers += plat.followers ?? 0;
+      cur.views += plat.views;
+      cur.videos += plat.videos ?? plat.trackedVideos;
+      if (plat.trackedVideos > 0) {
+        cur.engSum += plat.avgEngagementRate;
+        cur.engCount += 1;
+      }
+      if (plat.lastCapturedAt && (!cur.lastCapturedAt || plat.lastCapturedAt > cur.lastCapturedAt)) {
+        cur.lastCapturedAt = plat.lastCapturedAt;
+      }
+      platformMap.set(plat.platform, cur);
     }
-    platformMap.set(snap.platform, entry);
-  }
-
-  for (const video of metrics) {
-    const entry = platformMap.get(video.platform) ?? { followers: 0, views: 0, videos: 0, engSum: 0, engCount: 0 };
-    if (!filteredSnaps.some(s => s.platform === video.platform && (s.totalViews ?? 0) > 0)) {
-      entry.views += video.views;
-    }
-    if (!filteredSnaps.some(s => s.platform === video.platform && (s.totalVideos ?? 0) > 0)) {
-      entry.videos += 1;
-    }
-    entry.engSum += video.engagementRate;
-    entry.engCount += 1;
-    platformMap.set(video.platform, entry);
   }
 
   const platformBreakdown = Array.from(platformMap.entries())
@@ -65,12 +166,14 @@ export function buildVideoIntelligence(
       avgEngagementRate: data.engCount > 0 ? Number((data.engSum / data.engCount).toFixed(2)) : 0,
       lastCapturedAt: data.lastCapturedAt,
     }))
-    .sort((a, b) => b.views - a.views);
+    .sort((a, b) => b.views - a.views || b.followers - a.followers);
 
-  const totalViewsFromSnaps = platformBreakdown.reduce((sum, p) => sum + p.views, 0);
-  const totalFollowers = platformBreakdown.reduce((sum, p) => sum + p.followers, 0);
-  const avgEngagementRate = metrics.length > 0
-    ? Number((metrics.reduce((sum, m) => sum + m.engagementRate, 0) / metrics.length).toFixed(2))
+  const totalViews = channelBreakdown.reduce((sum, ch) => sum + ch.totalViews, 0);
+  const totalFollowers = channelBreakdown.reduce((sum, ch) => sum + ch.totalFollowers, 0);
+  const totalLikes = channelBreakdown.reduce((sum, ch) => sum + ch.totalLikes, 0);
+  const totalComments = channelBreakdown.reduce((sum, ch) => sum + ch.totalComments, 0);
+  const avgEngagementRate = activeMetrics.length > 0
+    ? Number((activeMetrics.reduce((sum, m) => sum + m.engagementRate, 0) / activeMetrics.length).toFixed(2))
     : 0;
 
   const jobByTitle = new Map<string, (typeof jobs)[number]>();
@@ -80,7 +183,7 @@ export function buildVideoIntelligence(
     }
   }
 
-  const topVideos = metrics.slice(0, 15).map(m => {
+  const topVideos = activeMetrics.slice(0, 20).map(m => {
     const matched = jobByTitle.get(`${m.channelId}:${normalizeTitleKey(m.title)}`);
     return {
       ...m,
@@ -90,7 +193,7 @@ export function buildVideoIntelligence(
   });
 
   const bucketMap = new Map<string, { count: number; views: number; engSum: number }>();
-  for (const m of metrics) {
+  for (const m of activeMetrics) {
     const bucket = classifyTitleStyle(m.title);
     const cur = bucketMap.get(bucket) ?? { count: 0, views: 0, engSum: 0 };
     cur.count += 1;
@@ -108,7 +211,6 @@ export function buildVideoIntelligence(
     }))
     .sort((a, b) => b.avgViews - a.avgViews);
 
-  // Detect videos scheduled/published on some enabled platforms for a channel but missing others.
   const enabledPlatformsByChannel = new Map<string, string[]>();
   for (const ch of channels) {
     enabledPlatformsByChannel.set(
@@ -119,6 +221,7 @@ export function buildVideoIntelligence(
 
   const videoGroup = new Map<string, { channelId: string; videoId: string; title: string; presentOn: Set<string> }>();
   for (const j of jobs) {
+    if (j.status !== "published" && j.status !== "scheduled" && j.status !== "queued") continue;
     const key = `${j.channelId}:${j.videoId}`;
     const entry = videoGroup.get(key) ?? {
       channelId: j.channelId,
@@ -126,9 +229,7 @@ export function buildVideoIntelligence(
       title: j.title,
       presentOn: new Set<string>(),
     };
-    if (j.status === "published" || j.status === "scheduled" || j.status === "queued") {
-      entry.presentOn.add(j.platform);
-    }
+    entry.presentOn.add(j.platform);
     videoGroup.set(key, entry);
   }
 
@@ -148,63 +249,63 @@ export function buildVideoIntelligence(
     .slice(0, 12);
 
   const takeaways: string[] = [];
-  const hasLiveData = filteredSnaps.length > 0 || metrics.length > 0;
+  const hasLiveData = snapshots.length > 0 || activeMetrics.length > 0;
   if (!hasLiveData) {
-    takeaways.push("No live analytics synced yet. Click 'Sync Live Analytics' or run `npm run sync-analytics` to collect real channel and video stats.");
+    takeaways.push("No live analytics synced yet. Click 'Sync Live Analytics' to pull followers, views, likes, and video metrics across active channels.");
   } else {
-    if (platformBreakdown.length > 0) {
-      const lead = platformBreakdown[0];
-      takeaways.push(`${lead.platform.toUpperCase()} leads total reach with ${lead.views.toLocaleString()} views across ${lead.followers.toLocaleString()} followers.`);
+    const topCh = [...channelBreakdown].sort((a, b) => b.totalViews - a.totalViews)[0];
+    if (topCh && topCh.totalViews > 0) {
+      takeaways.push(`${topCh.channelName} leads reach with ${topCh.totalViews.toLocaleString()} views across ${topCh.totalFollowers.toLocaleString()} followers.`);
     }
     if (topVideos.length > 0) {
       const best = topVideos[0];
-      takeaways.push(`Top video: "${best.title}" (${best.platform}) at ${best.views.toLocaleString()} views and ${best.engagementRate}% engagement.`);
+      takeaways.push(`Top performer: "${best.title}" (${best.channelId} · ${best.platform}) at ${best.views.toLocaleString()} views (${best.engagementRate}% engagement).`);
     }
     if (titleInsights.length > 1) {
       const winner = titleInsights[0];
-      takeaways.push(`Strongest title pattern so far: ${winner.bucket} (${winner.avgViews.toLocaleString()} avg views across ${winner.count} videos).`);
+      takeaways.push(`Strongest hook style: ${winner.bucket} averaging ${winner.avgViews.toLocaleString()} views across ${winner.count} videos.`);
     }
   }
   if (crossPlatformGaps.length > 0) {
-    takeaways.push(`${crossPlatformGaps.length} queued/published video items are missing at least one enabled platform for their workspace.`);
+    takeaways.push(`${crossPlatformGaps.length} episode items are missing at least one active channel platform.`);
   }
 
   const briefLines = [
-    "# Vespera Video Intelligence Brief",
+    "# Vespera Channel-First Intelligence Brief",
     `Generated: ${now}`,
     "",
-    "## Performance Snapshot",
-    `- Tracked Videos: ${metrics.length}`,
-    `- Total Views (Synced): ${totalViewsFromSnaps.toLocaleString()}`,
-    `- Total Followers (Synced): ${totalFollowers.toLocaleString()}`,
+    "## Overall Totals (Active Connections)",
+    `- Total Views: ${totalViews.toLocaleString()}`,
+    `- Total Followers: ${totalFollowers.toLocaleString()}`,
+    `- Total Likes / Karma: ${totalLikes.toLocaleString()}`,
+    `- Tracked Videos: ${activeMetrics.length}`,
     `- Avg Engagement Rate: ${avgEngagementRate}%`,
     "",
-    "## Platform Breakdown",
-    ...(platformBreakdown.length > 0
-      ? platformBreakdown.map(p => `- ${p.platform}: ${p.followers.toLocaleString()} followers, ${p.views.toLocaleString()} views, ${p.videos} videos, ${p.avgEngagementRate}% avg engagement`)
-      : ["- No live analytics captured yet."]),
-    "",
-    "## Key Takeaways for Next Videos",
+    "## Channels & Platform Breakdown",
+    ...channelBreakdown.flatMap(ch => [
+      `### ${ch.channelName} (${ch.totalFollowers.toLocaleString()} followers · ${ch.totalViews.toLocaleString()} views · ${ch.queuedEpisodes} queued episodes / ${ch.publishedJobs} published)`,
+      ...ch.platforms.map(
+        p => `- ${p.platform} (${p.handle}): ${p.followers !== undefined ? p.followers.toLocaleString() : "n/a"} followers, ${p.views.toLocaleString()} views, ${p.likes.toLocaleString()} likes, ${p.videos ?? p.trackedVideos} videos${p.note ? ` [${p.note}]` : ""}`,
+      ),
+      "",
+    ]),
+    "## Key Takeaways",
     ...takeaways.map(t => `- ${t}`),
-    "",
-    ...(topVideos.length > 0
-      ? [
-          "## Top Performing Videos",
-          ...topVideos.slice(0, 5).map(v => `- [${v.platform}] ${v.title}: ${v.views.toLocaleString()} views, ${v.likes.toLocaleString()} likes, ${v.comments.toLocaleString()} comments (${v.engagementRate}% engagement)`),
-        ]
-      : []),
   ];
 
   return {
     generatedAt: now,
     hasLiveData,
     summary: {
-      trackedVideos: metrics.length,
-      totalViews: totalViewsFromSnaps,
+      trackedVideos: activeMetrics.length,
+      totalViews,
       totalFollowers,
+      totalLikes,
+      totalComments,
       avgEngagementRate,
       topPlatform: platformBreakdown[0]?.platform,
     },
+    channelBreakdown,
     platformBreakdown,
     topVideos,
     titleInsights,
