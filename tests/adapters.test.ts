@@ -11,13 +11,17 @@ import {
   detectAuthOrChallengeSnapshot,
   detectYouTubeStudioBrokenState,
   extractTimeHHMM,
+  extractYouTubeChannelIdFromUrl,
   formatFriendlyError,
   formatMonthDayYear,
   formatTime12h,
   isVerticalCropPreserved,
   normalizeYouTubeDescriptionForChapters,
+  resolveYouTubeChannelIdFromHandle,
   truncateAtWordBoundary,
   verifyExpectedHandle,
+  verifyNonYouTubeHandleIfObserved,
+  verifyYouTubeChannelIdentity,
 } from "../src/adapters/edge-studio.js";
 import { parseCompactMetric } from "../src/analytics/collector.js";
 import { buildWebhookRequestBody, isDiscordWebhookUrl } from "../src/automations/engine.js";
@@ -259,4 +263,76 @@ test("YouTube broken-state detection, friendly error formatting, retry classific
   ) as { event: string; data: { jobId: string } };
   assert.equal(genericBody.event, "job.published");
   assert.equal(genericBody.data.jobId, "1");
+});
+
+test("Fail-closed YouTube channel ID lock and wrong_account guards reject mismatched Brand Accounts", async () => {
+  assert.equal(
+    extractYouTubeChannelIdFromUrl("https://studio.youtube.com/channel/UCNLqv1r7rXSSFPFjMHO-Okw/videos/upload"),
+    "UCNLqv1r7rXSSFPFjMHO-Okw",
+  );
+  assert.equal(extractYouTubeChannelIdFromUrl("https://studio.youtube.com/"), undefined);
+
+  // Exact locked UC ID match passes even if Studio display title ('Jhinx') differs from workspace name ('jhinx.dev')
+  const jhinxMatch = verifyYouTubeChannelIdentity({
+    expectedHandle: "@JhinxDev",
+    expectedChannelName: "jhinx.dev",
+    expectedChannelId: "UC2nLZUCaR9dGO_0AsGskZjg",
+    observedHandle: "Jhinx",
+    observedChannelId: "UC2nLZUCaR9dGO_0AsGskZjg",
+  });
+  assert.equal(jhinxMatch.ok, true);
+
+  // Mismatched UC channel ID fails closed (the exact Past Patterns -> Jhinx regression case)
+  const wrongBrandAccount = verifyYouTubeChannelIdentity({
+    expectedHandle: "@PastPatternsArchive",
+    expectedChannelName: "Past Patterns",
+    expectedChannelId: "UCNLqv1r7rXSSFPFjMHO-Okw",
+    observedHandle: "Jhinx",
+    observedChannelId: "UC2nLZUCaR9dGO_0AsGskZjg",
+  });
+  assert.equal(wrongBrandAccount.ok, false);
+  assert.match(wrongBrandAccount.reason ?? "", /Wrong YouTube channel active/i);
+
+  // Missing observed channel ID when locked fails closed
+  const missingObservedId = verifyYouTubeChannelIdentity({
+    expectedHandle: "@PastPatternsArchive",
+    expectedChannelId: "UCNLqv1r7rXSSFPFjMHO-Okw",
+    observedHandle: "Past Patterns",
+  });
+  assert.equal(missingObservedId.ok, false);
+
+  // Offline fallback without locked UC ID fails closed when handle/name mismatch
+  const offlineWrong = verifyYouTubeChannelIdentity({
+    expectedHandle: "@PastPatternsArchive",
+    expectedChannelName: "Past Patterns",
+    observedHandle: "Jhinx",
+  });
+  assert.equal(offlineWrong.ok, false);
+
+  // Offline resolution via handle HTML mock
+  const resolvedId = await resolveYouTubeChannelIdFromHandle("@SampleBrandHandle", (async () => ({
+    ok: true,
+    text: async () => '{"externalId":"UC1234567890abcdefghij"}',
+  })) as unknown as typeof fetch);
+  assert.equal(resolvedId, "UC1234567890abcdefghij");
+
+  // Non-YouTube profile-header handle check
+  assert.equal(verifyNonYouTubeHandleIfObserved("@stewieslab", undefined, "tiktok").ok, true);
+  assert.equal(verifyNonYouTubeHandleIfObserved("@stewieslab", "@stewieslab", "tiktok").ok, true);
+  assert.equal(verifyNonYouTubeHandleIfObserved("@stewieslab", "@otheraccount", "tiktok").ok, false);
+
+  // Wrong-account errors must never auto-retry
+  assert.equal(isTransientRetryableError("Wrong YouTube channel active: saw 'Jhinx'"), false);
+  assert.equal(isTransientRetryableError("wrong_account detected"), false);
+
+  // Discord alert meta for session.wrong_account
+  const wrongDiscord = JSON.parse(
+    buildWebhookRequestBody("https://discord.com/api/webhooks/12345/abcdef", "session.wrong_account", {
+      channelId: "past-patterns",
+      platform: "youtube",
+      message: "Wrong YouTube channel active",
+    }),
+  ) as { embeds: Array<{ title: string; color: number }> };
+  assert.match(wrongDiscord.embeds[0].title, /Wrong Channel/i);
+  assert.equal(wrongDiscord.embeds[0].color, 0xf43f5e);
 });

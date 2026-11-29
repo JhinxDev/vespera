@@ -314,12 +314,17 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         if (r.status !== "signed_in") {
           degraded += 1;
           if (prev === "signed_in" || opts.source === "watchdog") {
-            const eventName = r.status === "challenge" ? "session.challenge" : "session.expired";
+            const eventName =
+              r.status === "challenge"
+                ? "session.challenge"
+                : r.status === "wrong_account"
+                  ? "session.wrong_account"
+                  : "session.expired";
             await dispatchWebhookEvent(store, eventName, {
               channelId: channel.id,
               platform: r.platform,
               handle: r.expectedHandle,
-              message: formatFriendlyError(r.note) || `${r.platform} session requires sign-in (${r.status}).`,
+              message: formatFriendlyError(r.note) || `${r.platform} session requires attention (${r.status}).`,
             }).catch(() => {});
           }
         }
@@ -327,7 +332,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
     }
 
     const signedIn = results.filter(r => r.status === "signed_in").length;
-    const summary = `${signedIn}/${results.length} signed in${degraded > 0 ? ` (${degraded} need login)` : ""}`;
+    const summary = `${signedIn}/${results.length} signed in${degraded > 0 ? ` (${degraded} need attention)` : ""}`;
     store.updateAutomationSettings({
       sessionWatchdogLastAt: new Date().toISOString(),
       sessionWatchdogLastSummary: summary,
@@ -1086,6 +1091,8 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           targetDate: body.targetDate !== undefined ? String(body.targetDate) : undefined,
           publishAt: body.publishAt !== undefined ? String(body.publishAt) : undefined,
           publishNowIfPastSlot: body.publishNowIfPastSlot !== undefined ? Boolean(body.publishNowIfPastSlot) : undefined,
+          remoteId: body.remoteId === null ? null : typeof body.remoteId === "string" ? body.remoteId : undefined,
+          remoteUrl: body.remoteUrl === null ? null : typeof body.remoteUrl === "string" ? body.remoteUrl : undefined,
           lastError: body.lastError === null ? null : undefined,
           nextRetryAt: body.nextRetryAt === null ? null : undefined,
           attemptsCount: typeof body.attemptsCount === "number" ? body.attemptsCount : undefined,

@@ -513,12 +513,27 @@ export function ChannelsView({ data, activeChannelId = "all", onOpenLiveBrowser,
                             )}
                           </div>
                           {conn.sessionNote && (
-                            <p className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]" title={conn.sessionNote}>
+                            <p
+                              className={`mt-0.5 truncate text-[11px] ${
+                                conn.sessionStatus === "wrong_account"
+                                  ? "text-rose-400 font-medium"
+                                  : "text-[var(--text-muted)]"
+                              }`}
+                              title={conn.sessionNote}
+                            >
                               {conn.sessionNote}
                             </p>
                           )}
                           <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[10px] text-[var(--text-muted)] font-mono-num">
                             <span>Verified {formatRelativeTime(conn.lastCheckedAt)}</span>
+                            {typeof conn.metadata?.youtubeChannelId === "string" && conn.metadata.youtubeChannelId && (
+                              <span
+                                className="rounded px-1.5 py-0.2 border border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                                title={`Verified canonical YouTube channel ID (${conn.metadata.youtubeChannelId})`}
+                              >
+                                ID: {conn.metadata.youtubeChannelId}
+                              </span>
+                            )}
                             {conn.authMethod && conn.authMethod !== "unknown" && (
                               <span
                                 className={`rounded px-1.5 py-0.2 border ${
@@ -542,7 +557,11 @@ export function ChannelsView({ data, activeChannelId = "all", onOpenLiveBrowser,
                         <span
                           className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusColorClasses(conn.enabled ? conn.sessionStatus : "disabled")}`}
                         >
-                          {conn.enabled ? conn.sessionStatus.replace(/_/g, " ") : "off"}
+                          {!conn.enabled
+                            ? "off"
+                            : conn.sessionStatus === "wrong_account"
+                              ? "wrong channel"
+                              : conn.sessionStatus.replace(/_/g, " ")}
                         </span>
 
                         <button

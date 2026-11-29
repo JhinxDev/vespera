@@ -75,6 +75,7 @@ export function statusColorClasses(status: string): string {
       return "bg-indigo-500/15 text-indigo-400 border-indigo-500/35";
     case "needs_login":
     case "needs_human_action":
+    case "wrong_account":
     case "logged_out":
     case "challenge":
     case "failed":
@@ -113,6 +114,9 @@ export function formatFriendlyError(raw?: string): string {
   }
   if (lower.includes("verify it's you") || lower.includes("confirm it's really you")) {
     return "Google requested 'Verify it's you' 2FA confirmation — open Live Browser once to verify.";
+  }
+  if (lower.includes("wrong youtube channel") || lower.includes("wrong_account") || lower.includes("does not match expected")) {
+    return trimmed.split(/\r?\n/)[0]?.slice(0, 180) ?? trimmed;
   }
   if (lower.includes("timeout") && lower.includes("exceeded")) {
     const firstLine = trimmed.split(/\r?\n/)[0] ?? trimmed;

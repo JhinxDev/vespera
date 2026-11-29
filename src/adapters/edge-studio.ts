@@ -144,6 +144,115 @@ export function verifyExpectedHandle(
   return { ok: true };
 }
 
+const resolvedYouTubeChannelCache = new Map<string, string>();
+
+export function extractYouTubeChannelIdFromUrl(url?: string): string | undefined {
+  if (!url) return undefined;
+  const m = /(?:studio\.)?youtube\.com\/channel\/(UC[A-Za-z0-9_-]{18,})/i.exec(url);
+  return m?.[1];
+}
+
+export async function resolveYouTubeChannelIdFromHandle(
+  handle: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<string | undefined> {
+  const trimmed = handle.trim();
+  if (/^UC[A-Za-z0-9_-]{18,}$/.test(trimmed)) return trimmed;
+  const clean = normalizeHandle(trimmed);
+  if (!clean) return undefined;
+  const cached = resolvedYouTubeChannelCache.get(clean);
+  if (cached) return cached;
+
+  try {
+    const res = await fetchImpl(`https://www.youtube.com/@${encodeURIComponent(clean)}`, {
+      redirect: "follow",
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return undefined;
+    const html = await res.text();
+    const match =
+      /"(?:externalId|channelId|browseId)"\s*:\s*"(UC[A-Za-z0-9_-]{18,})"/.exec(html)
+      ?? /https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]{18,})/.exec(html);
+    if (match?.[1]) {
+      resolvedYouTubeChannelCache.set(clean, match[1]);
+      return match[1];
+    }
+  } catch {
+    // Offline or timeout — caller still fails closed on handle/name mismatch
+  }
+  return undefined;
+}
+
+export function verifyYouTubeChannelIdentity(params: {
+  expectedHandle: string;
+  expectedChannelName?: string;
+  expectedChannelId?: string;
+  observedHandle?: string;
+  observedChannelId?: string;
+}): { ok: boolean; reason?: string } {
+  const {
+    expectedHandle,
+    expectedChannelName,
+    expectedChannelId,
+    observedHandle,
+    observedChannelId,
+  } = params;
+
+  if (expectedChannelId) {
+    if (!observedChannelId) {
+      return {
+        ok: false,
+        reason: `Could not verify active YouTube Studio channel ID against locked '${expectedChannelId}' (${expectedHandle}).`,
+      };
+    }
+    if (observedChannelId !== expectedChannelId) {
+      const seen = observedHandle ? `'${observedHandle}' (${observedChannelId})` : observedChannelId;
+      return {
+        ok: false,
+        reason: `Wrong YouTube channel active: saw ${seen}, expected '${expectedChannelName ?? expectedHandle}' (${expectedChannelId}).`,
+      };
+    }
+    return { ok: true };
+  }
+
+  const expectedCandidates = [expectedHandle, expectedChannelName]
+    .map(v => normalizeHandle(v))
+    .filter(Boolean);
+  const observedNorm = normalizeHandle(observedHandle);
+  if (!observedNorm) {
+    return {
+      ok: false,
+      reason: `Could not verify active YouTube channel in Studio (expected '${expectedHandle}').`,
+    };
+  }
+  if (!expectedCandidates.includes(observedNorm)) {
+    return {
+      ok: false,
+      reason: `Wrong YouTube channel active: saw '${observedHandle}', expected '${expectedChannelName ?? expectedHandle}' (${expectedHandle}).`,
+    };
+  }
+  return { ok: true };
+}
+
+export function verifyNonYouTubeHandleIfObserved(
+  expectedHandle: string,
+  profileObservedHandle?: string,
+  platform = "platform",
+): { ok: boolean; reason?: string } {
+  if (!profileObservedHandle || !profileObservedHandle.trim()) {
+    return { ok: true };
+  }
+  const cleanObs = normalizeHandle(profileObservedHandle).replace(/^u\//, "");
+  const cleanExp = normalizeHandle(expectedHandle).replace(/^u\//, "");
+  if (cleanObs && cleanExp && cleanObs !== cleanExp) {
+    return {
+      ok: false,
+      reason: `Wrong ${platform} account active: saw '${profileObservedHandle}', expected '${expectedHandle}'.`,
+    };
+  }
+  return { ok: true };
+}
+
 export function detectYouTubeStudioBrokenState(bodyText: string): boolean {
   const lower = bodyText.toLowerCase();
   return lower.includes("oops, something went wrong") || lower.includes("we have encountered unexpected problems");
@@ -167,6 +276,9 @@ export function formatFriendlyError(raw?: string): string {
   }
   if (lower.includes("verify it's you") || lower.includes("confirm it's really you")) {
     return "Google requested 'Verify it's you' 2FA confirmation. Open Live Browser once to verify.";
+  }
+  if (lower.includes("wrong youtube channel") || lower.includes("wrong_account") || lower.includes("does not match expected")) {
+    return trimmed.split(/\r?\n/)[0]?.slice(0, 220) ?? trimmed;
   }
   if (lower.includes("timeout") && lower.includes("exceeded")) {
     const firstLine = trimmed.split(/\r?\n/)[0] ?? trimmed;
@@ -670,6 +782,129 @@ async function waitForPlatformHydration(page: Page, platform: string): Promise<v
   await page.waitForTimeout(1200);
 }
 
+export interface InspectPlatformOptions {
+  expectedChannelName?: string;
+  expectedChannelId?: string;
+  allowYouTubeAutoSwitch?: boolean;
+  fetchImpl?: typeof fetch;
+}
+
+export async function switchYouTubeBrandAccount(
+  page: Page,
+  options: {
+    expectedHandle: string;
+    expectedChannelName?: string;
+    expectedChannelId?: string;
+    targetStudioUrl?: string;
+  },
+): Promise<{ switched: boolean; reason?: string }> {
+  await page.goto("https://www.youtube.com/channel_switcher", {
+    waitUntil: "domcontentloaded",
+    timeout: 45_000,
+  });
+  await page
+    .locator("ytd-account-item-renderer, ytd-channel-switcher-page-renderer, tp-yt-paper-item, a[href*='/channel/']")
+    .first()
+    .waitFor({ state: "attached", timeout: 12_000 })
+    .catch(() => {});
+  await page.waitForTimeout(2000);
+
+  const switcherUrl = page.url().toLowerCase();
+  if (switcherUrl.includes("accounts.google.com") || switcherUrl.includes("accountchooser")) {
+    return { switched: false, reason: "Redirected to Google sign-in while opening YouTube channel switcher." };
+  }
+
+  const normalizedExpectedHandle = normalizeHandle(options.expectedHandle);
+  const normalizedExpectedName = normalizeHandle(options.expectedChannelName);
+
+  const matchedText = await page.evaluate(
+    ({ expectedId, expectedHandleNorm, expectedNameNorm }) => {
+      for (const old of Array.from(document.querySelectorAll("[data-vespera-channel-target]"))) {
+        old.removeAttribute("data-vespera-channel-target");
+      }
+      const norm = (s: string) => s.trim().replace(/^@+/, "").toLowerCase();
+      const candidates = Array.from(
+        document.querySelectorAll(
+          "ytd-account-item-renderer, tp-yt-paper-item, a.yt-simple-endpoint, ytd-compact-link-renderer, [role='button'], [role='menuitem'], a[href*='/channel/']",
+        ),
+      );
+      let bestEl: Element | null = null;
+      let bestScore = 0;
+      let bestLabel = "";
+
+      for (const el of candidates) {
+        const html = (el as HTMLElement).outerHTML ?? "";
+        const text = ((el as HTMLElement).innerText || el.textContent || "").trim();
+        if (!text || text.length > 350) continue;
+        const lowerText = text.toLowerCase();
+        const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        let score = 0;
+
+        if (expectedId && (html.includes(expectedId) || text.includes(expectedId))) {
+          score = Math.max(score, 100);
+        }
+        if (expectedHandleNorm) {
+          const handleToken = `@${expectedHandleNorm}`;
+          if (lowerText.includes(handleToken)) {
+            score = Math.max(score, 95);
+          } else if (lines.some(l => norm(l) === expectedHandleNorm)) {
+            score = Math.max(score, 90);
+          }
+        }
+        if (expectedNameNorm && lines.some(l => norm(l) === expectedNameNorm)) {
+          score = Math.max(score, 85);
+        }
+
+        if (score > 0 && el.tagName.toLowerCase() === "ytd-account-item-renderer") {
+          score += 5;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestEl = el;
+          bestLabel = lines.slice(0, 2).join(" / ");
+        }
+      }
+
+      if (!bestEl) return null;
+      bestEl.setAttribute("data-vespera-channel-target", "1");
+      bestEl.scrollIntoView({ block: "center" });
+      return bestLabel;
+    },
+    {
+      expectedId: options.expectedChannelId ?? "",
+      expectedHandleNorm: normalizedExpectedHandle,
+      expectedNameNorm: normalizedExpectedName,
+    },
+  ).catch(() => null);
+
+  if (!matchedText) {
+    return {
+      switched: false,
+      reason: `Could not find '${options.expectedChannelName ?? options.expectedHandle}' (${options.expectedHandle}) in YouTube channel switcher.`,
+    };
+  }
+
+  const target = page.locator('[data-vespera-channel-target="1"]').first();
+  await target.click({ timeout: 10_000 });
+  await page.waitForLoadState("domcontentloaded", { timeout: 20_000 }).catch(() => {});
+  await page.waitForTimeout(3000);
+
+  const destination =
+    options.targetStudioUrl
+    ?? (options.expectedChannelId
+      ? `https://studio.youtube.com/channel/${options.expectedChannelId}`
+      : "https://studio.youtube.com/");
+  await page.goto(destination, { waitUntil: "domcontentloaded", timeout: 45_000 });
+  await waitForPlatformHydration(page, "youtube");
+  const skipBtn = page.getByText(/skip to youtube studio/i).first();
+  if (await skipBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+    await skipBtn.click().catch(() => {});
+    await waitForPlatformHydration(page, "youtube");
+  }
+
+  return { switched: true, reason: `Switched Brand Account via channel_switcher (${matchedText}).` };
+}
+
 async function inspectPlatformPage(
   page: Page,
   platform: string,
@@ -677,6 +912,7 @@ async function inspectPlatformPage(
   targetUrl: string,
   evidenceDir: string,
   channelId: string,
+  options: InspectPlatformOptions = {},
 ): Promise<SessionCheckResult> {
   const checkedAt = new Date().toISOString();
   await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
@@ -714,21 +950,125 @@ async function inspectPlatformPage(
   }
 
   let observedHandle: string | undefined;
-  if (detection.status === "signed_in") {
-    const regex = new RegExp(`(?:@|u/)?${escapeRegExp(normalizeHandle(expectedHandle).replace(/^u\//, ""))}\\b`, "i");
-    const match = regex.exec(bodyText) ?? regex.exec(url);
-    if (match) {
-      observedHandle = expectedHandle;
-    } else if (platform === "youtube") {
+  let observedChannelId: string | undefined;
+
+  if (detection.status === "signed_in" && platform === "youtube") {
+    const expectedChannelId =
+      options.expectedChannelId
+      ?? (await resolveYouTubeChannelIdFromHandle(expectedHandle, options.fetchImpl));
+
+    const readYouTubeIdentity = async () => {
+      const curUrl = page.url();
+      const curBody = (await page.locator("body").innerText().catch(() => "")).slice(0, 8000);
+      const chanId = extractYouTubeChannelIdFromUrl(curUrl);
       const ytTitle = await page
         .locator("#entity-name, .entity-name, ytcp-navigation-drawer #channel-title")
         .first()
         .innerText()
         .catch(() => "");
-      const sidebarMatch = /\bYour channel\s*\n\s*([^\n]{2,60})/i.exec(bodyText);
-      const candidate = ytTitle.trim() || sidebarMatch?.[1]?.trim();
-      if (candidate) observedHandle = candidate;
-    } else {
+      const sidebarMatch = /\bYour channel\s*\n\s*([^\n]{2,60})/i.exec(curBody);
+      const handleRegex = new RegExp(`(?:@)?${escapeRegExp(normalizeHandle(expectedHandle))}\\b`, "i");
+      const titleLine = ytTitle.trim().split(/\r?\n/)[0]?.trim() || sidebarMatch?.[1]?.trim();
+      const obsHandle = titleLine || (handleRegex.test(curBody) || handleRegex.test(curUrl) ? expectedHandle : undefined);
+      return { curUrl, curBody, chanId, obsHandle };
+    };
+
+    let ytState = await readYouTubeIdentity();
+    url = ytState.curUrl;
+    bodyText = ytState.curBody;
+    observedChannelId = ytState.chanId;
+    observedHandle = ytState.obsHandle;
+
+    let idCheck = verifyYouTubeChannelIdentity({
+      expectedHandle,
+      expectedChannelName: options.expectedChannelName,
+      expectedChannelId,
+      observedHandle,
+      observedChannelId,
+    });
+
+    if (!idCheck.ok && (options.allowYouTubeAutoSwitch ?? true)) {
+      console.warn(
+        `[auth] YouTube channel mismatch for ${channelId}: ${idCheck.reason ?? "unknown"}; trying Brand Account switcher...`,
+      );
+      const sw = await switchYouTubeBrandAccount(page, {
+        expectedHandle,
+        expectedChannelName: options.expectedChannelName,
+        expectedChannelId,
+        targetStudioUrl: expectedChannelId ? `https://studio.youtube.com/channel/${expectedChannelId}` : targetUrl,
+      });
+      ytState = await readYouTubeIdentity();
+      url = ytState.curUrl;
+      bodyText = ytState.curBody;
+      observedChannelId = ytState.chanId;
+      observedHandle = ytState.obsHandle;
+
+      detection = detectAuthOrChallengeSnapshot(url, bodyText, "youtube");
+      if (detection.status === "signed_in" && detectYouTubeStudioBrokenState(bodyText)) {
+        detection = {
+          status: "logged_out",
+          reason: "YouTube Studio returned 'Oops, something went wrong' after switching channel.",
+        };
+      }
+      if (detection.status === "signed_in") {
+        idCheck = verifyYouTubeChannelIdentity({
+          expectedHandle,
+          expectedChannelName: options.expectedChannelName,
+          expectedChannelId,
+          observedHandle,
+          observedChannelId,
+        });
+        if (!idCheck.ok) {
+          detection = {
+            status: "wrong_account",
+            reason: sw.switched ? idCheck.reason : `${idCheck.reason} ${sw.reason ?? ""}`.trim(),
+          };
+        }
+      }
+    } else if (!idCheck.ok) {
+      detection = { status: "wrong_account", reason: idCheck.reason };
+    }
+  } else if (detection.status === "signed_in") {
+    const regex = new RegExp(`(?:@|u/)?${escapeRegExp(normalizeHandle(expectedHandle).replace(/^u\//, ""))}\\b`, "i");
+    const match = regex.exec(bodyText) ?? regex.exec(url);
+    if (match) {
+      observedHandle = expectedHandle;
+    }
+
+    let profileObserved: string | undefined;
+    if (platform === "reddit") {
+      const redditBadge = await page
+        .locator('[data-testid="user-drawer-button"], #USER_DROPDOWN_ID, header a[href^="/user/"]')
+        .first()
+        .innerText()
+        .catch(() => "");
+      const m = /\bu\/([A-Za-z0-9_-]{2,30})\b/.exec(redditBadge);
+      if (m) profileObserved = `u/${m[1]}`;
+    } else if (platform === "x") {
+      const xSwitcher = await page
+        .locator('[data-testid="SideNav_AccountSwitcher_Button"]')
+        .first()
+        .innerText()
+        .catch(() => "");
+      const m = /@[A-Za-z0-9_]{1,30}/.exec(xSwitcher);
+      if (m) profileObserved = m[0];
+    } else if (platform === "tiktok") {
+      const ttHref = await page
+        .locator('a[data-e2e="profile-icon"], [data-e2e="nav-profile"] a[href*="/@"], header a[href^="/@"]')
+        .first()
+        .getAttribute("href")
+        .catch(() => "");
+      const m = /@([A-Za-z0-9._-]{2,40})/.exec(ttHref ?? "");
+      if (m) profileObserved = `@${m[1]}`;
+    }
+
+    if (profileObserved) {
+      observedHandle = profileObserved;
+      const nonYtCheck = verifyNonYouTubeHandleIfObserved(expectedHandle, profileObserved, platform);
+      if (!nonYtCheck.ok) {
+        detection = { status: "wrong_account", reason: nonYtCheck.reason };
+      }
+    } else if (!observedHandle) {
       const redditHandle = /\bu\/([A-Za-z0-9_-]{2,30})\b/.exec(bodyText);
       const anyHandle = /@[A-Za-z0-9._-]{2,40}/.exec(bodyText);
       if (platform === "reddit" && redditHandle) observedHandle = `u/${redditHandle[1]}`;
@@ -748,6 +1088,7 @@ async function inspectPlatformPage(
     status: detection.status,
     expectedHandle,
     observedHandle,
+    observedChannelId,
     checkedAt,
     url,
     screenshotFile: shotName,
@@ -816,9 +1157,16 @@ export class EdgeStudioAdapter implements PublishAdapter {
 
   resolveConnectionUrls(connection: ChannelConnection): { loginUrl: string; composeUrl: string; analyticsUrl?: string } {
     const def = this.resolvePlatformDef(connection.platform);
-    const loginUrl = connection.customLoginUrl ?? def?.loginUrl ?? "https://www.google.com/";
-    const composeUrl = connection.customComposeUrl ?? def?.composeUrl ?? loginUrl;
-    const analyticsUrl = connection.customAnalyticsUrl ?? def?.analyticsUrl ?? loginUrl;
+    const ytChannelId =
+      connection.platform === "youtube"
+      && typeof connection.metadata?.youtubeChannelId === "string"
+      && /^UC[A-Za-z0-9_-]{18,}$/.test(connection.metadata.youtubeChannelId)
+        ? connection.metadata.youtubeChannelId
+        : undefined;
+    const ytStudioUrl = ytChannelId ? `https://studio.youtube.com/channel/${ytChannelId}` : undefined;
+    const loginUrl = connection.customLoginUrl ?? ytStudioUrl ?? def?.loginUrl ?? "https://www.google.com/";
+    const composeUrl = connection.customComposeUrl ?? ytStudioUrl ?? def?.composeUrl ?? loginUrl;
+    const analyticsUrl = connection.customAnalyticsUrl ?? ytStudioUrl ?? def?.analyticsUrl ?? loginUrl;
     return { loginUrl, composeUrl, analyticsUrl };
   }
 
@@ -911,7 +1259,9 @@ export class EdgeStudioAdapter implements PublishAdapter {
           const page = ctx.pages()[0] ?? await ctx.newPage();
           for (const conn of otherTargets) {
             const { loginUrl } = this.resolveConnectionUrls(conn);
-            const res = await inspectPlatformPage(page, conn.platform, conn.handle, loginUrl, this.evidenceDir, channel.id);
+            const res = await inspectPlatformPage(page, conn.platform, conn.handle, loginUrl, this.evidenceDir, channel.id, {
+              expectedChannelName: channel.name,
+            });
             results.push(res);
           }
         } finally {
@@ -929,7 +1279,13 @@ export class EdgeStudioAdapter implements PublishAdapter {
           const page = ctx.pages()[0] ?? await ctx.newPage();
           for (const conn of youtubeTargets) {
             const { loginUrl } = this.resolveConnectionUrls(conn);
-            const res = await inspectPlatformPage(page, conn.platform, conn.handle, loginUrl, this.evidenceDir, channel.id);
+            const expectedChannelId =
+              typeof conn.metadata?.youtubeChannelId === "string" ? conn.metadata.youtubeChannelId : undefined;
+            const res = await inspectPlatformPage(page, conn.platform, conn.handle, loginUrl, this.evidenceDir, channel.id, {
+              expectedChannelName: channel.name,
+              expectedChannelId,
+              allowYouTubeAutoSwitch: true,
+            });
             results.push(res);
           }
         } finally {
@@ -969,6 +1325,10 @@ export class EdgeStudioAdapter implements PublishAdapter {
 
       try {
         const page = ctx.pages()[0] ?? await ctx.newPage();
+        const expectedYouTubeId =
+          job.platform === "youtube" && typeof connection.metadata?.youtubeChannelId === "string"
+            ? connection.metadata.youtubeChannelId
+            : undefined;
         const check = await inspectPlatformPage(
           page,
           job.platform,
@@ -976,8 +1336,25 @@ export class EdgeStudioAdapter implements PublishAdapter {
           options.dryRun ? loginUrl : composeUrl,
           this.evidenceDir,
           channel.id,
+          {
+            expectedChannelName: channel.name,
+            expectedChannelId: expectedYouTubeId,
+            allowYouTubeAutoSwitch: true,
+          },
         );
 
+        if (check.status === "wrong_account") {
+          return {
+            status: "needs_human_action",
+            wrongAccount: true,
+            observedHandle: check.observedHandle,
+            observedChannelId: check.observedChannelId,
+            screenshotFile: check.screenshotFile,
+            message:
+              check.note
+              ?? `Wrong ${job.platform} channel active ('${check.observedHandle ?? check.observedChannelId ?? "unknown"}') instead of '${connection.handle}'.`,
+          };
+        }
         if (check.status === "logged_out") {
           return {
             status: "needs_login",
@@ -997,6 +1374,8 @@ export class EdgeStudioAdapter implements PublishAdapter {
           return {
             status: "queued",
             dryRun: true,
+            observedHandle: check.observedHandle,
+            observedChannelId: check.observedChannelId,
             screenshotFile: check.screenshotFile,
             message: `Dry-run passed: ${job.platform} ready for ${channel.id} (${connection.handle}).`,
           };
@@ -1011,7 +1390,9 @@ export class EdgeStudioAdapter implements PublishAdapter {
         }
 
         if (job.platform === "tiktok") return await this.runTikTokUpload(page, job, channel);
-        if (job.platform === "youtube") return await this.runYouTubeUpload(page, job, channel);
+        if (job.platform === "youtube") {
+          return await this.runYouTubeUpload(page, job, channel, check.observedChannelId ?? expectedYouTubeId);
+        }
         if (job.platform === "x") return await this.runXPost(page, job, channel);
         if (job.platform === "instagram") return await this.runInstagramReel(page, job, channel);
         if (job.platform === "facebook") return await this.runFacebookPost(page, job, channel);
@@ -1168,7 +1549,22 @@ export class EdgeStudioAdapter implements PublishAdapter {
     return null;
   }
 
-  private async runYouTubeUpload(page: Page, job: PublishJob, channel: ChannelConfig): Promise<ExecutionResult> {
+  private async runYouTubeUpload(
+    page: Page,
+    job: PublishJob,
+    channel: ChannelConfig,
+    expectedYouTubeChannelId?: string,
+  ): Promise<ExecutionResult> {
+    const activeChannelId = extractYouTubeChannelIdFromUrl(page.url());
+    if (expectedYouTubeChannelId && activeChannelId && activeChannelId !== expectedYouTubeChannelId) {
+      return {
+        status: "needs_human_action",
+        wrongAccount: true,
+        observedChannelId: activeChannelId,
+        screenshotFile: await this.saveShot(page, `${channel.id}-youtube-wrong-channel`),
+        message: `Wrong YouTube channel active before upload: saw '${activeChannelId}', expected '${expectedYouTubeChannelId}'.`,
+      };
+    }
     const createBtn = page.getByRole("button", { name: /create/i }).first();
     await createBtn.waitFor({ state: "visible", timeout: 25_000 });
     await createBtn.click();
