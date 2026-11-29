@@ -352,17 +352,21 @@ export function OverviewView({
                 const stateLabel =
                   state === "signed_in"
                     ? "Active"
-                    : state === "logged_out" || state === "challenge"
-                      ? "Needs Sign-in"
-                      : state === "off"
-                        ? "Paused"
-                        : "Ready";
+                    : state === "wrong_account"
+                      ? "Wrong Channel"
+                      : state === "logged_out" || state === "challenge"
+                        ? "Needs Sign-in"
+                        : state === "off"
+                          ? "Paused"
+                          : "Ready";
                 const badgeClass =
                   state === "signed_in"
                     ? "text-emerald-400"
-                    : state === "logged_out" || state === "challenge"
-                      ? "text-amber-400"
-                      : "text-[var(--text-muted)]";
+                    : state === "wrong_account"
+                      ? "text-rose-400"
+                      : state === "logged_out" || state === "challenge"
+                        ? "text-amber-400"
+                        : "text-[var(--text-muted)]";
                 const busy = focusedChannel && connectBusy === `${focusedChannel.id}:${pid}`;
 
                 return (

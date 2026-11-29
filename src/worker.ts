@@ -12,7 +12,7 @@ export const AUTO_RETRY_BACKOFF_MINUTES = [5, 15, 30] as const;
 export function isTransientRetryableError(message: string): boolean {
   if (!message) return false;
   if (
-    /missing video file|sha-256 mismatch|unknown channel|missing or disabled|connection '.*' is disabled|already said|rejected post|unsupported/i.test(
+    /missing video file|sha-256 mismatch|unknown channel|missing or disabled|connection '.*' is disabled|already said|rejected post|unsupported|wrong youtube channel|wrong_account|does not match expected/i.test(
       message,
     )
   ) {
@@ -149,6 +149,29 @@ export class PublishWorker {
       }).catch(() => {});
     } else if (
       result.status === "needs_human_action"
+      && (result.wrongAccount || /wrong\s+(?:youtube\s+channel|\w+\s+account)|wrong_account|does not match expected/i.test(result.message))
+    ) {
+      this.store.saveSessionCheck({
+        channelId: channel.id,
+        platform: job.platform,
+        status: "wrong_account",
+        expectedHandle: connection.handle,
+        observedHandle: result.observedHandle,
+        observedChannelId: result.observedChannelId,
+        checkedAt: finishedAt,
+        screenshotFile: result.screenshotFile,
+        note: formatFriendlyError(result.message),
+      });
+      await dispatchWebhookEvent(this.store, "session.wrong_account", {
+        channelId: channel.id,
+        platform: job.platform,
+        handle: connection.handle,
+        jobId: job.id,
+        title: job.title,
+        message: formatFriendlyError(result.message),
+      }).catch(() => {});
+    } else if (
+      result.status === "needs_human_action"
       && /verify it's you|confirm it's really you|challenge|captcha|security check|suspended/i.test(result.message)
     ) {
       this.store.saveSessionCheck({
@@ -169,6 +192,11 @@ export class PublishWorker {
         message: formatFriendlyError(result.message),
       }).catch(() => {});
     } else if (result.status === "published" || result.status === "scheduled") {
+      if (result.observedChannelId) {
+        this.store.setConnectionMetadata(channel.id, job.platform, {
+          youtubeChannelId: result.observedChannelId,
+        });
+      }
       this.store.touchConnectionVerified(channel.id, job.platform, finishedAt);
     }
 

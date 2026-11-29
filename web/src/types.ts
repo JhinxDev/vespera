@@ -9,7 +9,7 @@ export type JobStatus =
   | "needs_human_action"
   | "cancelled";
 
-export type SessionState = "signed_in" | "logged_out" | "challenge" | "unconnected" | "unknown";
+export type SessionState = "signed_in" | "wrong_account" | "logged_out" | "challenge" | "unconnected" | "unknown";
 
 export type AdapterKind =
   | "edge_studio"
@@ -77,6 +77,7 @@ export interface ChannelConnection {
   lastCheckedAt?: string;
   evidenceFile?: string;
   sessionNote?: string;
+  metadata?: Record<string, unknown>;
 }
 
 export interface ChannelConfig {

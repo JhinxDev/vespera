@@ -235,6 +235,66 @@ test("HTTP server and MCP tools manage platforms, jobs, range media streaming, a
     assert.equal(afterRetry.status, "queued");
     assert.equal(afterRetry.attemptsCount, 1);
     assert.ok(afterRetry.nextRetryAt && Date.parse(afterRetry.nextRetryAt) > Date.now());
+
+    // Verify v1.2.1 YouTube channel ID lock persistence, wrong_account demotion (no retry), and PATCH remoteId/remoteUrl null clearing
+    store.saveSessionCheck({
+      channelId: ch.id,
+      platform: "youtube",
+      status: "signed_in",
+      expectedHandle: "@studio",
+      observedHandle: "@studio",
+      observedChannelId: "UCNLqv1r7rXSSFPFjMHO-Okw",
+      checkedAt: new Date().toISOString(),
+    });
+    const lockedConn = store.getChannel(ch.id)?.connections.find(c => c.id === ytConn.id);
+    assert.equal(lockedConn?.metadata.youtubeChannelId, "UCNLqv1r7rXSSFPFjMHO-Okw");
+
+    const wrongAccountEdge = {
+      execute: async () => ({
+        status: "needs_human_action" as const,
+        wrongAccount: true,
+        observedHandle: "Jhinx",
+        observedChannelId: "UC2nLZUCaR9dGO_0AsGskZjg",
+        message: "Wrong YouTube channel active: saw 'Jhinx' (UC2nLZUCaR9dGO_0AsGskZjg), expected '@studio' (UCNLqv1r7rXSSFPFjMHO-Okw).",
+      }),
+    } as unknown as EdgeStudioAdapter;
+    const wrongWorker = new PublishWorker(store, wrongAccountEdge, new YouTubeApiAdapter(), new WebhookAdapter());
+    const wrongJob = store.enqueueJob({
+      channelId: ch.id,
+      title: "Test Wrong Channel Block",
+      platform: "youtube",
+      targetDate: "2026-11-26",
+      publishAt: "2026-11-26T10:00:00",
+    }).job;
+    await wrongWorker.runSingleJob(wrongJob);
+    assert.equal(store.getJob(wrongJob.id)?.status, "needs_human_action");
+    assert.equal(store.getJob(wrongJob.id)?.nextRetryAt, undefined);
+    assert.equal(
+      store.getChannel(ch.id)?.connections.find(c => c.id === ytConn.id)?.sessionStatus,
+      "wrong_account",
+    );
+
+    store.updateJob(wrongJob.id, {
+      status: "published",
+      remoteId: "MlUUh5dtwe4",
+      remoteUrl: "https://youtube.com/shorts/MlUUh5dtwe4",
+    });
+    const resetPatch = await fetch(`${base}/api/jobs/${wrongJob.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        status: "queued",
+        remoteId: null,
+        remoteUrl: null,
+        lastError: null,
+        nextRetryAt: null,
+        attemptsCount: 0,
+      }),
+    }).then(r => r.json() as Promise<{ ok: boolean; job: { status: string; remoteId?: string; remoteUrl?: string } }>);
+    assert.equal(resetPatch.ok, true);
+    assert.equal(resetPatch.job.status, "queued");
+    assert.equal(resetPatch.job.remoteId, undefined);
+    assert.equal(resetPatch.job.remoteUrl, undefined);
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     store.close();

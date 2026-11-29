@@ -2,9 +2,13 @@ import type { Page } from "playwright";
 import {
   clearProfileSessionRestore,
   detectAuthOrChallengeSnapshot,
+  extractYouTubeChannelIdFromUrl,
   formatFriendlyError,
   launchChannelEdge,
   normalizeHandle,
+  resolveYouTubeChannelIdFromHandle,
+  switchYouTubeBrandAccount,
+  verifyYouTubeChannelIdentity,
   withChannelProfileLock,
 } from "../adapters/edge-studio.js";
 import type { VesperaStore } from "../db.js";
@@ -33,12 +37,20 @@ async function scrapeYouTubeAnalytics(
   store: VesperaStore,
 ): Promise<{ snapshot: ChannelAnalyticsSnapshot; videosUpserted: number }> {
   const capturedAt = new Date().toISOString();
-  await page.goto("https://studio.youtube.com/", { waitUntil: "domcontentloaded", timeout: 45_000 });
+  const expectedChannelId =
+    typeof conn.metadata?.youtubeChannelId === "string" && /^UC[A-Za-z0-9_-]{18,}$/.test(conn.metadata.youtubeChannelId)
+      ? conn.metadata.youtubeChannelId
+      : await resolveYouTubeChannelIdFromHandle(conn.handle);
+  const startUrl = expectedChannelId
+    ? `https://studio.youtube.com/channel/${expectedChannelId}`
+    : "https://studio.youtube.com/";
+
+  await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
   await page.locator("ytcp-entity-page, #create-icon, ytcp-home-page").first().waitFor({ state: "attached", timeout: 15_000 }).catch(() => {});
   await page.waitForTimeout(1800);
 
-  const bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 10_000);
-  const auth = detectAuthOrChallengeSnapshot(page.url(), bodyText, "youtube");
+  let bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 10_000);
+  let auth = detectAuthOrChallengeSnapshot(page.url(), bodyText, "youtube");
   if (auth.status !== "signed_in") {
     if (auth.status === "logged_out" || auth.status === "challenge") {
       store.saveSessionCheck({
@@ -61,6 +73,96 @@ async function scrapeYouTubeAnalytics(
       }),
       videosUpserted: 0,
     };
+  }
+
+  let observedChannelId = extractYouTubeChannelIdFromUrl(page.url());
+  let observedHandle = await page
+    .locator("#entity-name, .entity-name, ytcp-navigation-drawer #channel-title")
+    .first()
+    .innerText()
+    .then(t => t.trim().split(/\r?\n/)[0]?.trim() || undefined)
+    .catch(() => undefined);
+
+  let idCheck = verifyYouTubeChannelIdentity({
+    expectedHandle: conn.handle,
+    expectedChannelName: channel.name,
+    expectedChannelId,
+    observedHandle,
+    observedChannelId,
+  });
+
+  if (!idCheck.ok) {
+    await switchYouTubeBrandAccount(page, {
+      expectedHandle: conn.handle,
+      expectedChannelName: channel.name,
+      expectedChannelId,
+      targetStudioUrl: startUrl,
+    });
+    bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 10_000);
+    auth = detectAuthOrChallengeSnapshot(page.url(), bodyText, "youtube");
+    if (auth.status !== "signed_in") {
+      store.saveSessionCheck({
+        channelId: channel.id,
+        platform: "youtube",
+        status: auth.status,
+        expectedHandle: conn.handle,
+        checkedAt: capturedAt,
+        url: page.url(),
+        note: formatFriendlyError(auth.reason),
+      });
+      return {
+        snapshot: store.recordChannelSnapshot({
+          channelId: channel.id,
+          platform: "youtube",
+          capturedAt,
+          note: auth.reason ?? "YouTube Studio not signed in after switch",
+          rawJson: { url: page.url(), status: auth.status },
+        }),
+        videosUpserted: 0,
+      };
+    }
+    observedChannelId = extractYouTubeChannelIdFromUrl(page.url());
+    observedHandle = await page
+      .locator("#entity-name, .entity-name, ytcp-navigation-drawer #channel-title")
+      .first()
+      .innerText()
+      .then(t => t.trim().split(/\r?\n/)[0]?.trim() || undefined)
+      .catch(() => undefined);
+    idCheck = verifyYouTubeChannelIdentity({
+      expectedHandle: conn.handle,
+      expectedChannelName: channel.name,
+      expectedChannelId,
+      observedHandle,
+      observedChannelId,
+    });
+  }
+
+  if (!idCheck.ok) {
+    store.saveSessionCheck({
+      channelId: channel.id,
+      platform: "youtube",
+      status: "wrong_account",
+      expectedHandle: conn.handle,
+      observedHandle,
+      observedChannelId,
+      checkedAt: capturedAt,
+      url: page.url(),
+      note: idCheck.reason,
+    });
+    return {
+      snapshot: store.recordChannelSnapshot({
+        channelId: channel.id,
+        platform: "youtube",
+        capturedAt,
+        note: idCheck.reason ?? "Wrong YouTube channel active during analytics sync",
+        rawJson: { url: page.url(), status: "wrong_account", observedChannelId, observedHandle },
+      }),
+      videosUpserted: 0,
+    };
+  }
+
+  if (observedChannelId) {
+    store.setConnectionMetadata(channel.id, "youtube", { youtubeChannelId: observedChannelId });
   }
   store.touchConnectionVerified(channel.id, "youtube", capturedAt);
 

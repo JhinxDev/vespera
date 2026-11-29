@@ -127,6 +127,8 @@ function getDiscordEmbedMeta(event: string): { title: string; color: number } {
     case "job.needs_human_action":
     case "session.challenge":
       return { title: "Verification / Action Required", color: 0xf59e0b };
+    case "session.wrong_account":
+      return { title: "Wrong Channel / Account Active", color: 0xf43f5e };
     case "job.retrying":
       return { title: "Publish Auto-Retry Scheduled", color: 0xf59e0b };
     case "job.published":

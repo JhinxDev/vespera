@@ -824,6 +824,28 @@ export class VesperaStore {
     return count;
   }
 
+  setConnectionMetadata(
+    channelId: string,
+    platform: string,
+    patch: Record<string, unknown>,
+  ): void {
+    const channel = this.getChannel(channelId);
+    if (!channel) return;
+    const conn = channel.connections.find(c => c.platform === platform);
+    if (!conn) return;
+    const nextMeta = { ...conn.metadata };
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined || v === null) {
+        delete nextMeta[k];
+      } else {
+        nextMeta[k] = v;
+      }
+    }
+    this.db
+      .prepare("UPDATE channel_connections SET metadata_json = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(nextMeta), new Date().toISOString(), conn.id);
+  }
+
   saveSessionCheck(result: SessionCheckResult): void {
     const now = new Date().toISOString();
     this.db.prepare(`
@@ -845,6 +867,11 @@ export class VesperaStore {
       result.channelId,
       result.platform,
     );
+    if (result.status === "signed_in" && result.observedChannelId) {
+      this.setConnectionMetadata(result.channelId, result.platform, {
+        youtubeChannelId: result.observedChannelId,
+      });
+    }
     if (result.status === "signed_in") {
       const requeued = this.requeueNeedsLoginJobs(result.channelId, result.platform);
       const requeuedFailed = this.requeueSessionBrokenFailedJobs(result.channelId, result.platform);
@@ -1041,6 +1068,8 @@ export class VesperaStore {
       publishAt: string;
       publishNowIfPastSlot: boolean;
       payload: PublishJobPayload;
+      remoteId: string | null;
+      remoteUrl: string | null;
       lastError: string | null;
       nextRetryAt: string | null;
       attemptsCount: number;
@@ -1056,6 +1085,8 @@ export class VesperaStore {
       publishAt: patch.publishAt ?? job.publishAt,
       publishNowIfPastSlot: patch.publishNowIfPastSlot ?? job.publishNowIfPastSlot,
       payload: patch.payload ? { ...job.payload, ...patch.payload } : job.payload,
+      remoteId: patch.remoteId === undefined ? job.remoteId : patch.remoteId ?? undefined,
+      remoteUrl: patch.remoteUrl === undefined ? job.remoteUrl : patch.remoteUrl ?? undefined,
       lastError: patch.lastError === undefined ? job.lastError : patch.lastError ?? undefined,
       nextRetryAt: patch.nextRetryAt === undefined ? job.nextRetryAt : patch.nextRetryAt ?? undefined,
       attemptsCount: patch.attemptsCount !== undefined ? patch.attemptsCount : job.attemptsCount,

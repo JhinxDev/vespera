@@ -4,6 +4,11 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.2.1 - 2026-11-28
+
+- **Fail-closed YouTube Brand Account identity lock**: automatically detect active channel `UC...` IDs in YouTube Studio, verify active identity against each connection's expected handle / locked `youtubeChannelId`, auto-switch Brand Accounts via `youtube.com/channel_switcher` when a shared Google login defaults to a different channel, and fail closed with `wrong_account` (`Wrong Channel`) before uploading or scraping analytics if a mismatch persists.
+- **Worker, UI & API job recovery support**: prevent auto-retry loops on channel mismatches, dispatch `session.wrong_account` webhook/Discord alerts, display `WRONG CHANNEL` status and locked YouTube `UC...` badges in Channels & Overview, and support clearing `remoteId` / `remoteUrl` via `PATCH /api/jobs/:id`.
+
 ## 1.2.0 - 2026-11-28
 
 - **Truthful session status & one-time Live Browser auth**: synchronize connection state (`signed_in`, `logged_out`, `challenge`) directly from publish worker and analytics outcomes, distinguish `Live Browser` vs `OAuth2` vs `Cookie Sync` auth provenance, and re-queue both `needs_login` and broken-session `failed` jobs automatically after verified sign-in.

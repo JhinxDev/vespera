@@ -8,6 +8,7 @@ export type AdapterKind =
 
 export type SessionState =
   | "signed_in"
+  | "wrong_account"
   | "logged_out"
   | "challenge"
   | "unconnected"
@@ -349,6 +350,7 @@ export interface SessionCheckResult {
   status: SessionState;
   expectedHandle: string;
   observedHandle?: string;
+  observedChannelId?: string;
   checkedAt: string;
   url?: string;
   screenshotFile?: string;
@@ -358,6 +360,9 @@ export interface SessionCheckResult {
 export interface ExecutionResult {
   status: JobStatus;
   dryRun?: boolean;
+  wrongAccount?: boolean;
+  observedHandle?: string;
+  observedChannelId?: string;
   remoteId?: string;
   remoteUrl?: string;
   screenshotFile?: string;
