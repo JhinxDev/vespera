@@ -1,7 +1,7 @@
 import { ArrowUpRight, Film, Link2, Monitor, Plus, RefreshCw, Sparkles } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, formatFriendlyError, formatTimeDisplay, statusColorClasses } from "../api";
-import type { BootstrapPayload, ChannelConnection, LiveBrowserSession, PlatformDefinition, PublishJob } from "../types";
+import type { BootstrapPayload, ChannelAnalyticsGroup, LiveBrowserSession, PlatformDefinition, PublishJob } from "../types";
 import { PlatformIcon } from "./PlatformIcon";
 import type { NotifyFn } from "./ToastStack";
 
@@ -18,8 +18,6 @@ interface Props {
   onNotify: NotifyFn;
   onRefresh: () => Promise<void>;
 }
-
-const FEATURED_PLATFORMS = ["youtube", "tiktok", "instagram", "x", "facebook", "reddit"];
 
 function jobUrgencyRank(status: PublishJob["status"]): number {
   switch (status) {
@@ -63,6 +61,14 @@ function statusDotClass(status: PublishJob["status"]): string {
   }
 }
 
+function formatNextSlot(iso: string | undefined, todayIso: string): string {
+  if (!iso) return "Nothing scheduled";
+  const datePart = iso.slice(0, 10);
+  const timePart = formatTimeDisplay(iso);
+  if (datePart === todayIso) return `Next: Today ${timePart}`;
+  return `Next: ${datePart} ${timePart}`;
+}
+
 export function OverviewView({
   data,
   activeChannelId,
@@ -95,13 +101,12 @@ export function OverviewView({
     if (activeChannelId !== "all") {
       return data.channels.find(c => c.id === activeChannelId) ?? data.channels[0];
     }
-    return data.channels[0];
+    return undefined;
   }, [data.channels, activeChannelId]);
 
   const scopedJobs = useMemo(() => {
-    return activeChannelId === "all"
-      ? data.jobs
-      : data.jobs.filter(j => j.channelId === activeChannelId);
+    return (activeChannelId === "all" ? data.jobs : data.jobs.filter(j => j.channelId === activeChannelId))
+      .filter(j => j.status !== "cancelled");
   }, [data.jobs, activeChannelId]);
 
   const todayIso = new Date().toLocaleDateString("en-CA");
@@ -115,7 +120,7 @@ export function OverviewView({
       const iso = dt.toISOString().slice(0, 10);
       const dayJobs = scopedJobs.filter(j => j.targetDate === iso);
       const published = dayJobs.filter(j => j.status === "published").length;
-      const scheduled = dayJobs.filter(j => j.status === "scheduled" || j.status === "queued").length;
+      const scheduled = dayJobs.filter(j => j.status === "scheduled" || j.status === "queued" || j.status === "running").length;
       return {
         iso,
         dow: dt.toLocaleDateString("en-US", { weekday: "short", timeZone: "UTC" }),
@@ -134,20 +139,36 @@ export function OverviewView({
   });
   const activeBar = weekSeries[selectedDayIdx] ?? weekSeries[0];
 
-  // Connected Platforms sub-cards (My Wallet aesthetic) from focused workspace
-  const walletCards = useMemo(() => {
-    const conns = focusedChannel?.connections ?? [];
-    const byPlat = new Map<string, ChannelConnection>();
-    for (const c of conns) byPlat.set(c.platform, c);
+  const intel = data.analytics.intelligence;
+  const visibleChannelGroups: ChannelAnalyticsGroup[] = useMemo(() => {
+    const groups = intel.channelBreakdown ?? [];
+    if (activeChannelId === "all") return groups;
+    return groups.filter(g => g.channelId === activeChannelId);
+  }, [intel.channelBreakdown, activeChannelId]);
 
-    return FEATURED_PLATFORMS.map(pid => {
-      const conn = byPlat.get(pid);
-      const def = platformById.get(pid);
-      return { pid, def, conn };
-    });
-  }, [focusedChannel, platformById]);
+  const heroTotals = useMemo(() => {
+    const views = visibleChannelGroups.reduce((s, g) => s + g.totalViews, 0);
+    const followers = visibleChannelGroups.reduce((s, g) => s + g.totalFollowers, 0);
+    const publishedCount = scopedJobs.filter(j => j.status === "published").length;
+    const scheduledCount = scopedJobs.filter(j => j.status === "scheduled" || j.status === "queued" || j.status === "running").length;
+    const attentionCount = scopedJobs.filter(
+      j => j.status === "failed" || j.status === "needs_login" || j.status === "needs_human_action",
+    ).length;
+    const activeConns = (activeChannelId === "all" ? data.channels : focusedChannel ? [focusedChannel] : [])
+      .flatMap(ch => ch.connections.filter(c => c.enabled));
+    const signedIn = activeConns.filter(c => c.sessionStatus === "signed_in").length;
+    return {
+      views,
+      followers,
+      publishedCount,
+      scheduledCount,
+      attentionCount,
+      signedIn,
+      totalConns: activeConns.length,
+    };
+  }, [visibleChannelGroups, scopedJobs, data.channels, activeChannelId, focusedChannel]);
 
-  // Group Upcoming Releases cleanly into unique episodes, prioritizing actionable episodes over already-published ones
+  // Group Upcoming Releases cleanly into unique non-cancelled episodes
   const upcomingEpisodes = useMemo(() => {
     const ordered = [...scopedJobs].sort((a, b) => a.publishAt.localeCompare(b.publishAt));
     const groups = new Map<
@@ -168,7 +189,7 @@ export function OverviewView({
       }
     }
     const actionableRank = (jobs: PublishJob[]) => {
-      const allDone = jobs.every(j => j.status === "published" || j.status === "cancelled");
+      const allDone = jobs.every(j => j.status === "published");
       return allDone ? 1 : 0;
     };
     return Array.from(groups.values())
@@ -187,15 +208,6 @@ export function OverviewView({
       })
       .slice(0, 5);
   }, [scopedJobs]);
-
-  const intel = data.analytics.intelligence;
-  const hasViews = intel.summary.totalViews > 0;
-  const publishedCount = data.summary.jobsByStatus.published ?? 0;
-  const scheduledCount = (data.summary.jobsByStatus.scheduled ?? 0) + (data.summary.jobsByStatus.queued ?? 0);
-  const attentionCount =
-    (data.summary.jobsByStatus.failed ?? 0) +
-    (data.summary.jobsByStatus.needs_login ?? 0) +
-    (data.summary.jobsByStatus.needs_human_action ?? 0);
 
   async function handleQuickFixJob(job: PublishJob) {
     setConnectBusy(`job:${job.id}`);
@@ -263,32 +275,44 @@ export function OverviewView({
     }
   }
 
+  const cardDisplayChannel = focusedChannel ?? data.channels[0];
+  const cardChannelGroup = visibleChannelGroups.find(g => g.channelId === cardDisplayChannel?.id)
+    ?? intel.channelBreakdown?.find(g => g.channelId === cardDisplayChannel?.id);
+  const activeWalletConns = (cardDisplayChannel?.connections ?? []).filter(c => c.enabled);
+  const pausedWalletCount = (cardDisplayChannel?.connections ?? []).filter(c => !c.enabled).length;
+
   return (
     <div className="space-y-4">
-      {/* Top Row: Hero Bento (Reach + Connected Platforms) & Publishing Overview Bar Chart */}
+      {/* Top Row: Hero Bento (Scoped Reach + Channel-First Active Platforms) & Publishing Overview Bar Chart */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        <section className="vsp-card p-5 xl:col-span-7 flex flex-col justify-between gap-5">
+        <section className="vsp-card p-5 xl:col-span-7 flex flex-col justify-between gap-4">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div>
               <div className="flex items-center gap-2 text-xs font-medium text-[var(--text-secondary)]">
                 <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                <span>{hasViews ? "Synced Channel Reach & Output" : "Scheduled Output & Active Reach"}</span>
+                <span>
+                  {focusedChannel ? `${focusedChannel.name} Reach & Output` : "Synced Reach & Output"}
+                </span>
               </div>
-              <div className="mt-2 flex flex-wrap items-baseline gap-3">
+              <div className="mt-2 flex flex-wrap items-baseline gap-2.5">
                 <span className="text-3xl font-semibold tracking-tight tabular-nums sm:text-4xl">
-                  {hasViews ? intel.summary.totalViews.toLocaleString() : `${data.summary.totalJobs} Posts`}
+                  {heroTotals.views > 0 ? heroTotals.views.toLocaleString() : `${scopedJobs.length} Posts`}
+                </span>
+                <span className="inline-flex items-center rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 font-mono-num text-[11px] font-semibold text-sky-400">
+                  {heroTotals.followers.toLocaleString()} followers
                 </span>
                 <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-400 tabular-nums">
-                  {publishedCount} published · {scheduledCount} queued
+                  {heroTotals.publishedCount} published · {heroTotals.scheduledCount} queued
                 </span>
-                {attentionCount > 0 && (
+                {heroTotals.attentionCount > 0 && (
                   <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/35 bg-rose-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-rose-400 tabular-nums">
-                    {attentionCount} need attention
+                    {heroTotals.attentionCount} need attention
                   </span>
                 )}
               </div>
               <p className="mt-1 text-xs text-[var(--text-muted)]">
-                {data.summary.signedInConnections} of {data.summary.connections} accounts signed in across {data.summary.channels} channels
+                {heroTotals.signedIn} of {heroTotals.totalConns} active accounts signed in
+                {activeChannelId === "all" ? ` across ${data.channels.length} channels` : ""}
               </p>
             </div>
 
@@ -312,12 +336,12 @@ export function OverviewView({
             </div>
           </div>
 
-          {/* Connected Platforms "My Wallet" sub-grid */}
+          {/* Channel-First Connected Workspaces (Active platforms only + live metrics) */}
           <div className="border-t border-[var(--border-subtle)] pt-4">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-xs font-semibold text-[var(--text-primary)]">
-                  Connected Platforms
+                  Active Platforms
                 </h2>
                 <div className="flex flex-wrap items-center gap-1">
                   {data.channels.map(ch => (
@@ -326,7 +350,7 @@ export function OverviewView({
                       type="button"
                       onClick={() => onSelectChannel(ch.id)}
                       className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                        focusedChannel?.id === ch.id
+                        cardDisplayChannel?.id === ch.id
                           ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold"
                           : "bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                       }`}
@@ -342,13 +366,15 @@ export function OverviewView({
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 <Plus className="h-3 w-3" />
-                Add New
+                {pausedWalletCount > 0 ? `+${pausedWalletCount} Paused · Manage` : "Manage"}
               </button>
             </div>
 
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-              {walletCards.map(({ pid, def, conn }) => {
-                const state = conn?.enabled === false ? "off" : conn?.sessionStatus ?? "unconnected";
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {activeWalletConns.map(conn => {
+                const def = platformById.get(conn.platform);
+                const metrics = cardChannelGroup?.platforms.find(p => p.platform === conn.platform);
+                const state = conn.sessionStatus ?? "unconnected";
                 const stateLabel =
                   state === "signed_in"
                     ? "Active"
@@ -356,9 +382,7 @@ export function OverviewView({
                       ? "Wrong Channel"
                       : state === "logged_out" || state === "challenge"
                         ? "Needs Sign-in"
-                        : state === "off"
-                          ? "Paused"
-                          : "Ready";
+                        : "Ready";
                 const badgeClass =
                   state === "signed_in"
                     ? "text-emerald-400"
@@ -367,28 +391,34 @@ export function OverviewView({
                       : state === "logged_out" || state === "challenge"
                         ? "text-amber-400"
                         : "text-[var(--text-muted)]";
-                const busy = focusedChannel && connectBusy === `${focusedChannel.id}:${pid}`;
+                const busy = cardDisplayChannel && connectBusy === `${cardDisplayChannel.id}:${conn.platform}`;
 
                 return (
                   <button
-                    key={pid}
+                    key={conn.id}
                     type="button"
-                    disabled={!focusedChannel || Boolean(busy)}
-                    onClick={() => focusedChannel && void handleQuickConnect(focusedChannel.id, pid)}
+                    disabled={!cardDisplayChannel || Boolean(busy)}
+                    onClick={() => cardDisplayChannel && void handleQuickConnect(cardDisplayChannel.id, conn.platform)}
                     className="vsp-subcard vsp-transition group flex items-start justify-between gap-2 p-3 text-left hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-60"
-                    title={`Launch Edge Connect for ${def?.name ?? pid}`}
+                    title={`Launch Edge Connect for ${def?.name ?? conn.platform}`}
                   >
                     <div className="flex items-start gap-2.5 min-w-0">
-                      <PlatformIcon platformId={pid} platform={def} size="sm" />
+                      <PlatformIcon platformId={conn.platform} platform={def} size="sm" />
                       <div className="min-w-0">
-                        <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                          {def?.name ?? pid}
+                        <div className="flex items-center gap-2">
+                          <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                            {def?.name ?? conn.platform}
+                          </span>
+                          <span className={`text-[10px] font-semibold ${badgeClass}`}>
+                            {busy ? "Launching..." : stateLabel}
+                          </span>
                         </div>
                         <div className="mt-0.5 truncate font-mono-num text-[11px] text-[var(--text-muted)]">
-                          {conn?.handle ?? "Not linked"}
+                          {conn.handle}
                         </div>
-                        <div className={`mt-1 text-[10px] font-semibold ${badgeClass}`}>
-                          {busy ? "Launching..." : stateLabel}
+                        <div className="mt-1 font-mono-num text-[11px] text-[var(--text-secondary)]">
+                          {metrics?.followers !== undefined ? `${metrics.followers.toLocaleString()} fol` : "fol —"} ·{" "}
+                          {(metrics?.views ?? 0).toLocaleString()} views
                         </div>
                       </div>
                     </div>
@@ -471,14 +501,14 @@ export function OverviewView({
         </section>
       </div>
 
-      {/* Bottom Row: Today's Release Pipeline & Upcoming Releases */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        <section className="vsp-card p-5 xl:col-span-5 flex flex-col justify-between gap-4">
-          <div className="flex items-center justify-between">
+      {/* Bottom Row: Channel Release Readiness (tight gap-4, zero giant empty space) & Upcoming Releases */}
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12 items-start">
+        <section className="vsp-card p-5 xl:col-span-5 flex flex-col gap-4">
+          <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold text-[var(--text-primary)]">Channel Release Readiness</h2>
               <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-                Signed-in platforms and queue coverage per workspace
+                Queue status, live output, and signed-in platforms per channel
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -500,28 +530,49 @@ export function OverviewView({
             </div>
           </div>
 
-          <div className="space-y-3">
+          <div className="space-y-2.5">
             {data.channels.map(ch => {
               const enabled = ch.connections.filter(c => c.enabled);
-              const active = enabled.filter(c => c.sessionStatus === "signed_in").length;
-              const pct = enabled.length > 0 ? Math.round((active / enabled.length) * 100) : 0;
-              const chJobs = data.jobs.filter(j => j.channelId === ch.id);
-              const chLive = chJobs.filter(j => j.status === "published" || j.status === "scheduled").length;
+              const signedInCount = enabled.filter(c => c.sessionStatus === "signed_in").length;
+              const pct = enabled.length > 0 ? Math.round((signedInCount / enabled.length) * 100) : 0;
+              const grp = intel.channelBreakdown?.find(g => g.channelId === ch.id);
+              const queuedEps = grp?.queuedEpisodes ?? 0;
+              const queuedPosts = grp?.queuedJobs ?? 0;
+              const publishedPosts = grp?.publishedJobs ?? 0;
+              const scheduleSummary =
+                queuedPosts > 0
+                  ? `${queuedEps} ep${queuedEps === 1 ? "" : "s"} queued (${queuedPosts} posts) · ${publishedPosts} published`
+                  : `Nothing scheduled · ${publishedPosts} published`;
+              const nextLine = formatNextSlot(grp?.nextPublishAt, todayIso);
 
               return (
-                <div key={ch.id} className="vsp-subcard p-3.5 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
+                <div key={ch.id} className="vsp-subcard p-3.5 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="truncate text-xs font-semibold text-[var(--text-primary)]">{ch.name}</div>
-                      <div className="font-mono-num text-[11px] text-[var(--text-muted)]">
-                        Daily slot {ch.defaultPostTime} · {chLive}/{chJobs.length} scheduled or live
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onSelectChannel(ch.id)}
+                          className="truncate text-xs font-semibold text-[var(--text-primary)] hover:text-[var(--accent-primary)]"
+                        >
+                          {ch.name}
+                        </button>
+                        <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                          {(grp?.totalViews ?? 0).toLocaleString()} views · {(grp?.totalFollowers ?? 0).toLocaleString()} fol
+                        </span>
+                      </div>
+                      <div className="mt-0.5 font-mono-num text-[11px] text-[var(--text-secondary)]">
+                        {scheduleSummary}
+                      </div>
+                      <div className="mt-0.5 font-mono-num text-[10px] text-[var(--text-muted)]">
+                        Daily slot {ch.defaultPostTime} · {nextLine}
                       </div>
                     </div>
-                    <span className="shrink-0 font-mono-num text-xs font-semibold text-[var(--text-primary)]">
-                      {active}/{enabled.length} active
+                    <span className="shrink-0 font-mono-num text-xs font-semibold text-emerald-400">
+                      {signedInCount}/{enabled.length} signed in
                     </span>
                   </div>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-black/30">
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/30">
                     <div
                       className="h-full rounded-full bg-[var(--accent-primary)]"
                       style={{ width: `${Math.max(8, pct)}%` }}
@@ -539,7 +590,7 @@ export function OverviewView({
               <h2 className="text-sm font-semibold text-[var(--text-primary)]">Upcoming Releases</h2>
               <p className="mt-0.5 text-xs text-[var(--text-muted)]">
                 {activeChannelId === "all"
-                  ? "Clean episode queue across active workspaces"
+                  ? "Clean episode queue across active channels"
                   : `Filtered to ${focusedChannel?.name ?? activeChannelId}`}
               </p>
             </div>
@@ -567,9 +618,8 @@ export function OverviewView({
           <div className="space-y-2">
             {upcomingEpisodes.map(({ key, primaryJob, jobs }) => {
               const sortedByUrgency = [...jobs].sort((a, b) => jobUrgencyRank(a.status) - jobUrgencyRank(b.status));
-              const nonCancelled = sortedByUrgency.filter(j => j.status !== "cancelled");
-              const badgeStatus = nonCancelled[0]?.status ?? sortedByUrgency[0]?.status ?? primaryJob.status;
-              const issueJobs = nonCancelled.filter(
+              const badgeStatus = sortedByUrgency[0]?.status ?? primaryJob.status;
+              const issueJobs = sortedByUrgency.filter(
                 j => j.status === "needs_login" || j.status === "needs_human_action" || j.status === "failed",
               );
               const badgePrefix =

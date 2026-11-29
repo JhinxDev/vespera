@@ -4,6 +4,11 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.3.0 - 2026-11-29
+
+- **Channel-first Analytics & Overview redesign**: organize all Analytics metrics, reach rollups, and Overview connection cards by channel first with active platform accounts nested inside each workspace, scrollable keyboard-accessible channel tabs, responsive content table (`@container` stacked cards below `600px`), and clear per-channel queue vs published summaries (eliminating empty readiness gaps and misleading `scheduled or live` counts).
+- **Deep multi-platform analytics collector**: scrape public/Studio YouTube subscriber/view/video counts (including Shorts + Uploads and accurate integer likes parsing), TikTok rehydration + Studio view/heart/video stats, Instagram follower/reel play counts, X follower/impression/like counts, and Reddit `about.json`/`submitted.json` karma and posts, while preserving prior valid fields via carry-forward protection.
+
 ## 1.2.1 - 2026-11-28
 
 - **Fail-closed YouTube Brand Account identity lock**: automatically detect active channel `UC...` IDs in YouTube Studio, verify active identity against each connection's expected handle / locked `youtubeChannelId`, auto-switch Brand Accounts via `youtube.com/channel_switcher` when a shared Google login defaults to a different channel, and fail closed with `wrong_account` (`Wrong Channel`) before uploading or scraping analytics if a mismatch persists.

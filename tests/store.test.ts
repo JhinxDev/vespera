@@ -270,3 +270,64 @@ test("listRunnableJobs dispatches just-in-time across all platforms, recovers ru
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("buildVideoIntelligence groups channels cleanly first, excludes paused platforms, and separates queued vs published", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vsp-intel-"));
+  const store = new VesperaStore(join(dir, "test.sqlite"), join(dir, "profiles"));
+
+  try {
+    store.upsertChannel({ id: "alpha", name: "Alpha Channel", timezone: "America/Toronto", defaultPostTime: "10:00" });
+    store.upsertChannel({ id: "beta", name: "Beta Channel", timezone: "America/Toronto", defaultPostTime: "12:00" });
+
+    store.upsertConnection({ channelId: "alpha", platform: "youtube", handle: "@alpha", enabled: true, adapter: "edge_studio" });
+    store.upsertConnection({ channelId: "alpha", platform: "tiktok", handle: "@alpha_tt", enabled: false, adapter: "edge_studio" });
+    store.upsertConnection({ channelId: "beta", platform: "youtube", handle: "@beta", enabled: true, adapter: "edge_studio" });
+
+    store.recordChannelSnapshot({ channelId: "alpha", platform: "youtube", capturedAt: "2026-11-29T08:00:00Z", followers: 100, totalViews: 1500, totalLikes: 80, totalVideos: 5 });
+    store.recordChannelSnapshot({ channelId: "alpha", platform: "tiktok", capturedAt: "2026-11-29T08:00:00Z", followers: 999, totalViews: 9999, totalVideos: 10 });
+    store.recordChannelSnapshot({ channelId: "beta", platform: "youtube", capturedAt: "2026-11-29T08:00:00Z", followers: 25, totalViews: 300, totalVideos: 1 });
+
+    // 1 published job on beta (nothing scheduled!)
+    store.enqueueJob({
+      channelId: "beta",
+      videoId: "b1",
+      episode: "B-01",
+      title: "Old Beta Post",
+      platform: "youtube",
+      targetDate: "2026-11-25",
+      publishAt: "2026-11-25T12:00:00-05:00",
+      status: "published",
+    });
+    // 1 queued job on alpha
+    store.enqueueJob({
+      channelId: "alpha",
+      videoId: "a1",
+      episode: "A-01",
+      title: "Queued Alpha Post",
+      platform: "youtube",
+      targetDate: "2026-11-29",
+      publishAt: "2026-11-29T10:00:00-05:00",
+      status: "queued",
+    });
+
+    const intel = buildVideoIntelligence(store);
+    assert.equal(intel.summary.totalFollowers, 125);
+    assert.equal(intel.summary.totalViews, 1800);
+    assert.equal(intel.channelBreakdown.length, 2);
+
+    const alphaGrp = intel.channelBreakdown.find(c => c.channelId === "alpha")!;
+    assert.equal(alphaGrp.activePlatformCount, 1);
+    assert.equal(alphaGrp.pausedPlatformCount, 1);
+    assert.equal(alphaGrp.totalFollowers, 100);
+    assert.equal(alphaGrp.queuedJobs, 1);
+    assert.equal(alphaGrp.queuedEpisodes, 1);
+    assert.equal(alphaGrp.publishedJobs, 0);
+
+    const betaGrp = intel.channelBreakdown.find(c => c.channelId === "beta")!;
+    assert.equal(betaGrp.queuedJobs, 0);
+    assert.equal(betaGrp.publishedJobs, 1);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
