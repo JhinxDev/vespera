@@ -4,6 +4,10 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.3.2 - 2026-12-01
+
+- **YouTube `ytve-captions-editor-modal` completion & cleanup**: target the `Done` / `#publish-button` inside `<ytve-captions-editor-modal>` (`YOUTUBE_CAPTIONS_DONE_SELECTOR`), wait for the modal to close after clicking `Done`, and target inner `:visible` close controls (`YOUTUBE_STRAY_MODAL_CLOSE_SELECTOR`) so 0x0 custom-element wrappers never hide stray captions or video-picker overlays from dismissal before `#next-button`.
+
 ## 1.3.1 - 2026-12-01
 
 - **YouTube Shorts captions selector fix & modal guard**: scope subtitles attachment strictly to `#subtitles-button` (`ytcp-video-metadata-subtitles` / `#subtitles-row`) instead of matching generic `"Add"` inside `ytcp-uploads-video-elements`, preventing Shorts' `"Add related video"` (`#shorts-content-links-add-button`) button from opening `ytcp-video-pick-dialog` over `#next-button`. Scope language/category dropdown item matching to visible `tp-yt-paper-item:visible` entries and automatically dismiss stray upload sub-dialogs (`ytcp-video-pick-dialog`, `ytcp-captions-editor`, `ytcp-captions-upload-dialog`) before advancing wizard steps.
