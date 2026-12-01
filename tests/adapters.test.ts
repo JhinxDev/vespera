@@ -22,6 +22,8 @@ import {
   verifyExpectedHandle,
   verifyNonYouTubeHandleIfObserved,
   verifyYouTubeChannelIdentity,
+  YOUTUBE_CAPTIONS_DONE_SELECTOR,
+  YOUTUBE_STRAY_MODAL_CLOSE_SELECTOR,
   YOUTUBE_SUBTITLES_BUTTON_SELECTOR,
 } from "../src/adapters/edge-studio.js";
 import {
@@ -403,6 +405,9 @@ test("YouTube subtitles selector excludes Shorts related-video Add button and fo
   assert.match(YOUTUBE_SUBTITLES_BUTTON_SELECTOR, /#subtitles-button/);
   assert.doesNotMatch(YOUTUBE_SUBTITLES_BUTTON_SELECTOR, /ytcp-uploads-video-elements\s+(?:button|ytcp-button)/i);
   assert.doesNotMatch(YOUTUBE_SUBTITLES_BUTTON_SELECTOR, /shorts-content-links/i);
+  assert.match(YOUTUBE_CAPTIONS_DONE_SELECTOR, /ytve-captions-editor-modal/);
+  assert.match(YOUTUBE_STRAY_MODAL_CLOSE_SELECTOR, /ytve-captions-editor-modal.*:visible/);
+  assert.match(YOUTUBE_STRAY_MODAL_CLOSE_SELECTOR, /ytcp-video-pick-dialog.*:visible/);
   assert.match(
     formatFriendlyError("<div class=\"footer\"></div> from <ytcp-video-pick-dialog> subtree intercepts pointer events"),
     /popup blocked the upload button/i,

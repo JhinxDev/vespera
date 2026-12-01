@@ -256,6 +256,12 @@ export function verifyNonYouTubeHandleIfObserved(
 export const YOUTUBE_SUBTITLES_BUTTON_SELECTOR =
   '#subtitles-button, ytcp-video-metadata-subtitles #subtitles-button, #subtitles-row #subtitles-button, ytcp-video-metadata-subtitles button:has-text("Add"), #subtitles-row button:has-text("Add")';
 
+export const YOUTUBE_CAPTIONS_DONE_SELECTOR =
+  'ytve-captions-editor-modal #publish-button:visible, ytve-captions-editor-modal #done-button:visible, ytve-captions-editor-modal ytcp-button:visible:has-text("Done"), ytve-captions-editor-modal button:visible:has-text("Done"), ytcp-captions-editor #done-button:visible, ytcp-captions-editor #publish-button:visible, ytcp-captions-upload-dialog #save-button:visible';
+
+export const YOUTUBE_STRAY_MODAL_CLOSE_SELECTOR =
+  'ytve-captions-editor-modal #close-button:visible, ytve-captions-editor-modal button[aria-label="Close" i]:visible, ytve-captions-editor-modal ytcp-icon-button[aria-label="Close" i]:visible, ytcp-video-pick-dialog #close-button:visible, ytcp-video-pick-dialog button[aria-label="Close" i]:visible, ytcp-captions-editor #close-button:visible, ytcp-captions-upload-dialog #close-button:visible';
+
 export function detectYouTubeStudioBrokenState(bodyText: string): boolean {
   const lower = bodyText.toLowerCase();
   return lower.includes("oops, something went wrong") || lower.includes("we have encountered unexpected problems");
@@ -1541,23 +1547,27 @@ export class EdgeStudioAdapter implements PublishAdapter {
   }
 
   private async dismissStrayYouTubeSubDialogs(page: Page): Promise<void> {
-    for (const sel of [
-      "ytcp-video-pick-dialog",
-      "ytcp-captions-editor",
-      "ytcp-captions-upload-dialog",
-    ]) {
-      const modal = page.locator(sel).first();
-      if (await modal.isVisible().catch(() => false)) {
-        const closeBtn = modal
-          .locator('#close-button, button[aria-label="Close" i], ytcp-icon-button[aria-label="Close" i]')
-          .first();
-        if (await closeBtn.isVisible().catch(() => false)) {
-          await closeBtn.click().catch(() => {});
-        } else {
-          await page.keyboard.press("Escape").catch(() => {});
-        }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const closeBtn = page.locator(YOUTUBE_STRAY_MODAL_CLOSE_SELECTOR).first();
+      if (await closeBtn.isVisible().catch(() => false)) {
+        await closeBtn.click().catch(() => {});
         await page.waitForTimeout(400);
+        const discardBtn = page.locator('button:visible:has-text("Discard"), ytcp-button:visible:has-text("Discard")').first();
+        if (await discardBtn.isVisible().catch(() => false)) {
+          await discardBtn.click().catch(() => {});
+          await page.waitForTimeout(400);
+        }
+        continue;
       }
+      const strayPaperDialog = page
+        .locator("ytve-captions-editor-modal tp-yt-paper-dialog:visible, ytcp-video-pick-dialog tp-yt-paper-dialog:visible")
+        .first();
+      if (await strayPaperDialog.isVisible().catch(() => false)) {
+        await page.keyboard.press("Escape").catch(() => {});
+        await page.waitForTimeout(400);
+        continue;
+      }
+      break;
     }
   }
 
@@ -1794,11 +1804,17 @@ export class EdgeStudioAdapter implements PublishAdapter {
             await capInput.waitFor({ state: "attached", timeout: 6000 });
             await capInput.setInputFiles(job.payload.captionsPath);
             await page.waitForTimeout(1500);
-            const doneSubBtn = page
-              .locator('ytcp-captions-editor #done-button, ytcp-captions-editor #publish-button, ytcp-captions-upload-dialog #save-button, ytcp-captions-editor ytcp-button:has-text("Done")')
-              .last();
-            if (await doneSubBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
+            const doneSubBtn = page.locator(YOUTUBE_CAPTIONS_DONE_SELECTOR).first();
+            await doneSubBtn.waitFor({ state: "visible", timeout: 10_000 }).catch(() => {});
+            for (let w = 0; w < 6; w++) {
+              const ariaDis = await doneSubBtn.getAttribute("aria-disabled").catch(() => null);
+              const dis = await doneSubBtn.isDisabled().catch(() => false);
+              if (!dis && ariaDis !== "true") break;
+              await page.waitForTimeout(500);
+            }
+            if (await doneSubBtn.isVisible().catch(() => false)) {
               await doneSubBtn.click();
+              await doneSubBtn.waitFor({ state: "hidden", timeout: 10_000 }).catch(() => {});
               await page.waitForTimeout(800);
             }
             captionsNote = "captions attached";
