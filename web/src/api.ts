@@ -118,6 +118,9 @@ export function formatFriendlyError(raw?: string): string {
   if (lower.includes("wrong youtube channel") || lower.includes("wrong_account") || lower.includes("does not match expected")) {
     return trimmed.split(/\r?\n/)[0]?.slice(0, 180) ?? trimmed;
   }
+  if (lower.includes("intercepts pointer events")) {
+    return "A YouTube Studio popup blocked the Next button — click Retry after updating.";
+  }
   if (lower.includes("timeout") && lower.includes("exceeded")) {
     const firstLine = trimmed.split(/\r?\n/)[0] ?? trimmed;
     return `Browser timed out waiting for page element (${firstLine.slice(0, 100)}).`;

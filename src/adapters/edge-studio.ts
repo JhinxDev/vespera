@@ -253,6 +253,9 @@ export function verifyNonYouTubeHandleIfObserved(
   return { ok: true };
 }
 
+export const YOUTUBE_SUBTITLES_BUTTON_SELECTOR =
+  '#subtitles-button, ytcp-video-metadata-subtitles #subtitles-button, #subtitles-row #subtitles-button, ytcp-video-metadata-subtitles button:has-text("Add"), #subtitles-row button:has-text("Add")';
+
 export function detectYouTubeStudioBrokenState(bodyText: string): boolean {
   const lower = bodyText.toLowerCase();
   return lower.includes("oops, something went wrong") || lower.includes("we have encountered unexpected problems");
@@ -279,6 +282,9 @@ export function formatFriendlyError(raw?: string): string {
   }
   if (lower.includes("wrong youtube channel") || lower.includes("wrong_account") || lower.includes("does not match expected")) {
     return trimmed.split(/\r?\n/)[0]?.slice(0, 220) ?? trimmed;
+  }
+  if (lower.includes("intercepts pointer events")) {
+    return "An unexpected YouTube Studio popup blocked the upload button (auto-dismissed in v1.3.1+ — click Retry).";
   }
   if (lower.includes("timeout") && lower.includes("exceeded")) {
     const firstLine = trimmed.split(/\r?\n/)[0] ?? trimmed;
@@ -1534,6 +1540,27 @@ export class EdgeStudioAdapter implements PublishAdapter {
     };
   }
 
+  private async dismissStrayYouTubeSubDialogs(page: Page): Promise<void> {
+    for (const sel of [
+      "ytcp-video-pick-dialog",
+      "ytcp-captions-editor",
+      "ytcp-captions-upload-dialog",
+    ]) {
+      const modal = page.locator(sel).first();
+      if (await modal.isVisible().catch(() => false)) {
+        const closeBtn = modal
+          .locator('#close-button, button[aria-label="Close" i], ytcp-icon-button[aria-label="Close" i]')
+          .first();
+        if (await closeBtn.isVisible().catch(() => false)) {
+          await closeBtn.click().catch(() => {});
+        } else {
+          await page.keyboard.press("Escape").catch(() => {});
+        }
+        await page.waitForTimeout(400);
+      }
+    }
+  }
+
   private async checkYouTubeChallenge(page: Page, channel: ChannelConfig): Promise<ExecutionResult | null> {
     const bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 8000);
     const detection = detectAuthOrChallengeSnapshot(page.url(), bodyText, "youtube");
@@ -1697,7 +1724,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
           await langTrigger.click();
           await page.waitForTimeout(350);
           const langPattern = new RegExp(`^\\s*${escapeRegExp(job.payload.videoLanguage.trim())}\\s*$`, "i");
-          const langOption = page.locator("tp-yt-paper-item").filter({ hasText: langPattern }).first();
+          const langOption = page.locator("tp-yt-paper-item:visible").filter({ hasText: langPattern }).first();
           if (await langOption.isVisible({ timeout: 3000 }).catch(() => false)) {
             await langOption.click();
             await page.waitForTimeout(300);
@@ -1720,7 +1747,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
           await catTrigger.click();
           await page.waitForTimeout(350);
           const catPattern = new RegExp(`^\\s*${escapeRegExp(job.payload.category.trim())}\\s*$`, "i");
-          const catOption = page.locator("tp-yt-paper-item").filter({ hasText: catPattern }).first();
+          const catOption = page.locator("tp-yt-paper-item:visible").filter({ hasText: catPattern }).first();
           if (await catOption.isVisible({ timeout: 3000 }).catch(() => false)) {
             await catOption.click();
             await page.waitForTimeout(300);
@@ -1736,6 +1763,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
 
     let captionsNote = "";
     for (let step = 0; step < 3; step++) {
+      await this.dismissStrayYouTubeSubDialogs(page);
       const nextBtn = page.locator("#next-button");
       await nextBtn.waitFor({ state: "visible", timeout: 20_000 });
       await nextBtn.click();
@@ -1743,10 +1771,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
 
       if (step === 0 && job.payload.captionsPath && existsSync(job.payload.captionsPath)) {
         try {
-          const subRow = page.locator("ytcp-video-metadata-subtitles, #subtitles-row, ytcp-uploads-video-elements").first();
-          const addSubBtn = subRow
-            .locator('#subtitles-button, button:has-text("Add"), ytcp-button:has-text("Add")')
-            .first();
+          const addSubBtn = page.locator(YOUTUBE_SUBTITLES_BUTTON_SELECTOR).first();
           await addSubBtn.waitFor({ state: "visible", timeout: 4000 });
           const isDisabled = await addSubBtn.isDisabled().catch(() => false);
           const ariaDisabled = await addSubBtn.getAttribute("aria-disabled").catch(() => null);
@@ -1764,13 +1789,13 @@ export class EdgeStudioAdapter implements PublishAdapter {
               await continueBtn.click();
             }
             const capInput = page
-              .locator('ytcp-captions-upload-dialog input[type="file"], ytcp-dialog input[type="file"], input[type="file"]')
+              .locator('ytcp-captions-upload-dialog input[type="file"], ytcp-captions-editor input[type="file"], ytcp-dialog input[type="file"], input[type="file"]')
               .last();
             await capInput.waitFor({ state: "attached", timeout: 6000 });
             await capInput.setInputFiles(job.payload.captionsPath);
             await page.waitForTimeout(1500);
             const doneSubBtn = page
-              .locator('ytcp-captions-editor #done-button, ytcp-dialog #save-button, ytcp-button:has-text("Done")')
+              .locator('ytcp-captions-editor #done-button, ytcp-captions-editor #publish-button, ytcp-captions-upload-dialog #save-button, ytcp-captions-editor ytcp-button:has-text("Done")')
               .last();
             if (await doneSubBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
               await doneSubBtn.click();
@@ -1782,6 +1807,8 @@ export class EdgeStudioAdapter implements PublishAdapter {
           }
         } catch {
           captionsNote = "captions skipped";
+        } finally {
+          await this.dismissStrayYouTubeSubDialogs(page);
         }
       }
     }

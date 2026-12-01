@@ -968,7 +968,7 @@ async function scrapeRedditAnalytics(
     };
   }
 
-  const headers = { "User-Agent": "Vespera/1.3.0 (self-hosted analytics collector)" };
+  const headers = { "User-Agent": "Vespera/1.3.1 (self-hosted analytics collector)" };
   const aboutText = await fetchTextSafe(`https://www.reddit.com/user/${encodeURIComponent(handleSlug)}/about.json`, headers);
   const subText = await fetchTextSafe(`https://www.reddit.com/user/${encodeURIComponent(handleSlug)}/submitted.json?limit=20`, headers);
 

@@ -22,6 +22,7 @@ import {
   verifyExpectedHandle,
   verifyNonYouTubeHandleIfObserved,
   verifyYouTubeChannelIdentity,
+  YOUTUBE_SUBTITLES_BUTTON_SELECTOR,
 } from "../src/adapters/edge-studio.js";
 import {
   parseInstagramProfileSummary,
@@ -396,4 +397,14 @@ test("multi-platform analytics collector parsers extract followers, likes, views
   assert.equal(rdParsed.totalVideos, 1);
   assert.equal(rdParsed.posts[0].likes, 45);
   assert.equal(rdParsed.posts[0].comments, 9);
+});
+
+test("YouTube subtitles selector excludes Shorts related-video Add button and formats pointer interception", () => {
+  assert.match(YOUTUBE_SUBTITLES_BUTTON_SELECTOR, /#subtitles-button/);
+  assert.doesNotMatch(YOUTUBE_SUBTITLES_BUTTON_SELECTOR, /ytcp-uploads-video-elements\s+(?:button|ytcp-button)/i);
+  assert.doesNotMatch(YOUTUBE_SUBTITLES_BUTTON_SELECTOR, /shorts-content-links/i);
+  assert.match(
+    formatFriendlyError("<div class=\"footer\"></div> from <ytcp-video-pick-dialog> subtree intercepts pointer events"),
+    /popup blocked the upload button/i,
+  );
 });

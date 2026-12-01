@@ -4,6 +4,10 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.3.1 - 2026-12-01
+
+- **YouTube Shorts captions selector fix & modal guard**: scope subtitles attachment strictly to `#subtitles-button` (`ytcp-video-metadata-subtitles` / `#subtitles-row`) instead of matching generic `"Add"` inside `ytcp-uploads-video-elements`, preventing Shorts' `"Add related video"` (`#shorts-content-links-add-button`) button from opening `ytcp-video-pick-dialog` over `#next-button`. Scope language/category dropdown item matching to visible `tp-yt-paper-item:visible` entries and automatically dismiss stray upload sub-dialogs (`ytcp-video-pick-dialog`, `ytcp-captions-editor`, `ytcp-captions-upload-dialog`) before advancing wizard steps.
+
 ## 1.3.0 - 2026-11-29
 
 - **Channel-first Analytics & Overview redesign**: organize all Analytics metrics, reach rollups, and Overview connection cards by channel first with active platform accounts nested inside each workspace, scrollable keyboard-accessible channel tabs, responsive content table (`@container` stacked cards below `600px`), and clear per-channel queue vs published summaries (eliminating empty readiness gaps and misleading `scheduled or live` counts).
