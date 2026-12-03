@@ -7,6 +7,7 @@
 **Self-hosted, zero-subscription social media publishing workbench, direct video uploader, and AI/MCP creator studio.**
 
 [![MIT License](https://img.shields.io/badge/license-MIT-FF3B5C?style=flat-square)](LICENSE)
+![Status: Beta](https://img.shields.io/badge/status-Beta-7C5CFF?style=flat-square)
 [![Node.js >=24](https://img.shields.io/badge/Node.js-%3E%3D24.0.0-339933?style=flat-square)](https://nodejs.org/)
 [![Container](https://img.shields.io/badge/ghcr.io-jhinxdev%2Fvespera-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/JhinxDev/vespera/pkgs/container/vespera)
 [![Latest Release](https://img.shields.io/github/v/release/JhinxDev/vespera?style=flat-square&color=7C5CFF)](https://github.com/JhinxDev/vespera/releases/latest)
@@ -18,7 +19,7 @@
 
 ---
 
-Built with Node.js 24 (`node:sqlite`), Playwright Chromium/Edge contexts, React 19, Tailwind CSS v4, a REST + HMAC-SHA256 Webhook API, and an MCP stdio server (`vespera_*`).
+Built as a **Beta early release** with Node.js 24 (`node:sqlite`), Playwright Chromium/Edge contexts, React 19, Tailwind CSS v4, a REST + HMAC-SHA256 Webhook API, and an MCP stdio server (`vespera_*`).
 
 ![Vespera Overview](docs/vespera-overview.png)
 

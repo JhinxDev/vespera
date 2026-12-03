@@ -4,6 +4,8 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+- Add Beta status badge and early-release note to `README.md`.
+
 ## 1.3.2 - 2026-12-01
 
 - **YouTube `ytve-captions-editor-modal` completion & cleanup**: target the `Done` / `#publish-button` inside `<ytve-captions-editor-modal>` (`YOUTUBE_CAPTIONS_DONE_SELECTOR`), wait for the modal to close after clicking `Done`, and target inner `:visible` close controls (`YOUTUBE_STRAY_MODAL_CLOSE_SELECTOR`) so 0x0 custom-element wrappers never hide stray captions or video-picker overlays from dismissal before `#next-button`.
