@@ -52,6 +52,56 @@ export function parseYouTubeLikesCell(text: string): number {
   return 0;
 }
 
+/** Parse numeric seconds from duration strings like "0:48", "1:04", or "00:01:02". */
+export function parseDurationToSeconds(raw?: string | null): number | undefined {
+  const cleaned = (raw ?? "").trim();
+  if (!cleaned) return undefined;
+  const parts = cleaned.split(":").map(p => Number(p.trim()));
+  if (parts.some(n => !Number.isFinite(n) || n < 0)) return undefined;
+  if (parts.length === 2) return Math.round(parts[0] * 60 + parts[1]);
+  if (parts.length === 3) return Math.round(parts[0] * 3600 + parts[1] * 60 + parts[2]);
+  return undefined;
+}
+
+/** Parse percentage strings like "74.2%" or "68%" into numeric percentage values. */
+export function parsePercentageMetric(raw?: string | null): number | undefined {
+  const cleaned = (raw ?? "").replace(/,/g, "").trim();
+  const match = /([0-9]+(?:\.[0-9]+)?)\s*%/.exec(cleaned);
+  if (!match) return undefined;
+  const val = Number(match[1]);
+  return Number.isFinite(val) ? Number(val.toFixed(2)) : undefined;
+}
+
+/** Extract views, integer likes, and duration seconds from public YouTube watch-page HTML. */
+export function parseYouTubeWatchPageStats(html: string): {
+  views?: number;
+  likes?: number;
+  durationSeconds?: number;
+} {
+  if (!html) return {};
+  const viewMatch = /"viewCount":"(\d+)"/.exec(html);
+  const likeJsonMatch = /"likeCount":(\d+)/.exec(html);
+  const likeAccessibilityMatch = /like this video along with ([0-9,]+) other/i.exec(html);
+  const likeLabelMatch = /"label":"([0-9,]+)\s+likes"/i.exec(html);
+  const durMatch = /"lengthSeconds":"(\d+)"/.exec(html);
+
+  const views = viewMatch ? Number(viewMatch[1]) : undefined;
+  const likes = likeJsonMatch
+    ? Number(likeJsonMatch[1])
+    : likeAccessibilityMatch
+      ? parseCompactMetric(likeAccessibilityMatch[1])
+      : likeLabelMatch
+        ? parseCompactMetric(likeLabelMatch[1])
+        : undefined;
+  const durationSeconds = durMatch ? Number(durMatch[1]) : undefined;
+
+  return {
+    views: Number.isFinite(views) ? views : undefined,
+    likes: typeof likes === "number" && Number.isFinite(likes) ? likes : undefined,
+    durationSeconds: Number.isFinite(durationSeconds) ? durationSeconds : undefined,
+  };
+}
+
 /** Parse public subscriber, video, and total view counts from YouTube channel HTML / ytInitialData JSON. */
 export function parseYouTubePublicChannelHtml(html: string): {
   followers?: number;
@@ -461,7 +511,20 @@ async function scrapeYouTubeAnalytics(
   const viewSummaryMatch = /summary[\s\S]{0,60}?views\s+([0-9][0-9,.KMB]*)/i.exec(bodyText);
 
   const activeChanId = observedChannelId ?? expectedChannelId;
-  const dedupedRows = new Map<string, { id: string; title: string; url?: string; views: number; likes: number; comments: number }>();
+  const dedupedRows = new Map<
+    string,
+    {
+      id: string;
+      title: string;
+      url?: string;
+      views: number;
+      likes: number;
+      comments: number;
+      avgWatchSeconds?: number;
+      retentionPct?: number;
+      viewedVsSwipedPct?: number;
+    }
+  >();
 
   const scrapeContentTab = async (tabSuffix: "short" | "upload") => {
     if (!activeChanId) return;
@@ -475,7 +538,7 @@ async function scrapeYouTubeAnalytics(
     const rows = await page.evaluate((isShort) => {
       const items: Array<{ id: string; title: string; url?: string; views: string; comments: string; likesRaw: string }> = [];
       const tableRows = Array.from(document.querySelectorAll("ytcp-video-row"));
-      for (const row of tableRows.slice(0, 25)) {
+      for (const row of tableRows.slice(0, 35)) {
         const titleEl = row.querySelector("#video-title");
         const linkEl = row.querySelector('a[href*="/video/"]') as HTMLAnchorElement | null;
         const href = linkEl?.getAttribute("href") ?? "";
@@ -517,6 +580,81 @@ async function scrapeYouTubeAnalytics(
   await scrapeContentTab("short");
   await scrapeContentTab("upload");
 
+  // Backfill real integer likes (and public views max) from public watch pages when Studio hides exact like counts.
+  const backfillTargets = Array.from(dedupedRows.values())
+    .filter(r => /^[A-Za-z0-9_-]{8,}$/.test(r.id) && r.likes === 0 && r.views > 0)
+    .slice(0, 16);
+  for (const row of backfillTargets) {
+    const watchHtml = await fetchTextSafe(`https://www.youtube.com/watch?v=${row.id}`);
+    if (!watchHtml) continue;
+    const stats = parseYouTubeWatchPageStats(watchHtml);
+    if (typeof stats.likes === "number" && stats.likes > row.likes) {
+      row.likes = stats.likes;
+    }
+    if (typeof stats.views === "number" && stats.views > row.views) {
+      row.views = stats.views;
+    }
+  }
+
+  // Fail-soft YouTube Studio retention scrape (Viewed vs Swiped Away %, Avg % Viewed, Avg View Duration).
+  let retentionRowsMatched = 0;
+  if (activeChanId) {
+    try {
+      await page.goto(`https://studio.youtube.com/channel/${activeChanId}/analytics/tab-content/period-default`, {
+        waitUntil: "domcontentloaded",
+        timeout: 30_000,
+      });
+      await page.waitForTimeout(2000);
+      const retentionRows = await page.evaluate(() => {
+        const out: Array<{ id?: string; title: string; pcts: string[]; durations: string[] }> = [];
+        const rows = Array.from(document.querySelectorAll("yta-table-row, ytcp-table-row, tr, [role='row']"));
+        for (const row of rows.slice(0, 40)) {
+          const text = (row.textContent ?? "").replace(/\s+/g, " ").trim();
+          if (!text) continue;
+          const link = row.querySelector('a[href*="/video/"]') as HTMLAnchorElement | null;
+          const href = link?.getAttribute("href") ?? "";
+          const idMatch = /\/video\/([^/]+)/.exec(href);
+          const titleEl = row.querySelector("#video-title, .entity-title, a[href*='/video/']");
+          const title = (titleEl?.textContent ?? "").replace(/\s+/g, " ").trim();
+          if (!idMatch && !title) continue;
+          const pcts = text.match(/\d+(?:\.\d+)?\s*%/g) ?? [];
+          const durations = text.match(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g) ?? [];
+          if (pcts.length > 0 || durations.length > 0) {
+            out.push({ id: idMatch?.[1], title, pcts, durations });
+          }
+        }
+        return out;
+      }).catch(() => []);
+
+      for (const rRow of retentionRows) {
+        const target =
+          (rRow.id ? dedupedRows.get(rRow.id) : undefined) ??
+          Array.from(dedupedRows.values()).find(
+            v => rRow.title && v.title.toLowerCase() === rRow.title.toLowerCase(),
+          );
+        if (!target) continue;
+        const pctVals = rRow.pcts
+          .map(p => parsePercentageMetric(p))
+          .filter((n): n is number => typeof n === "number");
+        const durSec = rRow.durations.map(d => parseDurationToSeconds(d)).find(n => typeof n === "number");
+        if (pctVals.length >= 2) {
+          target.viewedVsSwipedPct = pctVals[0];
+          target.retentionPct = pctVals[1];
+        } else if (pctVals.length === 1) {
+          target.retentionPct = pctVals[0];
+        }
+        if (typeof durSec === "number") {
+          target.avgWatchSeconds = durSec;
+        }
+        if (target.retentionPct !== undefined || target.viewedVsSwipedPct !== undefined || target.avgWatchSeconds !== undefined) {
+          retentionRowsMatched += 1;
+        }
+      }
+    } catch {
+      // Fail-soft: retention DOM varies across Studio rollouts and must never fail channel sync.
+    }
+  }
+
   let videosUpserted = 0;
   let sumVideoViews = 0;
   let sumVideoLikes = 0;
@@ -534,6 +672,9 @@ async function scrapeYouTubeAnalytics(
       comments: row.comments,
       shares: 0,
       saves: 0,
+      avgWatchSeconds: row.avgWatchSeconds,
+      retentionPct: row.retentionPct,
+      viewedVsSwipedPct: row.viewedVsSwipedPct,
       capturedAt,
     });
     videosUpserted += 1;
@@ -551,7 +692,7 @@ async function scrapeYouTubeAnalytics(
     totalVideos: videosUpserted > 0 ? videosUpserted : publicStats.totalVideos,
     note: `Synced via YouTube Studio (${conn.handle})`,
     syncOk: true,
-    rawJson: { url: page.url(), rowsFound: videosUpserted },
+    rawJson: { url: page.url(), rowsFound: videosUpserted, retentionRowsMatched },
   });
 
   return { snapshot, videosUpserted };

@@ -12,11 +12,16 @@ import type {
   ChannelAnalyticsSnapshot,
   ChannelConfig,
   ChannelConnection,
+  ChannelLearning,
+  ChannelPlaybook,
   ChannelsFileDocument,
   ExistingReceipt,
   FollowUpComment,
   GroupConfig,
   JobStatus,
+  LearningCategory,
+  LearningConfidence,
+  LearningStatus,
   PlatformDefinition,
   PostingSet,
   PublishAttempt,
@@ -380,14 +385,48 @@ export class VesperaStore {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS channel_playbooks (
+        channel_id TEXT PRIMARY KEY,
+        target_duration_sec TEXT NOT NULL DEFAULT '',
+        hook_formula TEXT NOT NULL DEFAULT '',
+        winning_lanes_json TEXT NOT NULL DEFAULT '[]',
+        avoid_patterns_json TEXT NOT NULL DEFAULT '[]',
+        visual_rules_json TEXT NOT NULL DEFAULT '[]',
+        packaging_notes TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS channel_learnings (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        category TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        title TEXT NOT NULL,
+        insight TEXT NOT NULL,
+        evidence TEXT NOT NULL DEFAULT '',
+        action_rule TEXT NOT NULL DEFAULT '',
+        confidence TEXT NOT NULL DEFAULT 'medium',
+        source_period TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE
+      );
+
       CREATE INDEX IF NOT EXISTS idx_jobs_channel_date ON jobs(channel_id, target_date);
       CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, publish_at);
       CREATE INDEX IF NOT EXISTS idx_metrics_channel_views ON analytics_video_metrics(channel_id, views DESC);
+      CREATE INDEX IF NOT EXISTS idx_channel_learnings_channel ON channel_learnings(channel_id, status, updated_at DESC);
     `);
 
     const jobColumns = this.db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name?: string }>;
     if (!jobColumns.some(col => col.name === "next_retry_at")) {
       this.db.exec("ALTER TABLE jobs ADD COLUMN next_retry_at TEXT;");
+    }
+
+    const metricColumns = this.db.prepare("PRAGMA table_info(analytics_video_metrics)").all() as Array<{ name?: string }>;
+    if (!metricColumns.some(col => col.name === "viewed_vs_swiped_pct")) {
+      this.db.exec("ALTER TABLE analytics_video_metrics ADD COLUMN viewed_vs_swiped_pct REAL;");
     }
   }
 
@@ -1856,29 +1895,69 @@ export class VesperaStore {
   }
 
   upsertVideoMetric(input: Omit<VideoAnalyticsMetric, "id" | "engagementRate">): VideoAnalyticsMetric {
-    const interactions = (input.likes ?? 0) + (input.comments ?? 0) + (input.shares ?? 0) + (input.saves ?? 0);
-    const engagementRate = input.views > 0 ? Number(((interactions / input.views) * 100).toFixed(2)) : 0;
     const existing = this.db
-      .prepare("SELECT id FROM analytics_video_metrics WHERE channel_id = ? AND platform = ? AND remote_id = ?")
-      .get(input.channelId, input.platform, input.remoteId) as { id: string } | undefined;
+      .prepare(
+        "SELECT id, views, likes, comments, shares, saves, avg_watch_seconds, retention_pct, viewed_vs_swiped_pct FROM analytics_video_metrics WHERE channel_id = ? AND platform = ? AND remote_id = ?",
+      )
+      .get(input.channelId, input.platform, input.remoteId) as
+      | {
+          id: string;
+          views?: number;
+          likes?: number;
+          comments?: number;
+          shares?: number;
+          saves?: number;
+          avg_watch_seconds?: number | null;
+          retention_pct?: number | null;
+          viewed_vs_swiped_pct?: number | null;
+        }
+      | undefined;
     const id = existing?.id ?? randomUUID();
+
+    const finalViews = Math.max(input.views ?? 0, 0);
+    const finalLikes = input.likes > 0 ? input.likes : Math.max(input.likes ?? 0, existing?.likes ?? 0);
+    const finalComments = input.comments > 0 ? input.comments : Math.max(input.comments ?? 0, existing?.comments ?? 0);
+    const finalShares = input.shares > 0 ? input.shares : Math.max(input.shares ?? 0, existing?.shares ?? 0);
+    const finalSaves = input.saves > 0 ? input.saves : Math.max(input.saves ?? 0, existing?.saves ?? 0);
+    const finalAvgWatch =
+      typeof input.avgWatchSeconds === "number" && Number.isFinite(input.avgWatchSeconds)
+        ? input.avgWatchSeconds
+        : typeof existing?.avg_watch_seconds === "number"
+          ? existing.avg_watch_seconds
+          : undefined;
+    const finalRetention =
+      typeof input.retentionPct === "number" && Number.isFinite(input.retentionPct)
+        ? input.retentionPct
+        : typeof existing?.retention_pct === "number"
+          ? existing.retention_pct
+          : undefined;
+    const finalViewedVsSwiped =
+      typeof input.viewedVsSwipedPct === "number" && Number.isFinite(input.viewedVsSwipedPct)
+        ? input.viewedVsSwipedPct
+        : typeof existing?.viewed_vs_swiped_pct === "number"
+          ? existing.viewed_vs_swiped_pct
+          : undefined;
+
+    const interactions = finalLikes + finalComments + finalShares + finalSaves;
+    const engagementRate = finalViews > 0 ? Number(((interactions / finalViews) * 100).toFixed(2)) : 0;
 
     this.db.prepare(`
       INSERT INTO analytics_video_metrics (
         id, channel_id, platform, remote_id, title, url, published_at,
-        views, likes, comments, shares, saves, avg_watch_seconds, retention_pct, engagement_rate, captured_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        views, likes, comments, shares, saves, avg_watch_seconds, retention_pct, viewed_vs_swiped_pct, engagement_rate, captured_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(channel_id, platform, remote_id) DO UPDATE SET
         title = excluded.title,
-        url = excluded.url,
-        published_at = excluded.published_at,
+        url = COALESCE(excluded.url, analytics_video_metrics.url),
+        published_at = COALESCE(excluded.published_at, analytics_video_metrics.published_at),
         views = excluded.views,
         likes = excluded.likes,
         comments = excluded.comments,
         shares = excluded.shares,
         saves = excluded.saves,
-        avg_watch_seconds = excluded.avg_watch_seconds,
-        retention_pct = excluded.retention_pct,
+        avg_watch_seconds = COALESCE(excluded.avg_watch_seconds, analytics_video_metrics.avg_watch_seconds),
+        retention_pct = COALESCE(excluded.retention_pct, analytics_video_metrics.retention_pct),
+        viewed_vs_swiped_pct = COALESCE(excluded.viewed_vs_swiped_pct, analytics_video_metrics.viewed_vs_swiped_pct),
         engagement_rate = excluded.engagement_rate,
         captured_at = excluded.captured_at
     `).run(
@@ -1889,17 +1968,30 @@ export class VesperaStore {
       input.title,
       input.url ?? null,
       input.publishedAt ?? null,
-      input.views,
-      input.likes,
-      input.comments,
-      input.shares,
-      input.saves,
-      input.avgWatchSeconds ?? null,
-      input.retentionPct ?? null,
+      finalViews,
+      finalLikes,
+      finalComments,
+      finalShares,
+      finalSaves,
+      finalAvgWatch ?? null,
+      finalRetention ?? null,
+      finalViewedVsSwiped ?? null,
       engagementRate,
       input.capturedAt,
     );
-    return { ...input, id, engagementRate };
+    return {
+      ...input,
+      id,
+      views: finalViews,
+      likes: finalLikes,
+      comments: finalComments,
+      shares: finalShares,
+      saves: finalSaves,
+      avgWatchSeconds: finalAvgWatch,
+      retentionPct: finalRetention,
+      viewedVsSwipedPct: finalViewedVsSwiped,
+      engagementRate,
+    };
   }
 
   listVideoMetrics(filters?: { channelId?: string; platform?: string }): VideoAnalyticsMetric[] {
@@ -1932,9 +2024,195 @@ export class VesperaStore {
       saves: Number(r.saves ?? 0),
       avgWatchSeconds: typeof r.avg_watch_seconds === "number" ? r.avg_watch_seconds : undefined,
       retentionPct: typeof r.retention_pct === "number" ? r.retention_pct : undefined,
+      viewedVsSwipedPct: typeof r.viewed_vs_swiped_pct === "number" ? r.viewed_vs_swiped_pct : undefined,
       engagementRate: Number(r.engagement_rate ?? 0),
       capturedAt: String(r.captured_at),
     }));
+  }
+
+  // ---------------- Channel Playbooks & Learnings ----------------
+
+  private mapPlaybookRow(r: Record<string, unknown>): ChannelPlaybook {
+    return {
+      channelId: String(r.channel_id),
+      targetDurationSec: String(r.target_duration_sec ?? ""),
+      hookFormula: String(r.hook_formula ?? ""),
+      winningLanes: safeJsonParse<string[]>(String(r.winning_lanes_json ?? "[]"), []),
+      avoidPatterns: safeJsonParse<string[]>(String(r.avoid_patterns_json ?? "[]"), []),
+      visualRules: safeJsonParse<string[]>(String(r.visual_rules_json ?? "[]"), []),
+      packagingNotes: String(r.packaging_notes ?? ""),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  getChannelPlaybook(channelId: string): ChannelPlaybook | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM channel_playbooks WHERE channel_id = ?")
+      .get(channelId) as Record<string, unknown> | undefined;
+    return row ? this.mapPlaybookRow(row) : undefined;
+  }
+
+  listChannelPlaybooks(channelId?: string): ChannelPlaybook[] {
+    const rows = (channelId
+      ? this.db.prepare("SELECT * FROM channel_playbooks WHERE channel_id = ? ORDER BY updated_at DESC").all(channelId)
+      : this.db.prepare("SELECT * FROM channel_playbooks ORDER BY channel_id ASC").all()) as Record<string, unknown>[];
+    return rows.map(r => this.mapPlaybookRow(r));
+  }
+
+  upsertChannelPlaybook(input: {
+    channelId: string;
+    targetDurationSec?: string;
+    hookFormula?: string;
+    winningLanes?: string[];
+    avoidPatterns?: string[];
+    visualRules?: string[];
+    packagingNotes?: string;
+  }): ChannelPlaybook {
+    const existing = this.getChannelPlaybook(input.channelId);
+    const now = new Date().toISOString();
+    const next: ChannelPlaybook = {
+      channelId: input.channelId,
+      targetDurationSec: input.targetDurationSec ?? existing?.targetDurationSec ?? "",
+      hookFormula: input.hookFormula ?? existing?.hookFormula ?? "",
+      winningLanes: input.winningLanes ?? existing?.winningLanes ?? [],
+      avoidPatterns: input.avoidPatterns ?? existing?.avoidPatterns ?? [],
+      visualRules: input.visualRules ?? existing?.visualRules ?? [],
+      packagingNotes: input.packagingNotes ?? existing?.packagingNotes ?? "",
+      updatedAt: now,
+    };
+    this.db
+      .prepare(`
+        INSERT INTO channel_playbooks (
+          channel_id, target_duration_sec, hook_formula, winning_lanes_json,
+          avoid_patterns_json, visual_rules_json, packaging_notes, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(channel_id) DO UPDATE SET
+          target_duration_sec = excluded.target_duration_sec,
+          hook_formula = excluded.hook_formula,
+          winning_lanes_json = excluded.winning_lanes_json,
+          avoid_patterns_json = excluded.avoid_patterns_json,
+          visual_rules_json = excluded.visual_rules_json,
+          packaging_notes = excluded.packaging_notes,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        next.channelId,
+        next.targetDurationSec,
+        next.hookFormula,
+        JSON.stringify(next.winningLanes),
+        JSON.stringify(next.avoidPatterns),
+        JSON.stringify(next.visualRules),
+        next.packagingNotes,
+        next.updatedAt,
+      );
+    return next;
+  }
+
+  private mapLearningRow(r: Record<string, unknown>): ChannelLearning {
+    return {
+      id: String(r.id),
+      channelId: String(r.channel_id),
+      category: String(r.category) as LearningCategory,
+      status: String(r.status) as LearningStatus,
+      title: String(r.title),
+      insight: String(r.insight),
+      evidence: String(r.evidence ?? ""),
+      actionRule: String(r.action_rule ?? ""),
+      confidence: String(r.confidence) as LearningConfidence,
+      sourcePeriod: String(r.source_period ?? ""),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  listChannelLearnings(filters?: { channelId?: string; status?: LearningStatus }): ChannelLearning[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filters?.channelId) {
+      clauses.push("channel_id = ?");
+      params.push(filters.channelId);
+    }
+    if (filters?.status) {
+      clauses.push("status = ?");
+      params.push(filters.status);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(`SELECT * FROM channel_learnings ${where} ORDER BY updated_at DESC, created_at DESC`)
+      .all(...params) as Record<string, unknown>[];
+    return rows.map(r => this.mapLearningRow(r));
+  }
+
+  upsertChannelLearning(input: {
+    id?: string;
+    channelId: string;
+    category: LearningCategory;
+    status?: LearningStatus;
+    title: string;
+    insight: string;
+    evidence?: string;
+    actionRule?: string;
+    confidence?: LearningConfidence;
+    sourcePeriod?: string;
+  }): ChannelLearning {
+    const existing = input.id
+      ? (this.db.prepare("SELECT * FROM channel_learnings WHERE id = ?").get(input.id) as Record<string, unknown> | undefined)
+      : undefined;
+    const id = input.id?.trim() || randomUUID();
+    const now = new Date().toISOString();
+    const createdAt = existing?.created_at ? String(existing.created_at) : now;
+    const record: ChannelLearning = {
+      id,
+      channelId: input.channelId,
+      category: input.category,
+      status: input.status ?? (existing?.status ? (String(existing.status) as LearningStatus) : "active"),
+      title: input.title.trim(),
+      insight: input.insight.trim(),
+      evidence: (input.evidence ?? (existing?.evidence ? String(existing.evidence) : "")).trim(),
+      actionRule: (input.actionRule ?? (existing?.action_rule ? String(existing.action_rule) : "")).trim(),
+      confidence: input.confidence ?? (existing?.confidence ? (String(existing.confidence) as LearningConfidence) : "medium"),
+      sourcePeriod: (input.sourcePeriod ?? (existing?.source_period ? String(existing.source_period) : "")).trim(),
+      createdAt,
+      updatedAt: now,
+    };
+
+    this.db
+      .prepare(`
+        INSERT INTO channel_learnings (
+          id, channel_id, category, status, title, insight, evidence,
+          action_rule, confidence, source_period, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          channel_id = excluded.channel_id,
+          category = excluded.category,
+          status = excluded.status,
+          title = excluded.title,
+          insight = excluded.insight,
+          evidence = excluded.evidence,
+          action_rule = excluded.action_rule,
+          confidence = excluded.confidence,
+          source_period = excluded.source_period,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        record.id,
+        record.channelId,
+        record.category,
+        record.status,
+        record.title,
+        record.insight,
+        record.evidence,
+        record.actionRule,
+        record.confidence,
+        record.sourcePeriod,
+        record.createdAt,
+        record.updatedAt,
+      );
+    return record;
+  }
+
+  deleteChannelLearning(id: string): boolean {
+    return Number(this.db.prepare("DELETE FROM channel_learnings WHERE id = ?").run(id).changes ?? 0) > 0;
   }
 
   saveOAuthToken(input: {

@@ -295,6 +295,45 @@ test("HTTP server and MCP tools manage platforms, jobs, range media streaming, a
     assert.equal(resetPatch.job.status, "queued");
     assert.equal(resetPatch.job.remoteId, undefined);
     assert.equal(resetPatch.job.remoteUrl, undefined);
+
+    // Verify v1.4.0 Playbooks & Learnings REST + MCP endpoints
+    const pbRes = await fetch(`${base}/api/channels/${ch.id}/playbook`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        targetDurationSec: "44-49s",
+        hookFormula: "Lead with concrete anomaly.",
+        winningLanes: ["Engineering mysteries"],
+        avoidPatterns: ["Slow intros"],
+      }),
+    }).then(r => r.json() as Promise<{ ok: boolean; playbook: { channelId: string; targetDurationSec: string } }>);
+    assert.equal(pbRes.ok, true);
+    assert.equal(pbRes.playbook.targetDurationSec, "44-49s");
+
+    const learnRes = await fetch(`${base}/api/channels/${ch.id}/learnings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        category: "hook",
+        confidence: "high",
+        title: "Avoid calendar intros",
+        insight: "Opening on the failure lifts first-3s hold.",
+        actionRule: "Start with the stakes at 0.0s.",
+      }),
+    }).then(r => r.json() as Promise<{ ok: boolean; learning: { id: string; title: string } }>);
+    assert.equal(learnRes.ok, true);
+    assert.equal(learnRes.learning.title, "Avoid calendar intros");
+
+    const mcpPb = (await handleMcpRequest(store, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "vespera_get_playbook", arguments: { channelId: ch.id } },
+    })) as { result: { content: Array<{ text: string }> } };
+    assert.match(mcpPb.result.content[0].text, /Avoid calendar intros/);
+
+    const delLearn = await fetch(`${base}/api/learnings/${learnRes.learning.id}`, { method: "DELETE" });
+    assert.equal(delLearn.status, 200);
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     store.close();
