@@ -9,6 +9,7 @@ import {
   isProfileInUseByEdge,
   type EdgeStudioAdapter,
 } from "./adapters/edge-studio.js";
+import { normalizeYouTubeBenchmarkHandle, syncChannelBenchmark } from "./analytics/benchmarks.js";
 import { collectChannelAnalytics } from "./analytics/collector.js";
 import { buildVideoIntelligence } from "./analytics/intelligence.js";
 import { dispatchWebhookEvent, sendTestWebhook, syncRssFeed } from "./automations/engine.js";
@@ -24,6 +25,8 @@ import {
 import { LiveBrowserManager } from "./live-browser.js";
 import type {
   AdapterKind,
+  AnalyticsGranularity,
+  AnalyticsRange,
   AutomationSettings,
   ExistingReceipt,
   JobStatus,
@@ -542,6 +545,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
             history: store.listChannelSnapshotHistory(),
             playbooks: store.listChannelPlaybooks(),
             learnings: store.listChannelLearnings(),
+            benchmarks: store.listChannelBenchmarks(),
             intelligence: buildVideoIntelligence(store),
           },
         });
@@ -1170,7 +1174,20 @@ export function createVesperaServer(deps: ServerDependencies): Server {
       if (pathname === "/api/analytics/intelligence" && method === "GET") {
         const channelId = url.searchParams.get("channelId") ?? undefined;
         const platform = url.searchParams.get("platform") ?? undefined;
-        sendJson(res, 200, { ok: true, report: buildVideoIntelligence(store, { channelId, platform }) });
+        const rawRange = url.searchParams.get("range");
+        const range: AnalyticsRange | undefined =
+          rawRange === "7d" || rawRange === "30d" || rawRange === "90d" || rawRange === "all"
+            ? rawRange
+            : undefined;
+        const rawGranularity = url.searchParams.get("granularity");
+        const granularity: AnalyticsGranularity | undefined =
+          rawGranularity === "daily" || rawGranularity === "weekly" || rawGranularity === "monthly"
+            ? rawGranularity
+            : undefined;
+        sendJson(res, 200, {
+          ok: true,
+          report: buildVideoIntelligence(store, { channelId, platform, range, granularity }),
+        });
         return;
       }
 
@@ -1286,6 +1303,113 @@ export function createVesperaServer(deps: ServerDependencies): Server {
       const learningDelMatch = /^\/api\/learnings\/([a-zA-Z0-9_-]+)$/.exec(pathname);
       if (learningDelMatch && method === "DELETE") {
         const deleted = store.deleteChannelLearning(learningDelMatch[1]);
+        sendJson(res, deleted ? 200 : 404, { ok: deleted });
+        return;
+      }
+
+      if (pathname === "/api/analytics/benchmarks" && method === "GET") {
+        const channelId = url.searchParams.get("channelId") ?? undefined;
+        sendJson(res, 200, { ok: true, benchmarks: store.listChannelBenchmarks(channelId) });
+        return;
+      }
+
+      if (pathname === "/api/analytics/benchmarks/sync" && method === "POST") {
+        const body = await readBodyJson<{ channelId?: string }>(req).catch(() => ({} as { channelId?: string }));
+        const targets = store.listChannelBenchmarks(body.channelId);
+        const updated = [];
+        for (const item of targets) {
+          try {
+            updated.push(await syncChannelBenchmark(store, item.id));
+          } catch {
+            updated.push(item);
+          }
+        }
+        sendJson(res, 200, { ok: true, benchmarks: updated });
+        return;
+      }
+
+      const benchCreateMatch = /^\/api\/channels\/([a-zA-Z0-9_-]+)\/benchmarks$/.exec(pathname);
+      if (benchCreateMatch && method === "POST") {
+        const channelId = benchCreateMatch[1];
+        if (!store.getChannel(channelId)) {
+          sendJson(res, 404, { ok: false, error: `Unknown channel '${channelId}'.` });
+          return;
+        }
+        const body = await readBodyJson<Record<string, unknown>>(req);
+        const rawHandle = String(body.handle ?? body.channelUrl ?? "").trim();
+        if (!rawHandle) {
+          sendJson(res, 400, { ok: false, error: "handle or channelUrl is required." });
+          return;
+        }
+        const normalized = normalizeYouTubeBenchmarkHandle(rawHandle);
+        const takeaways = Array.isArray(body.takeaways)
+          ? body.takeaways.map(x => String(x).trim()).filter(Boolean)
+          : typeof body.takeaways === "string"
+            ? body.takeaways.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+            : [];
+        const created = store.upsertChannelBenchmark({
+          id: body.id ? String(body.id) : undefined,
+          channelId,
+          platform: body.platform ? String(body.platform) : "youtube",
+          handle: normalized.handle,
+          displayName: body.displayName ? String(body.displayName) : undefined,
+          channelUrl: normalized.channelUrl,
+          nicheNote: body.nicheNote !== undefined ? String(body.nicheNote) : "",
+          takeaways,
+        });
+        let finalRecord = created;
+        if (body.skipSync !== true) {
+          try {
+            finalRecord = await syncChannelBenchmark(store, created.id);
+          } catch {
+            // Preserve newly created benchmark record when offline or throttled.
+          }
+        }
+        sendJson(res, 201, { ok: true, benchmark: finalRecord });
+        return;
+      }
+
+      const benchUpdateMatch = /^\/api\/benchmarks\/([a-zA-Z0-9_-]+)$/.exec(pathname);
+      if (benchUpdateMatch && method === "PUT") {
+        const existing = store.getChannelBenchmark(benchUpdateMatch[1]);
+        if (!existing) {
+          sendJson(res, 404, { ok: false, error: `Unknown benchmark '${benchUpdateMatch[1]}'.` });
+          return;
+        }
+        const body = await readBodyJson<Record<string, unknown>>(req);
+        const takeaways = Array.isArray(body.takeaways)
+          ? body.takeaways.map(x => String(x).trim()).filter(Boolean)
+          : typeof body.takeaways === "string"
+            ? body.takeaways.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+            : existing.takeaways;
+        const benchmark = store.upsertChannelBenchmark({
+          id: existing.id,
+          channelId: existing.channelId,
+          platform: existing.platform,
+          handle: existing.handle,
+          displayName: body.displayName !== undefined ? String(body.displayName) : existing.displayName,
+          nicheNote: body.nicheNote !== undefined ? String(body.nicheNote) : existing.nicheNote,
+          takeaways,
+        });
+        sendJson(res, 200, { ok: true, benchmark });
+        return;
+      }
+
+      const benchSyncMatch = /^\/api\/benchmarks\/([a-zA-Z0-9_-]+)\/sync$/.exec(pathname);
+      if (benchSyncMatch && method === "POST") {
+        const existing = store.getChannelBenchmark(benchSyncMatch[1]);
+        if (!existing) {
+          sendJson(res, 404, { ok: false, error: `Unknown benchmark '${benchSyncMatch[1]}'.` });
+          return;
+        }
+        const benchmark = await syncChannelBenchmark(store, existing.id);
+        sendJson(res, 200, { ok: true, benchmark });
+        return;
+      }
+
+      const benchDelMatch = /^\/api\/benchmarks\/([a-zA-Z0-9_-]+)$/.exec(pathname);
+      if (benchDelMatch && method === "DELETE") {
+        const deleted = store.deleteChannelBenchmark(benchDelMatch[1]);
         sendJson(res, deleted ? 200 : 404, { ok: deleted });
         return;
       }

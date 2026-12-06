@@ -1,17 +1,28 @@
-import { AlertCircle, BookOpen, Check, Copy, ExternalLink, Lightbulb, Pencil, Plus, RefreshCw, Sparkles, Trash2, TrendingUp, Users } from "lucide-react";
+import {
+  AlertCircle,
+  ArrowUpRight,
+  Check,
+  Copy,
+  ExternalLink,
+  RefreshCw,
+  TrendingUp,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, copyTextSafely } from "../api";
 import type {
+  AnalyticsGranularity,
+  AnalyticsRange,
+  AnalyticsTimeBucket,
   BootstrapPayload,
   ChannelAnalyticsGroup,
+  ChannelBenchmark,
   ChannelLearning,
   ChannelPlaybook,
-  LearningCategory,
-  LearningConfidence,
-  LearningStatus,
   PlatformDefinition,
   VideoIntelligenceReport,
 } from "../types";
+import { AnalyticsBenchmarksTab } from "./AnalyticsBenchmarksTab";
+import { AnalyticsPlaybookTab } from "./AnalyticsPlaybookTab";
 import { PlatformIcon } from "./PlatformIcon";
 import { PlatformBadge } from "./PlatformPill";
 import type { NotifyFn } from "./ToastStack";
@@ -23,6 +34,9 @@ interface Props {
   onNotify: NotifyFn;
   onRefresh: () => Promise<void>;
 }
+
+type SectionTab = "overview" | "benchmarks" | "playbook";
+type ChartMode = "gains" | "total";
 
 function formatSyncTime(iso?: string): string {
   if (!iso) return "Never";
@@ -36,55 +50,46 @@ function formatSyncTime(iso?: string): string {
   return iso.slice(0, 10);
 }
 
+const RANGE_OPTIONS: Array<{ id: AnalyticsRange; label: string }> = [
+  { id: "7d", label: "7D" },
+  { id: "30d", label: "30D" },
+  { id: "90d", label: "90D" },
+  { id: "all", label: "All" },
+];
+
+const GRANULARITY_OPTIONS: Array<{ id: AnalyticsGranularity; label: string }> = [
+  { id: "daily", label: "Daily" },
+  { id: "weekly", label: "Weekly" },
+  { id: "monthly", label: "Monthly" },
+];
+
 export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify, onRefresh }: Props) {
   const [syncingScope, setSyncingScope] = useState<string | null>(null);
+  const [sectionTab, setSectionTab] = useState<SectionTab>("overview");
+  const [range, setRange] = useState<AnalyticsRange>("7d");
+  const [granularity, setGranularity] = useState<AnalyticsGranularity>("daily");
+  const [chartMode, setChartMode] = useState<ChartMode>("gains");
+  const [hoveredBucketIdx, setHoveredBucketIdx] = useState<number | null>(null);
   const [platformFilter, setPlatformFilter] = useState<string>("all");
   const [contentView, setContentView] = useState<"top" | "recent">("top");
+  const [showAllRows, setShowAllRows] = useState(false);
   const [copied, setCopied] = useState(false);
   const [scopedIntel, setScopedIntel] = useState<VideoIntelligenceReport | null>(null);
-  const [editingPlaybookChannelId, setEditingPlaybookChannelId] = useState<string | null>(null);
-  const [pbDraft, setPbDraft] = useState({
-    targetDurationSec: "",
-    hookFormula: "",
-    winningLanes: "",
-    avoidPatterns: "",
-    visualRules: "",
-    packagingNotes: "",
-  });
-  const [savingPlaybook, setSavingPlaybook] = useState(false);
-  const [addingLearning, setAddingLearning] = useState(false);
-  const [learningDraft, setLearningDraft] = useState<{
-    channelId: string;
-    category: LearningCategory;
-    confidence: LearningConfidence;
-    title: string;
-    insight: string;
-    evidence: string;
-    actionRule: string;
-    sourcePeriod: string;
-  }>({
-    channelId: data.channels[0]?.id ?? "",
-    category: "hook",
-    confidence: "high",
-    title: "",
-    insight: "",
-    evidence: "",
-    actionRule: "",
-    sourcePeriod: "",
-  });
-  const [savingLearning, setSavingLearning] = useState(false);
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const channelTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const sectionTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
-    if (activeChannelId === "all") {
+    const needsQuery = activeChannelId !== "all" || range !== "7d" || granularity !== "daily";
+    if (!needsQuery) {
       setScopedIntel(null);
       return;
     }
     let cancelled = false;
+    const qs = new URLSearchParams({ range, granularity });
+    if (activeChannelId !== "all") qs.set("channelId", activeChannelId);
     api
-      .get<{ ok: boolean; report: VideoIntelligenceReport }>(
-        `/api/analytics/intelligence?channelId=${encodeURIComponent(activeChannelId)}`,
-      )
+      .get<{ ok: boolean; report: VideoIntelligenceReport }>(`/api/analytics/intelligence?${qs.toString()}`)
       .then(res => {
         if (!cancelled && res.report) setScopedIntel(res.report);
       })
@@ -94,9 +99,15 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
     return () => {
       cancelled = true;
     };
-  }, [activeChannelId, data.analytics.intelligence.generatedAt]);
+  }, [activeChannelId, range, granularity, data.analytics.intelligence.generatedAt]);
 
-  const report = activeChannelId === "all" ? data.analytics.intelligence : scopedIntel ?? data.analytics.intelligence;
+  useEffect(() => {
+    setHoveredBucketIdx(null);
+    setShowAllRows(false);
+  }, [activeChannelId, range, granularity, contentView, platformFilter]);
+
+  const report = scopedIntel ?? data.analytics.intelligence;
+
   const platformById = useMemo(() => {
     const map = new Map<string, PlatformDefinition>();
     for (const p of data.platforms) map.set(p.id, p);
@@ -109,12 +120,33 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
     return groups.filter(g => g.channelId === activeChannelId);
   }, [report.channelBreakdown, activeChannelId]);
 
+  const visiblePlaybooks = useMemo<ChannelPlaybook[]>(() => {
+    const all = report.playbooks ?? data.analytics.playbooks ?? [];
+    if (activeChannelId === "all") return all;
+    return all.filter(p => p.channelId === activeChannelId);
+  }, [report.playbooks, data.analytics.playbooks, activeChannelId]);
+
+  const visibleLearnings = useMemo<ChannelLearning[]>(() => {
+    const all = report.learnings ?? data.analytics.learnings ?? [];
+    if (activeChannelId === "all") return all;
+    return all.filter(l => l.channelId === activeChannelId);
+  }, [report.learnings, data.analytics.learnings, activeChannelId]);
+
+  const visibleBenchmarks = useMemo<ChannelBenchmark[]>(() => {
+    const all = report.benchmarks ?? data.analytics.benchmarks ?? [];
+    if (activeChannelId === "all") return all;
+    return all.filter(b => b.channelId === activeChannelId);
+  }, [report.benchmarks, data.analytics.benchmarks, activeChannelId]);
+
+  const activeLearningCount = useMemo(
+    () => visibleLearnings.filter(l => l.status === "active").length,
+    [visibleLearnings],
+  );
+
   const availableVideoPlatforms = useMemo(() => {
     const set = new Set<string>();
     for (const v of report.topVideos) {
-      if (activeChannelId === "all" || v.channelId === activeChannelId) {
-        set.add(v.platform);
-      }
+      if (activeChannelId === "all" || v.channelId === activeChannelId) set.add(v.platform);
     }
     return Array.from(set);
   }, [report.topVideos, activeChannelId]);
@@ -135,17 +167,12 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
     );
   }, [report.recentPerformance, activeChannelId, platformFilter]);
 
-  const visiblePlaybooks = useMemo<ChannelPlaybook[]>(() => {
-    const all = report.playbooks ?? data.analytics.playbooks ?? [];
-    if (activeChannelId === "all") return all;
-    return all.filter(p => p.channelId === activeChannelId);
-  }, [report.playbooks, data.analytics.playbooks, activeChannelId]);
-
-  const visibleLearnings = useMemo<ChannelLearning[]>(() => {
-    const all = report.learnings ?? data.analytics.learnings ?? [];
-    if (activeChannelId === "all") return all;
-    return all.filter(l => l.channelId === activeChannelId);
-  }, [report.learnings, data.analytics.learnings, activeChannelId]);
+  const shownVideos = showAllRows ? visibleVideos : visibleVideos.slice(0, 8);
+  const shownRecent = showAllRows ? visibleRecent : visibleRecent.slice(0, 8);
+  const hasRetentionCol = useMemo(() => {
+    const rows = contentView === "top" ? visibleVideos : visibleRecent;
+    return rows.some(r => r.viewedVsSwipedPct !== undefined || r.retentionPct !== undefined);
+  }, [contentView, visibleVideos, visibleRecent]);
 
   const queueRollup = useMemo(() => {
     return channelsToDisplay.reduce(
@@ -159,56 +186,59 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
     );
   }, [channelsToDisplay]);
 
-  const trendSeries = useMemo(() => {
-    const enabledByCh = new Map<string, Set<string>>();
-    for (const ch of data.channels) {
-      enabledByCh.set(ch.id, new Set(ch.connections.filter(c => c.enabled).map(c => c.platform)));
-    }
-    const history = data.analytics.history ?? [];
-    const scoped = history.filter(s => {
-      if (activeChannelId !== "all" && s.channelId !== activeChannelId) return false;
-      const enabled = enabledByCh.get(s.channelId);
-      return enabled ? enabled.has(s.platform) : true;
-    });
-    const byDayAndAccount = new Map<string, { day: string; views: number; followers: number }>();
-    for (const snap of scoped) {
-      const day = snap.capturedAt.slice(0, 10);
-      const accountKey = `${day}:${snap.channelId}:${snap.platform}`;
-      byDayAndAccount.set(accountKey, {
-        day,
-        views: snap.totalViews ?? 0,
-        followers: snap.followers ?? 0,
-      });
-    }
-    const byDay = new Map<string, { day: string; views: number; followers: number }>();
-    for (const item of byDayAndAccount.values()) {
-      const existing = byDay.get(item.day) ?? { day: item.day, views: 0, followers: 0 };
-      existing.views += item.views;
-      existing.followers += item.followers;
-      byDay.set(item.day, existing);
-    }
-    return Array.from(byDay.values()).sort((a, b) => a.day.localeCompare(b.day)).slice(-14);
-  }, [data.analytics.history, data.channels, activeChannelId]);
+  const timeSeries = report.timeSeries ?? {
+    range,
+    granularity,
+    elapsedDays: 0,
+    viewsGained: 0,
+    followersGained: 0,
+    viewsPerDay: 0,
+    viewsPerWeek: 0,
+    momentum: "flat" as const,
+    buckets: [] as AnalyticsTimeBucket[],
+    channelDeltas: {},
+  };
 
-  const tabOptions = useMemo(
-    () => [
-      { id: "all", label: "All Channels" },
-      ...data.channels.map(ch => ({ id: ch.id, label: ch.name })),
-    ],
+  const buckets = timeSeries.buckets;
+  const activeBucket =
+    hoveredBucketIdx !== null && buckets[hoveredBucketIdx]
+      ? buckets[hoveredBucketIdx]
+      : buckets[buckets.length - 1];
+
+  const topActiveLearning = useMemo(
+    () =>
+      visibleLearnings.find(l => l.status === "active" && l.confidence === "high") ??
+      visibleLearnings.find(l => l.status === "active"),
+    [visibleLearnings],
+  );
+
+  const channelTabOptions = useMemo(
+    () => [{ id: "all", label: "All Channels" }, ...data.channels.map(ch => ({ id: ch.id, label: ch.name }))],
     [data.channels],
   );
 
-  function handleTabKeyDown(idx: number, e: React.KeyboardEvent<HTMLButtonElement>) {
+  const sectionTabs: Array<{ id: SectionTab; label: string; count?: number }> = [
+    { id: "overview", label: "Overview" },
+    { id: "benchmarks", label: "Niche Benchmarks", count: visibleBenchmarks.length },
+    { id: "playbook", label: "Playbook & Learnings", count: activeLearningCount },
+  ];
+
+  function handleRovingKeyDown(
+    idx: number,
+    total: number,
+    e: React.KeyboardEvent<HTMLButtonElement>,
+    onPick: (nextIdx: number) => void,
+    refs: React.MutableRefObject<Array<HTMLButtonElement | null>>,
+  ) {
     let nextIdx: number | null = null;
-    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabOptions.length;
-    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabOptions.length) % tabOptions.length;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % total;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + total) % total;
     else if (e.key === "Home") nextIdx = 0;
-    else if (e.key === "End") nextIdx = tabOptions.length - 1;
+    else if (e.key === "End") nextIdx = total - 1;
     if (nextIdx === null) return;
     e.preventDefault();
-    const nextTab = tabOptions[nextIdx];
-    onSelectChannel(nextTab.id);
-    const btn = tabRefs.current[nextIdx];
+    onPick(nextIdx);
+    const btn = refs.current[nextIdx];
     btn?.focus();
     btn?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
@@ -240,103 +270,25 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
     }
   }
 
-  function startEditPlaybook(channelId: string) {
-    const existing = (report.playbooks ?? data.analytics.playbooks ?? []).find(p => p.channelId === channelId);
-    setPbDraft({
-      targetDurationSec: existing?.targetDurationSec ?? "",
-      hookFormula: existing?.hookFormula ?? "",
-      winningLanes: (existing?.winningLanes ?? []).join(", "),
-      avoidPatterns: (existing?.avoidPatterns ?? []).join(", "),
-      visualRules: (existing?.visualRules ?? []).join(", "),
-      packagingNotes: existing?.packagingNotes ?? "",
-    });
-    setEditingPlaybookChannelId(channelId);
-  }
-
-  async function handleSavePlaybook(e: React.FormEvent) {
-    e.preventDefault();
-    if (!editingPlaybookChannelId) return;
-    setSavingPlaybook(true);
-    try {
-      await api.put(`/api/channels/${encodeURIComponent(editingPlaybookChannelId)}/playbook`, pbDraft);
-      setEditingPlaybookChannelId(null);
-      await onRefresh();
-      onNotify("success", "Updated channel creative playbook.");
-    } catch (err) {
-      onNotify("error", err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingPlaybook(false);
-    }
-  }
-
-  async function handleAddLearning(e: React.FormEvent) {
-    e.preventDefault();
-    const targetCh = activeChannelId === "all" ? learningDraft.channelId : activeChannelId;
-    if (!targetCh || !learningDraft.title.trim() || !learningDraft.insight.trim()) return;
-    setSavingLearning(true);
-    try {
-      await api.post(`/api/channels/${encodeURIComponent(targetCh)}/learnings`, {
-        category: learningDraft.category,
-        confidence: learningDraft.confidence,
-        title: learningDraft.title.trim(),
-        insight: learningDraft.insight.trim(),
-        evidence: learningDraft.evidence.trim(),
-        actionRule: learningDraft.actionRule.trim(),
-        sourcePeriod: learningDraft.sourcePeriod.trim(),
-      });
-      setAddingLearning(false);
-      setLearningDraft(prev => ({ ...prev, title: "", insight: "", evidence: "", actionRule: "", sourcePeriod: "" }));
-      await onRefresh();
-      onNotify("success", "Saved analytics learning to channel playbook.");
-    } catch (err) {
-      onNotify("error", err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingLearning(false);
-    }
-  }
-
-  async function handleCycleLearningStatus(l: ChannelLearning) {
-    const nextStatus: LearningStatus = l.status === "active" ? "testing" : l.status === "testing" ? "retired" : "active";
-    try {
-      await api.post(`/api/channels/${encodeURIComponent(l.channelId)}/learnings`, {
-        id: l.id,
-        category: l.category,
-        status: nextStatus,
-        title: l.title,
-        insight: l.insight,
-        evidence: l.evidence,
-        actionRule: l.actionRule,
-        confidence: l.confidence,
-        sourcePeriod: l.sourcePeriod,
-      });
-      await onRefresh();
-    } catch (err) {
-      onNotify("error", err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  async function handleDeleteLearning(id: string) {
-    try {
-      await api.del(`/api/learnings/${encodeURIComponent(id)}`);
-      await onRefresh();
-      onNotify("success", "Removed learning.");
-    } catch (err) {
-      onNotify("error", err instanceof Error ? err.message : String(err));
-    }
-  }
+  const momentumBadge =
+    timeSeries.momentum === "growing"
+      ? { label: "Growing", cls: "border-emerald-500/35 bg-emerald-500/12 text-[var(--status-green)]" }
+      : timeSeries.momentum === "steady"
+        ? { label: "Steady", cls: "border-sky-500/35 bg-sky-500/12 text-[var(--status-sky)]" }
+        : { label: "Flat", cls: "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)]" };
 
   return (
     <div className="space-y-5">
-      {/* Top Bar: Single-row scrollable channel tabs + Sync/Brief actions */}
+      {/* Compact Header: Channel Scope Tabs + Timeframe & Actions */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-2">
         <div role="tablist" aria-label="Filter analytics by channel" className="vsp-tablist">
-          {tabOptions.map((tab, idx) => {
+          {channelTabOptions.map((tab, idx) => {
             const selected = activeChannelId === tab.id;
             return (
               <button
                 key={tab.id}
                 ref={el => {
-                  tabRefs.current[idx] = el;
+                  channelTabRefs.current[idx] = el;
                 }}
                 type="button"
                 role="tab"
@@ -347,7 +299,18 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                   setPlatformFilter("all");
                   e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
                 }}
-                onKeyDown={e => handleTabKeyDown(idx, e)}
+                onKeyDown={e =>
+                  handleRovingKeyDown(
+                    idx,
+                    channelTabOptions.length,
+                    e,
+                    next => {
+                      onSelectChannel(channelTabOptions[next].id);
+                      setPlatformFilter("all");
+                    },
+                    channelTabRefs,
+                  )
+                }
                 className="vsp-tab"
               >
                 {tab.label}
@@ -357,19 +320,38 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {data.automationSettings?.analyticsAutoSyncEnabled && (
-            <span className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px] text-[var(--text-muted)] font-mono-num">
-              Auto-sync: {data.automationSettings.analyticsAutoSyncHours}h · Last {formatSyncTime(data.automationSettings.analyticsAutoSyncLastAt)}
-            </span>
+          {sectionTab === "overview" && (
+            <div
+              role="group"
+              aria-label="Analytics timeframe"
+              className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5"
+            >
+              {RANGE_OPTIONS.map(opt => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setRange(opt.id)}
+                  className={`rounded-md px-2.5 py-1 font-mono-num text-[11px] font-medium ${
+                    range === opt.id
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           )}
+
           <button
             type="button"
             onClick={handleCopyBrief}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-hover)]"
           >
             {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-            {copied ? "Copied Brief" : "Copy Agent Brief"}
+            {copied ? "Copied" : "Copy Brief"}
           </button>
+
           <button
             type="button"
             disabled={Boolean(syncingScope)}
@@ -377,208 +359,527 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
             className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncingScope ? "animate-spin" : ""}`} />
-            {syncingScope ? "Syncing..." : activeChannelId === "all" ? "Sync All Channels" : "Sync Channel"}
+            {syncingScope ? "Syncing..." : activeChannelId === "all" ? "Sync All" : "Sync"}
           </button>
         </div>
       </div>
 
-      {/* Top 4 KPIs */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <div className="vsp-card rounded-xl px-4 py-3.5">
-          <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">Total Views</div>
-          <div className="mt-1 text-2xl font-semibold tabular-nums">{report.summary.totalViews.toLocaleString()}</div>
-          <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-            {report.summary.topPlatform ? `Lead: ${platformById.get(report.summary.topPlatform)?.name ?? report.summary.topPlatform}` : "Active accounts only"}
-          </div>
+      {/* Focused Analytics Sub-Tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div role="tablist" aria-label="Analytics sections" className="vsp-tablist">
+          {sectionTabs.map((st, idx) => {
+            const selected = sectionTab === st.id;
+            return (
+              <button
+                key={st.id}
+                ref={el => {
+                  sectionTabRefs.current[idx] = el;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                tabIndex={selected ? 0 : -1}
+                onClick={e => {
+                  setSectionTab(st.id);
+                  e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+                }}
+                onKeyDown={e =>
+                  handleRovingKeyDown(
+                    idx,
+                    sectionTabs.length,
+                    e,
+                    next => setSectionTab(sectionTabs[next].id),
+                    sectionTabRefs,
+                  )
+                }
+                className="vsp-tab inline-flex items-center gap-1.5"
+              >
+                <span>{st.label}</span>
+                {st.count !== undefined && (
+                  <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono-num text-[10px] text-[var(--text-muted)]">
+                    {st.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
-        <div className="vsp-card rounded-xl px-4 py-3.5">
-          <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">Total Followers</div>
-          <div className="mt-1 text-2xl font-semibold tabular-nums text-sky-400">{report.summary.totalFollowers.toLocaleString()}</div>
-          <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-            Across {queueRollup.activePlatforms} active connections
-          </div>
-        </div>
-        <div className="vsp-card rounded-xl px-4 py-3.5">
-          <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">Likes &amp; Engagement</div>
-          <div className="mt-1 text-2xl font-semibold tabular-nums text-emerald-400">
-            {(report.summary.totalLikes ?? 0).toLocaleString()}
-          </div>
-          <div className="mt-0.5 text-[11px] text-[var(--text-muted)] font-mono-num">
-            {report.summary.avgEngagementRate}% avg engagement · {(report.summary.totalComments ?? 0).toLocaleString()} comments
-          </div>
-        </div>
-        <div className="vsp-card rounded-xl px-4 py-3.5">
-          <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">Tracked &amp; Queued</div>
-          <div className="mt-1 text-2xl font-semibold tabular-nums">{report.summary.trackedVideos}</div>
-          <div className="mt-0.5 text-[11px] text-[var(--text-muted)] font-mono-num">
-            {queueRollup.queued} eps queued · {queueRollup.published} live posts
-          </div>
-        </div>
+
+        {data.automationSettings?.analyticsAutoSyncLastAt && (
+          <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+            Last synced {formatSyncTime(data.automationSettings.analyticsAutoSyncLastAt)}
+          </span>
+        )}
       </div>
 
-      {/* Primary Section: Channels First -> Nested Platforms Inside Each Channel */}
-      <section className="space-y-4">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-sm font-semibold text-[var(--text-primary)]">Channel Breakdown</h2>
-            <p className="text-xs text-[var(--text-muted)]">
-              Grouped by channel first, with active platform accounts nested cleanly underneath
-            </p>
+      {sectionTab === "overview" && (
+        <div className="space-y-5">
+          {/* Top 4 Scannable KPI Cards */}
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <div className="vsp-card rounded-xl px-4 py-3.5">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                Views ({range.toUpperCase()})
+              </div>
+              <div className={`mt-1 text-2xl font-semibold tabular-nums ${timeSeries.viewsGained > 0 ? "text-[var(--status-green)]" : ""}`}>
+                {timeSeries.viewsGained > 0 ? `+${timeSeries.viewsGained.toLocaleString()}` : report.summary.totalViews.toLocaleString()}
+              </div>
+              <div className="mt-0.5 font-mono-num text-[11px] text-[var(--text-muted)]">
+                {report.summary.totalViews.toLocaleString()} lifetime total
+              </div>
+            </div>
+
+            <div className="vsp-card rounded-xl px-4 py-3.5">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                Views Pace
+              </div>
+              <div className="mt-1 text-2xl font-semibold tabular-nums text-[var(--accent-primary)]">
+                {timeSeries.viewsPerDay.toLocaleString()}
+                <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">/ day</span>
+              </div>
+              <div className="mt-0.5 font-mono-num text-[11px] text-[var(--text-muted)]">
+                ~{timeSeries.viewsPerWeek.toLocaleString()} / week
+              </div>
+            </div>
+
+            <div className="vsp-card rounded-xl px-4 py-3.5">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                Followers
+              </div>
+              <div className="mt-1 flex items-baseline gap-2">
+                <span className="text-2xl font-semibold tabular-nums text-[var(--status-sky)]">
+                  {report.summary.totalFollowers.toLocaleString()}
+                </span>
+                {timeSeries.followersGained !== 0 && (
+                  <span className={`font-mono-num text-xs font-semibold ${timeSeries.followersGained > 0 ? "text-[var(--status-green)]" : "text-[var(--status-rose)]"}`}>
+                    {timeSeries.followersGained > 0 ? `+${timeSeries.followersGained}` : timeSeries.followersGained}
+                  </span>
+                )}
+              </div>
+              <div className="mt-0.5 font-mono-num text-[11px] text-[var(--text-muted)]">
+                {queueRollup.activePlatforms} active connections
+              </div>
+            </div>
+
+            <div className="vsp-card rounded-xl px-4 py-3.5">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                Engagement
+              </div>
+              <div className="mt-1 text-2xl font-semibold tabular-nums text-[var(--status-green)]">
+                {report.summary.avgEngagementRate}%
+              </div>
+              <div className="mt-0.5 truncate font-mono-num text-[11px] text-[var(--text-muted)]">
+                {report.retentionSummary?.avgViewedVsSwipedPct !== undefined
+                  ? `${report.retentionSummary.avgViewedVsSwipedPct}% stayed · ${(report.summary.totalLikes ?? 0).toLocaleString()} likes`
+                  : report.summary.topPlatform
+                    ? `Lead: ${platformById.get(report.summary.topPlatform)?.name ?? report.summary.topPlatform}`
+                    : `${(report.summary.totalLikes ?? 0).toLocaleString()} total likes`}
+              </div>
+            </div>
           </div>
-        </div>
 
-        <div className="space-y-4">
-          {channelsToDisplay.map(ch => {
-            const channelMaxViews = Math.max(1, ch.totalViews);
-            const isSyncingThis = syncingScope === ch.channelId;
+          {/* Row 2: Daily / Weekly / Monthly Chart + Concise Channel Pulse */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+            <div className="vsp-card rounded-xl p-4 lg:col-span-2">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h3 className="flex items-center gap-2 text-sm font-semibold">
+                    <TrendingUp className="h-4 w-4 text-[var(--accent-primary)]" />
+                    Views Trend
+                  </h3>
+                  {activeBucket && (
+                    <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono-num text-[11px] text-[var(--text-secondary)]">
+                      {activeBucket.label}:{" "}
+                      <strong className="text-[var(--text-primary)]">
+                        {chartMode === "gains"
+                          ? `+${activeBucket.viewsGained.toLocaleString()}`
+                          : activeBucket.totalViews.toLocaleString()}
+                      </strong>{" "}
+                      views
+                    </span>
+                  )}
+                </div>
 
-            return (
-              <article key={ch.channelId} className="vsp-card overflow-hidden">
-                {/* Channel Header & Rollup Strip */}
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-5 py-4">
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-base font-semibold text-[var(--text-primary)]">{ch.channelName}</h3>
-                      <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono-num text-[11px] text-[var(--text-secondary)]">
-                        {ch.activePlatformCount} active{ch.pausedPlatformCount > 0 ? ` · ${ch.pausedPlatformCount} paused` : ""}
-                      </span>
-                      {ch.failedJobs > 0 && (
-                        <span className="rounded-full border border-rose-500/35 bg-rose-500/12 px-2 py-0.5 font-mono-num text-[11px] font-semibold text-rose-400">
-                          {ch.failedJobs} attention
-                        </span>
-                      )}
-                    </div>
-                    <div className="font-mono-num text-xs text-[var(--text-muted)]">
-                      {ch.queuedEpisodes > 0
-                        ? `${ch.queuedEpisodes} episodes queued (${ch.queuedJobs} posts) · Next ${ch.nextPublishAt?.slice(0, 16).replace("T", " ")}`
-                        : `Nothing scheduled · Daily slot ${ch.defaultPostTime}`}{" "}
-                      · {ch.publishedJobs} published
-                    </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div
+                    role="group"
+                    aria-label="Chart granularity"
+                    className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5"
+                  >
+                    {GRANULARITY_OPTIONS.map(opt => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setGranularity(opt.id)}
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                          granularity === opt.id
+                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold"
+                            : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-4">
-                    <div className="flex items-center gap-5 font-mono-num">
-                      <div>
-                        <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Views</div>
-                        <div className="text-sm font-semibold">{ch.totalViews.toLocaleString()}</div>
+                  <div
+                    role="group"
+                    aria-label="Chart metric mode"
+                    className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5"
+                  >
+                    {(
+                      [
+                        { id: "gains", label: "Gains" },
+                        { id: "total", label: "Total" },
+                      ] as const
+                    ).map(mode => (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        onClick={() => setChartMode(mode.id)}
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                          chartMode === mode.id
+                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold"
+                            : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {mode.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {buckets.length === 0 ? (
+                <div className="flex h-44 items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] text-xs text-[var(--text-muted)]">
+                  No historical snapshots captured yet.
+                </div>
+              ) : (
+                (() => {
+                  const w = 720;
+                  const h = 172;
+                  const padL = 46;
+                  const padR = 16;
+                  const padT = 14;
+                  const padB = 22;
+                  const plotW = w - padL - padR;
+                  const plotH = h - padT - padB;
+
+                  if (chartMode === "gains") {
+                    const maxGain = Math.max(1, ...buckets.map(b => b.viewsGained));
+                    const slotW = plotW / Math.max(1, buckets.length);
+                    const barW = Math.min(44, Math.max(10, slotW * 0.56));
+                    const yAt = (val: number) => padT + plotH - (val / maxGain) * plotH;
+
+                    return (
+                      <div className="space-y-1">
+                        <svg viewBox={`0 0 ${w} ${h}`} className="h-44 w-full overflow-visible" role="img" aria-label="Views gained per period bar chart">
+                          {[0, 0.5, 1].map(frac => {
+                            const yy = padT + plotH - frac * plotH;
+                            const lbl = Math.round(maxGain * frac).toLocaleString();
+                            return (
+                              <g key={frac}>
+                                <line x1={padL} y1={yy} x2={w - padR} y2={yy} stroke="currentColor" strokeOpacity="0.09" strokeDasharray={frac > 0 ? "3 3" : undefined} />
+                                <text x={padL - 8} y={yy + 3} textAnchor="end" fill="currentColor" fillOpacity="0.45" fontSize="10" fontFamily="JetBrains Mono, monospace">
+                                  {lbl}
+                                </text>
+                              </g>
+                            );
+                          })}
+                          {buckets.map((b, i) => {
+                            const cx = padL + (i + 0.5) * slotW;
+                            const rawH = (b.viewsGained / maxGain) * plotH;
+                            const barH = b.viewsGained > 0 ? Math.max(4, rawH) : 2;
+                            const yy = padT + plotH - barH;
+                            const isHot = hoveredBucketIdx === i || (hoveredBucketIdx === null && i === buckets.length - 1);
+                            const showLabel =
+                              buckets.length <= 10 || i === 0 || i === buckets.length - 1 || i % Math.ceil(buckets.length / 6) === 0;
+                            return (
+                              <g
+                                key={b.key}
+                                tabIndex={0}
+                                onMouseEnter={() => setHoveredBucketIdx(i)}
+                                onFocus={() => setHoveredBucketIdx(i)}
+                                className="cursor-pointer outline-none"
+                              >
+                                <rect
+                                  x={cx - barW / 2}
+                                  y={yy}
+                                  width={barW}
+                                  height={barH}
+                                  rx="4"
+                                  fill={b.viewsGained === 0 ? "currentColor" : isHot ? "#60a5fa" : "#3b82f6"}
+                                  fillOpacity={b.viewsGained === 0 ? 0.14 : isHot ? 1 : 0.78}
+                                >
+                                  <title>{`${b.label}: +${b.viewsGained.toLocaleString()} views (${b.totalViews.toLocaleString()} total)`}</title>
+                                </rect>
+                                {showLabel && (
+                                  <text x={cx} y={h - 4} textAnchor="middle" fill="currentColor" fillOpacity={isHot ? 0.85 : 0.45} fontSize="10" fontFamily="JetBrains Mono, monospace">
+                                    {b.label}
+                                  </text>
+                                )}
+                              </g>
+                            );
+                          })}
+                        </svg>
+                        {timeSeries.viewsGained === 0 && (
+                          <div className="text-[11px] text-[var(--text-muted)]">
+                            Sync across multiple days to build daily &amp; weekly view velocity bars. Switch to <span className="font-semibold text-[var(--text-primary)]">Total</span> to view cumulative counts.
+                          </div>
+                        )}
                       </div>
-                      <div>
-                        <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Followers</div>
-                        <div className="text-sm font-semibold text-sky-400">{ch.totalFollowers.toLocaleString()}</div>
-                      </div>
-                      <div>
-                        <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Likes</div>
-                        <div className="text-sm font-semibold text-emerald-400">{ch.totalLikes.toLocaleString()}</div>
-                      </div>
-                      <div>
-                        <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Videos</div>
-                        <div className="text-sm font-semibold">{ch.totalVideos.toLocaleString()}</div>
+                    );
+                  }
+
+                  const maxV = Math.max(1, ...buckets.map(b => b.totalViews));
+                  const maxF = Math.max(1, ...buckets.map(b => b.totalFollowers));
+                  const xAt = (idx: number) =>
+                    buckets.length <= 1 ? padL + plotW / 2 : padL + (idx / (buckets.length - 1)) * plotW;
+                  const yView = (v: number) => padT + plotH - (v / maxV) * plotH;
+                  const yFol = (f: number) => padT + plotH - (f / maxF) * plotH;
+                  const viewPts = buckets.map((b, i) => `${xAt(i)},${yView(b.totalViews)}`).join(" ");
+                  const folPts = buckets.map((b, i) => `${xAt(i)},${yFol(b.totalFollowers)}`).join(" ");
+
+                  return (
+                    <div className="space-y-1.5">
+                      <svg viewBox={`0 0 ${w} ${h}`} className="h-44 w-full overflow-visible" role="img" aria-label="Cumulative views and followers trend">
+                        {[0, 0.5, 1].map(frac => {
+                          const yy = padT + plotH - frac * plotH;
+                          const lbl = Math.round(maxV * frac).toLocaleString();
+                          return (
+                            <g key={frac}>
+                              <line x1={padL} y1={yy} x2={w - padR} y2={yy} stroke="currentColor" strokeOpacity="0.09" strokeDasharray={frac > 0 ? "3 3" : undefined} />
+                              <text x={padL - 8} y={yy + 3} textAnchor="end" fill="currentColor" fillOpacity="0.45" fontSize="10" fontFamily="JetBrains Mono, monospace">
+                                {lbl}
+                              </text>
+                            </g>
+                          );
+                        })}
+                        {buckets.length >= 2 && (
+                          <>
+                            <polyline fill="none" stroke="#3b82f6" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" points={viewPts} />
+                            <polyline fill="none" stroke="#10b981" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" strokeDasharray="4 3" points={folPts} />
+                          </>
+                        )}
+                        {buckets.map((b, i) => (
+                          <g
+                            key={b.key}
+                            tabIndex={0}
+                            onMouseEnter={() => setHoveredBucketIdx(i)}
+                            onFocus={() => setHoveredBucketIdx(i)}
+                            className="cursor-pointer outline-none"
+                          >
+                            <circle cx={xAt(i)} cy={yView(b.totalViews)} r={hoveredBucketIdx === i ? 5.5 : 4} fill="#3b82f6">
+                              <title>{`${b.label}: ${b.totalViews.toLocaleString()} total views`}</title>
+                            </circle>
+                            <circle cx={xAt(i)} cy={yFol(b.totalFollowers)} r="3.5" fill="#10b981">
+                              <title>{`${b.label}: ${b.totalFollowers.toLocaleString()} followers`}</title>
+                            </circle>
+                          </g>
+                        ))}
+                      </svg>
+                      <div className="flex justify-between pl-11 pr-3 font-mono-num text-[10px] text-[var(--text-muted)]">
+                        <span>{buckets[0]?.label}</span>
+                        {buckets.length > 2 && <span>{buckets[Math.floor(buckets.length / 2)]?.label}</span>}
+                        <span>{buckets[buckets.length - 1]?.label}</span>
                       </div>
                     </div>
+                  );
+                })()
+              )}
+            </div>
 
-                    <div className="flex items-center gap-1.5">
-                      {activeChannelId !== ch.channelId && (
-                        <button
-                          type="button"
-                          onClick={() => onSelectChannel(ch.channelId)}
-                          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                        >
-                          Focus
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        disabled={Boolean(syncingScope)}
-                        onClick={() => void handleSyncAnalytics(ch.channelId)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                      >
-                        <RefreshCw className={`h-3 w-3 ${isSyncingThis ? "animate-spin" : ""}`} />
-                        {isSyncingThis ? "Syncing" : "Sync"}
-                      </button>
+            {/* Channel Pulse Card: Strictly 3 High-Signal Takeaways */}
+            <div className="vsp-card flex flex-col justify-between rounded-xl p-4">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold">Channel Pulse</h3>
+                  <span className={`rounded-full border px-2 py-0.5 font-mono-num text-[10px] font-semibold ${momentumBadge.cls}`}>
+                    {momentumBadge.label}
+                  </span>
+                </div>
+
+                <div className="space-y-2 text-xs">
+                  <div className="vsp-subcard rounded-lg px-3 py-2">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      Top Video
+                    </div>
+                    {report.topVideos[0] ? (
+                      <div className="mt-0.5 flex items-baseline justify-between gap-2">
+                        <span className="truncate font-medium text-[var(--text-primary)]">{report.topVideos[0].title}</span>
+                        <span className="shrink-0 font-mono-num font-semibold text-[var(--status-green)]">
+                          {report.topVideos[0].views.toLocaleString()}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="mt-0.5 text-[var(--text-muted)]">Sync to inspect video winners.</div>
+                    )}
+                  </div>
+
+                  <div className="vsp-subcard rounded-lg px-3 py-2">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      Best Hook Style
+                    </div>
+                    {report.titleInsights[0] ? (
+                      <div className="mt-0.5 flex items-baseline justify-between gap-2">
+                        <span className="truncate text-[var(--text-secondary)]">{report.titleInsights[0].bucket}</span>
+                        <span className="shrink-0 font-mono-num font-semibold text-[var(--text-primary)]">
+                          {report.titleInsights[0].avgViews.toLocaleString()} avg
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="mt-0.5 text-[var(--text-muted)]">Need more synced videos.</div>
+                    )}
+                  </div>
+
+                  <div className="vsp-subcard rounded-lg px-3 py-2">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      Active Playbook Rule
+                    </div>
+                    <div className="mt-0.5 truncate text-[var(--text-secondary)]">
+                      {topActiveLearning
+                        ? topActiveLearning.actionRule || topActiveLearning.title
+                        : `${queueRollup.queued} episodes queued · ${queueRollup.published} published`}
                     </div>
                   </div>
                 </div>
+              </div>
 
-                {/* Nested Platform Rows for This Channel */}
-                {ch.platforms.length === 0 ? (
-                  <div className="px-5 py-6 text-xs text-[var(--text-muted)]">
-                    No active connections enabled for this channel.
-                  </div>
-                ) : (
-                  <div className="divide-y divide-[var(--border-subtle)]">
-                    {ch.platforms.map(plat => {
-                      const pDef = platformById.get(plat.platform);
-                      const sharePct = ch.totalViews > 0 ? Math.round((plat.views / channelMaxViews) * 100) : 0;
-                      const isSignedIn = plat.sessionStatus === "signed_in";
+              {visibleBenchmarks.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSectionTab("benchmarks")}
+                  className="mt-3 flex items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <span>{visibleBenchmarks.length} niche peers tracked</span>
+                  <span className="inline-flex items-center gap-1 font-medium text-[var(--accent-primary)]">
+                    Compare <ArrowUpRight className="h-3.5 w-3.5" />
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
 
-                      return (
-                        <div
-                          key={`${ch.channelId}:${plat.platform}`}
-                          className="grid grid-cols-1 items-center gap-3 px-5 py-3.5 md:grid-cols-12 hover:bg-[var(--bg-hover)]/45"
+          {/* Row 3: Concise Channel Scorecard */}
+          <section className="space-y-3">
+            {channelsToDisplay.map(ch => {
+              const delta = timeSeries.channelDeltas[ch.channelId];
+              const isSyncingThis = syncingScope === ch.channelId;
+
+              return (
+                <article key={ch.channelId} className="vsp-card overflow-hidden">
+                  <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-sm font-semibold text-[var(--text-primary)]">{ch.channelName}</h3>
+                        <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono-num text-[10px] text-[var(--text-muted)]">
+                          {ch.queuedEpisodes > 0
+                            ? `${ch.queuedEpisodes} queued`
+                            : `${ch.publishedJobs} published`}
+                        </span>
+                        {ch.failedJobs > 0 && (
+                          <span className="rounded-full border border-rose-500/35 bg-rose-500/12 px-2 py-0.5 font-mono-num text-[10px] font-semibold text-rose-400">
+                            {ch.failedJobs} attention
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                        {ch.activePlatformCount} active platforms ·{" "}
+                        {ch.nextPublishAt
+                          ? `Next ${ch.nextPublishAt.slice(0, 16).replace("T", " ")}`
+                          : `Daily slot ${ch.defaultPostTime}`}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-5">
+                      <div className="flex items-center gap-4 font-mono-num text-xs">
+                        <div>
+                          <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                            {range.toUpperCase()} Views
+                          </div>
+                          <div className={`font-semibold ${delta && delta.viewsGained > 0 ? "text-[var(--status-green)]" : ""}`}>
+                            {delta && delta.viewsGained > 0 ? `+${delta.viewsGained.toLocaleString()}` : ch.totalViews.toLocaleString()}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Views/Day</div>
+                          <div className="font-semibold text-[var(--accent-primary)]">
+                            {(delta?.viewsPerDay ?? 0).toLocaleString()}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Total</div>
+                          <div className="font-semibold">{ch.totalViews.toLocaleString()}</div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Followers</div>
+                          <div className="font-semibold text-[var(--status-sky)]">{ch.totalFollowers.toLocaleString()}</div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        {activeChannelId !== ch.channelId && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectChannel(ch.channelId)}
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          >
+                            Focus
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={Boolean(syncingScope)}
+                          onClick={() => void handleSyncAnalytics(ch.channelId)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
                         >
-                          {/* Platform & Handle */}
-                          <div className="flex items-center gap-3 md:col-span-4 min-w-0">
-                            <PlatformIcon platformId={plat.platform} platform={pDef} size="sm" />
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="text-xs font-semibold text-[var(--text-primary)]">
-                                  {pDef?.name ?? plat.platform}
+                          <RefreshCw className={`h-3 w-3 ${isSyncingThis ? "animate-spin" : ""}`} />
+                          {isSyncingThis ? "Syncing" : "Sync"}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Platform breakdown: expanded directly when single channel focused; collapsible disclosure when viewing All */}
+                  {activeChannelId !== "all" ? (
+                    <div className="grid grid-cols-1 gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-4 sm:grid-cols-2 xl:grid-cols-4">
+                      {ch.platforms.map(plat => {
+                        const pDef = platformById.get(plat.platform);
+                        const sharePct = ch.totalViews > 0 ? Math.round((plat.views / Math.max(1, ch.totalViews)) * 100) : 0;
+                        return (
+                          <div key={`${ch.channelId}:${plat.platform}`} className="vsp-subcard space-y-2 p-3 text-xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-2">
+                                <PlatformIcon platformId={plat.platform} platform={pDef} size="sm" />
+                                <div className="min-w-0">
+                                  <div className="truncate font-semibold text-[var(--text-primary)]">
+                                    {pDef?.name ?? plat.platform}
+                                  </div>
+                                  <div className="truncate font-mono-num text-[10px] text-[var(--text-muted)]">
+                                    {plat.handle}
+                                  </div>
+                                </div>
+                              </div>
+                              {!plat.syncOk && plat.note && (
+                                <span title={plat.note} className="rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-400">
+                                  <AlertCircle className="h-3 w-3" />
                                 </span>
-                                <span
-                                  className={`h-2 w-2 rounded-full ${isSignedIn ? "bg-emerald-400" : "bg-amber-400"}`}
-                                  title={`Session: ${plat.sessionStatus}`}
-                                />
-                                {!plat.syncOk && plat.note && (
-                                  <span
-                                    title={plat.note}
-                                    className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-400"
-                                  >
-                                    <AlertCircle className="h-2.5 w-2.5" />
-                                    Partial sync
-                                  </span>
-                                )}
+                              )}
+                            </div>
+                            <div className="grid grid-cols-3 gap-1 font-mono-num text-[11px]">
+                              <div>
+                                <div className="text-[10px] text-[var(--text-muted)]">Views</div>
+                                <div className="font-semibold">{plat.views.toLocaleString()}</div>
                               </div>
-                              <div className="truncate font-mono-num text-[11px] text-[var(--text-muted)]">
-                                {plat.handle} · Synced {formatSyncTime(plat.lastCapturedAt)}
+                              <div>
+                                <div className="text-[10px] text-[var(--text-muted)]">Followers</div>
+                                <div className="font-semibold">{plat.followers !== undefined ? plat.followers.toLocaleString() : "—"}</div>
+                              </div>
+                              <div>
+                                <div className="text-[10px] text-[var(--text-muted)]">{plat.extraLabel ?? "Likes"}</div>
+                                <div className="font-semibold">{(plat.extraValue ?? plat.likes).toLocaleString()}</div>
                               </div>
                             </div>
-                          </div>
-
-                          {/* Numeric Metrics */}
-                          <div className="grid grid-cols-4 gap-2 font-mono-num text-xs md:col-span-5">
-                            <div>
-                              <div className="text-[10px] text-[var(--text-muted)]">Followers</div>
-                              <div className="font-semibold text-[var(--text-primary)]">
-                                {plat.followers !== undefined ? plat.followers.toLocaleString() : "—"}
-                              </div>
-                            </div>
-                            <div>
-                              <div className="text-[10px] text-[var(--text-muted)]">Views</div>
-                              <div className="font-semibold text-[var(--text-primary)]">
-                                {plat.views.toLocaleString()}
-                              </div>
-                            </div>
-                            <div>
-                              <div className="text-[10px] text-[var(--text-muted)]">{plat.extraLabel ?? "Likes"}</div>
-                              <div className="font-semibold text-[var(--text-primary)]">
-                                {(plat.extraValue ?? plat.likes).toLocaleString()}
-                              </div>
-                            </div>
-                            <div>
-                              <div className="text-[10px] text-[var(--text-muted)]">Videos</div>
-                              <div className="font-semibold text-[var(--text-primary)]">
-                                {plat.videos !== undefined ? plat.videos.toLocaleString() : plat.trackedVideos}
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Share of Channel Views + Engagement */}
-                          <div className="space-y-1 md:col-span-3">
-                            <div className="flex items-center justify-between font-mono-num text-[11px]">
-                              <span className="text-[var(--text-muted)]">{sharePct}% of channel views</span>
-                              <span className="font-semibold text-emerald-400">{plat.avgEngagementRate}% eng</span>
-                            </div>
-                            <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-surface)]">
                               <div
                                 className="h-full rounded-full"
                                 style={{
@@ -587,689 +888,279 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                                 }}
                               />
                             </div>
-                            {plat.note && !plat.syncOk && (
-                              <div className="truncate text-[10px] text-amber-400/90" title={plat.note}>
-                                {plat.note}
-                              </div>
-                            )}
                           </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    ch.platforms.length > 0 && (
+                      <details className="vsp-details border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/35 px-4 py-2.5">
+                        <summary className="text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+                          <span>Platforms ({ch.platforms.length})</span>
+                        </summary>
+                        <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                          {ch.platforms.map(plat => {
+                            const pDef = platformById.get(plat.platform);
+                            return (
+                              <div key={`${ch.channelId}:${plat.platform}`} className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs">
+                                <div className="flex min-w-0 items-center gap-2">
+                                  <PlatformIcon platformId={plat.platform} platform={pDef} size="sm" />
+                                  <div className="min-w-0">
+                                    <div className="truncate font-medium">{pDef?.name ?? plat.platform}</div>
+                                    <div className="truncate font-mono-num text-[10px] text-[var(--text-muted)]">{plat.handle}</div>
+                                  </div>
+                                </div>
+                                <div className="shrink-0 text-right font-mono-num">
+                                  <div className="font-semibold">{plat.views.toLocaleString()}</div>
+                                  <div className="text-[10px] text-[var(--status-sky)]">
+                                    {plat.followers !== undefined ? `${plat.followers.toLocaleString()} fol` : "—"}
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </article>
-            );
-          })}
-        </div>
-      </section>
+                      </details>
+                    )
+                  )}
+                </article>
+              );
+            })}
+          </section>
 
-      {/* Growth Trend + Video Intelligence Brief */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-        <div className="vsp-card rounded-xl p-4 lg:col-span-2">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h3 className="flex items-center gap-2 text-sm font-semibold">
-              <TrendingUp className="h-4 w-4 text-[var(--accent-primary)]" />
-              Channel Growth Trend ({trendSeries.length} daily snapshots)
-            </h3>
-            <div className="flex items-center gap-3 text-[11px] font-mono-num text-[var(--text-secondary)]">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-[#3b82f6]" />
-                Views ({trendSeries[trendSeries.length - 1]?.views.toLocaleString() ?? 0})
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-[#10b981]" />
-                Followers ({trendSeries[trendSeries.length - 1]?.followers.toLocaleString() ?? 0})
-              </span>
+          {/* Row 4: Clean Content Table (Top 8 by default, conditional Retention column) */}
+          <div className="vsp-card overflow-hidden rounded-xl">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
+              <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setContentView("top")}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
+                    contentView === "top"
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  Top Videos ({visibleVideos.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setContentView("recent")}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
+                    contentView === "recent"
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  Recent Releases ({visibleRecent.length})
+                </button>
+              </div>
+
+              {availableVideoPlatforms.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setPlatformFilter("all")}
+                    className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                      platformFilter === "all"
+                        ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold"
+                        : "bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    All
+                  </button>
+                  {availableVideoPlatforms.map(pid => (
+                    <button
+                      key={pid}
+                      type="button"
+                      onClick={() => setPlatformFilter(pid)}
+                      className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                        platformFilter === pid
+                          ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold"
+                          : "bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {platformById.get(pid)?.name ?? pid}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
+
+            <div tabIndex={0} role="region" aria-label="Content performance metrics" className="vsp-table-wrap">
+              <table className="vsp-table text-xs">
+                <thead>
+                  <tr className="border-b border-[var(--border-subtle)] text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
+                    <th scope="col" className="px-4 py-2.5">Content</th>
+                    <th scope="col" className="px-3 py-2.5">{contentView === "recent" ? "Date" : "Channel"}</th>
+                    <th scope="col" className="px-3 py-2.5">Platform</th>
+                    <th scope="col" className="px-3 py-2.5 text-right">Views</th>
+                    <th scope="col" className="px-3 py-2.5 text-right">Likes</th>
+                    {hasRetentionCol && (
+                      <th scope="col" className="px-3 py-2.5 text-right">Stayed / Avg</th>
+                    )}
+                    <th scope="col" className="px-4 py-2.5 text-right">Eng</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]">
+                  {contentView === "top" ? (
+                    <>
+                      {shownVideos.map(v => (
+                        <tr key={v.id} className="hover:bg-[var(--bg-hover)]">
+                          <td className="px-4 py-2.5">
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              {v.coverAvailable && v.matchedJobId && (
+                                <img
+                                  src={`/api/media/thumb/${v.matchedJobId}`}
+                                  alt=""
+                                  className="h-9 w-6 shrink-0 rounded border border-[var(--border-subtle)] object-cover"
+                                />
+                              )}
+                              <div className="min-w-0 truncate font-medium max-w-[340px]">{v.title}</div>
+                              {v.url && (
+                                <a href={v.url} target="_blank" rel="noreferrer" className="shrink-0 text-[var(--accent-primary)]" aria-label="Open remote content">
+                                  <ExternalLink className="h-3.5 w-3.5" />
+                                </a>
+                              )}
+                            </div>
+                          </td>
+                          <td data-label="Channel" className="px-3 py-2.5 font-mono-num text-[var(--text-secondary)]">
+                            {data.channels.find(c => c.id === v.channelId)?.name ?? v.channelId}
+                          </td>
+                          <td data-label="Platform" className="px-3 py-2.5">
+                            <PlatformBadge platformId={v.platform} platform={platformById.get(v.platform)} size="xs" />
+                          </td>
+                          <td data-label="Views" className="px-3 py-2.5 text-right font-mono-num font-semibold">{v.views.toLocaleString()}</td>
+                          <td data-label="Likes" className="px-3 py-2.5 text-right font-mono-num">{v.likes.toLocaleString()}</td>
+                          {hasRetentionCol && (
+                            <td data-label="Stayed / Avg" className="px-3 py-2.5 text-right font-mono-num text-[var(--text-muted)]">
+                              {v.viewedVsSwipedPct !== undefined || v.retentionPct !== undefined
+                                ? `${v.viewedVsSwipedPct ?? "—"}% / ${v.retentionPct ?? "—"}%`
+                                : "—"}
+                            </td>
+                          )}
+                          <td data-label="Eng" className="px-4 py-2.5 text-right font-mono-num text-[var(--status-green)]">{v.engagementRate}%</td>
+                        </tr>
+                      ))}
+                      {shownVideos.length === 0 && (
+                        <tr>
+                          <td colSpan={hasRetentionCol ? 7 : 6} className="px-4 py-8 text-center text-[var(--text-muted)]">
+                            No synced video metrics match this filter yet.
+                          </td>
+                        </tr>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      {shownRecent.map(r => (
+                        <tr key={r.jobId} className="hover:bg-[var(--bg-hover)]">
+                          <td className="px-4 py-2.5">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <div className="min-w-0">
+                                <div className="max-w-[340px] truncate font-medium">{r.title}</div>
+                                <div className="text-[10px] text-[var(--text-muted)]">
+                                  {data.channels.find(c => c.id === r.channelId)?.name ?? r.channelId}
+                                </div>
+                              </div>
+                              {r.remoteUrl && (
+                                <a href={r.remoteUrl} target="_blank" rel="noreferrer" className="shrink-0 text-[var(--accent-primary)]" aria-label="Open remote content">
+                                  <ExternalLink className="h-3.5 w-3.5" />
+                                </a>
+                              )}
+                            </div>
+                          </td>
+                          <td data-label="Date" className="px-3 py-2.5 font-mono-num text-[var(--text-secondary)]">
+                            {r.targetDate}
+                          </td>
+                          <td data-label="Platform" className="px-3 py-2.5">
+                            <PlatformBadge platformId={r.platform} platform={platformById.get(r.platform)} size="xs" />
+                          </td>
+                          <td data-label="Views" className="px-3 py-2.5 text-right font-mono-num font-semibold">
+                            {r.hasMetric ? r.views.toLocaleString() : "—"}
+                          </td>
+                          <td data-label="Likes" className="px-3 py-2.5 text-right font-mono-num">
+                            {r.hasMetric ? r.likes.toLocaleString() : "—"}
+                          </td>
+                          {hasRetentionCol && (
+                            <td data-label="Stayed / Avg" className="px-3 py-2.5 text-right font-mono-num text-[var(--text-muted)]">
+                              {r.viewedVsSwipedPct !== undefined || r.retentionPct !== undefined
+                                ? `${r.viewedVsSwipedPct ?? "—"}% / ${r.retentionPct ?? "—"}%`
+                                : "—"}
+                            </td>
+                          )}
+                          <td data-label="Eng" className="px-4 py-2.5 text-right font-mono-num text-[var(--status-green)]">
+                            {r.hasMetric ? `${r.engagementRate}%` : "Pending"}
+                          </td>
+                        </tr>
+                      ))}
+                      {shownRecent.length === 0 && (
+                        <tr>
+                          <td colSpan={hasRetentionCol ? 7 : 6} className="px-4 py-8 text-center text-[var(--text-muted)]">
+                            No recent published releases found in the last 21 days.
+                          </td>
+                        </tr>
+                      )}
+                    </>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {((contentView === "top" && visibleVideos.length > 8) ||
+              (contentView === "recent" && visibleRecent.length > 8)) && (
+              <div className="border-t border-[var(--border-subtle)] px-4 py-2 text-center">
+                <button
+                  type="button"
+                  onClick={() => setShowAllRows(v => !v)}
+                  className="text-xs font-medium text-[var(--accent-primary)] hover:underline"
+                >
+                  {showAllRows
+                    ? "Show top 8"
+                    : `Show all (${contentView === "top" ? visibleVideos.length : visibleRecent.length})`}
+                </button>
+              </div>
+            )}
           </div>
 
-          {trendSeries.length === 0 ? (
-            <div className="flex h-40 items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] text-xs text-[var(--text-muted)]">
-              No historical snapshots captured yet.
-            </div>
-          ) : (
-            (() => {
-              const w = 720;
-              const h = 160;
-              const padL = 44;
-              const padR = 20;
-              const padY = 18;
-              const maxV = Math.max(1, ...trendSeries.map(d => d.views));
-              const maxF = Math.max(1, ...trendSeries.map(d => d.followers));
-              const xAt = (idx: number) =>
-                trendSeries.length <= 1 ? (w + padL) / 2 : padL + (idx / (trendSeries.length - 1)) * (w - padL - padR);
-              const yView = (v: number) => h - padY - (v / maxV) * (h - padY * 2);
-              const yFol = (f: number) => h - padY - (f / maxF) * (h - padY * 2);
-              const viewPts = trendSeries.map((d, i) => `${xAt(i)},${yView(d.views)}`).join(" ");
-              const folPts = trendSeries.map((d, i) => `${xAt(i)},${yFol(d.followers)}`).join(" ");
-              return (
-                <div className="space-y-1.5">
-                  <svg viewBox={`0 0 ${w} ${h}`} className="h-40 w-full overflow-visible" role="img" aria-label="Channel views and followers growth trend">
-                    {[0, 0.5, 1].map(frac => {
-                      const yy = h - padY - frac * (h - padY * 2);
-                      const label = Math.round(maxV * frac).toLocaleString();
-                      return (
-                        <g key={frac}>
-                          <line x1={padL} y1={yy} x2={w - padR} y2={yy} stroke="currentColor" strokeOpacity="0.09" strokeDasharray={frac > 0 ? "3 3" : undefined} />
-                          <text x={padL - 8} y={yy + 3} textAnchor="end" fill="currentColor" fillOpacity="0.45" fontSize="10" fontFamily="JetBrains Mono, monospace">
-                            {label}
-                          </text>
-                        </g>
-                      );
-                    })}
-                    {trendSeries.length >= 2 && (
-                      <>
-                        <polyline fill="none" stroke="#3b82f6" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" points={viewPts} />
-                        <polyline fill="none" stroke="#10b981" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" strokeDasharray="4 3" points={folPts} />
-                      </>
-                    )}
-                    {trendSeries.map((d, i) => (
-                      <g key={d.day}>
-                        <circle cx={xAt(i)} cy={yView(d.views)} r="4" fill="#3b82f6">
-                          <title>{`${d.day}: ${d.views.toLocaleString()} views`}</title>
-                        </circle>
-                        <circle cx={xAt(i)} cy={yFol(d.followers)} r="3.5" fill="#10b981">
-                          <title>{`${d.day}: ${d.followers.toLocaleString()} followers`}</title>
-                        </circle>
-                      </g>
-                    ))}
-                  </svg>
-                  <div className="flex justify-between pl-10 pr-2 font-mono-num text-[10px] text-[var(--text-muted)]">
-                    <span>{trendSeries[0]?.day}</span>
-                    {trendSeries.length > 2 && <span>{trendSeries[Math.floor(trendSeries.length / 2)]?.day}</span>}
-                    <span>{trendSeries[trendSeries.length - 1]?.day}</span>
-                  </div>
-                </div>
-              );
-            })()
-          )}
-        </div>
-
-        <div className="vsp-card rounded-xl p-4">
-          <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold">
-            <Sparkles className="h-4 w-4 text-[var(--accent-primary)]" />
-            Intelligence Brief
-          </h3>
-          <ul className="space-y-2 text-xs leading-relaxed text-[var(--text-secondary)]">
-            {report.takeaways.map((t, idx) => (
-              <li key={idx} className="vsp-subcard rounded-lg px-3 py-2">
-                {t}
-              </li>
-            ))}
-          </ul>
-
-          {report.titleInsights.length > 0 && (
-            <div className="mt-4 border-t border-[var(--border-subtle)] pt-3">
-              <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                Title &amp; Hook Performance
-              </div>
-              <div className="space-y-1.5 text-xs">
-                {report.titleInsights.map(ti => (
-                  <div key={ti.bucket} className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[var(--text-secondary)]">{ti.bucket} ({ti.count})</span>
-                    <span className="shrink-0 font-mono-num font-semibold">{ti.avgViews.toLocaleString()} avg</span>
+          {report.crossPlatformGaps.length > 0 && (
+            <details className="vsp-details vsp-card rounded-xl px-4 py-3">
+              <summary className="text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+                <span>Cross-platform coverage gaps ({report.crossPlatformGaps.length})</span>
+              </summary>
+              <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {report.crossPlatformGaps.slice(0, 6).map(gap => (
+                  <div key={`${gap.channelId}:${gap.videoId}`} className="vsp-subcard rounded-lg p-3 text-xs">
+                    <div className="truncate font-medium">{gap.title}</div>
+                    <div className="mt-1 text-[11px] text-[var(--text-muted)]">
+                      Missing on: <span className="font-semibold text-amber-400">{gap.missingOn.join(", ")}</span>
+                    </div>
                   </div>
                 ))}
               </div>
-            </div>
+            </details>
           )}
         </div>
-      </div>
+      )}
 
-      {/* Channel Creative Playbooks & Recorded Learnings */}
-      <section className="grid grid-cols-1 gap-4 xl:grid-cols-5">
-        {/* Creative Playbook Card(s) */}
-        <div className="vsp-card rounded-xl p-4 xl:col-span-2">
-          <div className="mb-3 flex items-center justify-between gap-2">
-            <h3 className="flex items-center gap-2 text-sm font-semibold">
-              <BookOpen className="h-4 w-4 text-[var(--accent-primary)]" />
-              Channel Playbook
-            </h3>
-            {activeChannelId !== "all" && !editingPlaybookChannelId && (
-              <button
-                type="button"
-                onClick={() => startEditPlaybook(activeChannelId)}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
-              >
-                <Pencil className="h-3 w-3" />
-                Edit Playbook
-              </button>
-            )}
-          </div>
+      {sectionTab === "benchmarks" && (
+        <AnalyticsBenchmarksTab
+          channels={data.channels}
+          activeChannelId={activeChannelId}
+          benchmarks={visibleBenchmarks}
+          onNotify={onNotify}
+          onRefresh={onRefresh}
+        />
+      )}
 
-          {editingPlaybookChannelId ? (
-            <form onSubmit={handleSavePlaybook} className="space-y-2.5 text-xs">
-              <div className="font-mono-num text-[11px] font-semibold text-[var(--accent-primary)]">
-                Editing: {data.channels.find(c => c.id === editingPlaybookChannelId)?.name ?? editingPlaybookChannelId}
-              </div>
-              <label className="block space-y-1">
-                <span className="text-[11px] text-[var(--text-muted)]">Target Duration</span>
-                <input
-                  type="text"
-                  value={pbDraft.targetDurationSec}
-                  onChange={e => setPbDraft(d => ({ ...d, targetDurationSec: e.target.value }))}
-                  placeholder="e.g. 44-49s"
-                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className="text-[11px] text-[var(--text-muted)]">Hook Formula</span>
-                <textarea
-                  rows={2}
-                  value={pbDraft.hookFormula}
-                  onChange={e => setPbDraft(d => ({ ...d, hookFormula: e.target.value }))}
-                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className="text-[11px] text-[var(--text-muted)]">Winning Lanes (comma-separated)</span>
-                <input
-                  type="text"
-                  value={pbDraft.winningLanes}
-                  onChange={e => setPbDraft(d => ({ ...d, winningLanes: e.target.value }))}
-                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className="text-[11px] text-[var(--text-muted)]">Avoid Patterns (comma-separated)</span>
-                <input
-                  type="text"
-                  value={pbDraft.avoidPatterns}
-                  onChange={e => setPbDraft(d => ({ ...d, avoidPatterns: e.target.value }))}
-                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className="text-[11px] text-[var(--text-muted)]">Visual &amp; Motion Rules (comma-separated)</span>
-                <input
-                  type="text"
-                  value={pbDraft.visualRules}
-                  onChange={e => setPbDraft(d => ({ ...d, visualRules: e.target.value }))}
-                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className="text-[11px] text-[var(--text-muted)]">Packaging Notes</span>
-                <textarea
-                  rows={2}
-                  value={pbDraft.packagingNotes}
-                  onChange={e => setPbDraft(d => ({ ...d, packagingNotes: e.target.value }))}
-                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
-                />
-              </label>
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setEditingPlaybookChannelId(null)}
-                  className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingPlaybook}
-                  className="rounded-lg bg-[var(--accent-primary)] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
-                >
-                  {savingPlaybook ? "Saving..." : "Save Playbook"}
-                </button>
-              </div>
-            </form>
-          ) : visiblePlaybooks.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-4 py-6 text-center text-xs text-[var(--text-muted)]">
-              No creative playbook saved yet{activeChannelId !== "all" ? ". Click Edit Playbook to define winning hooks and pacing rules." : "."}
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {visiblePlaybooks.map(pb => {
-                const chName = data.channels.find(c => c.id === pb.channelId)?.name ?? pb.channelId;
-                return (
-                  <div key={pb.channelId} className="vsp-subcard space-y-2.5 rounded-lg p-3 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-[var(--text-primary)]">{chName}</span>
-                      <div className="flex items-center gap-2">
-                        {pb.targetDurationSec && (
-                          <span className="rounded bg-[var(--accent-soft)] px-2 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--accent-primary)]">
-                            {pb.targetDurationSec}
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => startEditPlaybook(pb.channelId)}
-                          className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                          aria-label={`Edit ${chName} playbook`}
-                        >
-                          <Pencil className="h-3 w-3" />
-                        </button>
-                      </div>
-                    </div>
-                    {pb.hookFormula && (
-                      <div>
-                        <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Hook Formula</div>
-                        <p className="mt-0.5 leading-relaxed text-[var(--text-secondary)]">{pb.hookFormula}</p>
-                      </div>
-                    )}
-                    {pb.winningLanes.length > 0 && (
-                      <div>
-                        <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-400">Winning Lanes</div>
-                        <div className="mt-1 flex flex-wrap gap-1">
-                          {pb.winningLanes.map(lane => (
-                            <span key={lane} className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] text-emerald-300">
-                              {lane}
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                    {pb.avoidPatterns.length > 0 && (
-                      <div>
-                        <div className="text-[10px] font-semibold uppercase tracking-wider text-rose-400">Avoid</div>
-                        <div className="mt-1 flex flex-wrap gap-1">
-                          {pb.avoidPatterns.map(pat => (
-                            <span key={pat} className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[11px] text-rose-300">
-                              {pat}
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                    {pb.visualRules.length > 0 && (
-                      <div>
-                        <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Visual Rules</div>
-                        <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-[11px] text-[var(--text-secondary)]">
-                          {pb.visualRules.map(rule => (
-                            <li key={rule}>{rule}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-                    {pb.packagingNotes && (
-                      <div className="border-t border-[var(--border-subtle)] pt-1.5 text-[11px] text-[var(--text-muted)]">
-                        {pb.packagingNotes}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* Recorded Analytics Learnings Ledger */}
-        <div className="vsp-card rounded-xl p-4 xl:col-span-3">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h3 className="flex items-center gap-2 text-sm font-semibold">
-              <Lightbulb className="h-4 w-4 text-amber-400" />
-              Analytics Learnings ({visibleLearnings.length})
-            </h3>
-            <button
-              type="button"
-              onClick={() => {
-                if (activeChannelId !== "all") {
-                  setLearningDraft(prev => ({ ...prev, channelId: activeChannelId }));
-                }
-                setAddingLearning(v => !v);
-              }}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
-            >
-              <Plus className="h-3 w-3" />
-              {addingLearning ? "Close Form" : "Add Learning"}
-            </button>
-          </div>
-
-          {addingLearning && (
-            <form onSubmit={handleAddLearning} className="vsp-subcard mb-3 space-y-2.5 rounded-lg p-3 text-xs">
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                {activeChannelId === "all" && (
-                  <select
-                    value={learningDraft.channelId}
-                    onChange={e => setLearningDraft(d => ({ ...d, channelId: e.target.value }))}
-                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1.5 text-xs"
-                  >
-                    {data.channels.map(ch => (
-                      <option key={ch.id} value={ch.id}>{ch.name}</option>
-                    ))}
-                  </select>
-                )}
-                <select
-                  value={learningDraft.category}
-                  onChange={e => setLearningDraft(d => ({ ...d, category: e.target.value as LearningCategory }))}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1.5 text-xs"
-                >
-                  <option value="hook">Hook</option>
-                  <option value="topic">Topic</option>
-                  <option value="pacing">Pacing</option>
-                  <option value="visual">Visual</option>
-                  <option value="packaging">Packaging</option>
-                  <option value="distribution">Distribution</option>
-                  <option value="experiment">Experiment</option>
-                </select>
-                <select
-                  value={learningDraft.confidence}
-                  onChange={e => setLearningDraft(d => ({ ...d, confidence: e.target.value as LearningConfidence }))}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1.5 text-xs"
-                >
-                  <option value="high">High confidence</option>
-                  <option value="medium">Medium confidence</option>
-                  <option value="low">Low confidence</option>
-                </select>
-              </div>
-              <input
-                type="text"
-                required
-                placeholder="Learning headline (e.g. Pain-first openings beat date intros)"
-                value={learningDraft.title}
-                onChange={e => setLearningDraft(d => ({ ...d, title: e.target.value }))}
-                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
-              />
-              <textarea
-                rows={2}
-                required
-                placeholder="What the data showed..."
-                value={learningDraft.insight}
-                onChange={e => setLearningDraft(d => ({ ...d, insight: e.target.value }))}
-                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
-              />
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <input
-                  type="text"
-                  placeholder="Evidence (e.g. Mariner 1,194 vs 47 median)"
-                  value={learningDraft.evidence}
-                  onChange={e => setLearningDraft(d => ({ ...d, evidence: e.target.value }))}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
-                />
-                <input
-                  type="text"
-                  placeholder="Action rule for next videos..."
-                  value={learningDraft.actionRule}
-                  onChange={e => setLearningDraft(d => ({ ...d, actionRule: e.target.value }))}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
-                />
-              </div>
-              <div className="flex justify-end gap-2">
-                <button
-                  type="submit"
-                  disabled={savingLearning}
-                  className="rounded-lg bg-[var(--accent-primary)] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
-                >
-                  {savingLearning ? "Saving..." : "Save Learning"}
-                </button>
-              </div>
-            </form>
-          )}
-
-          {visibleLearnings.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center text-xs text-[var(--text-muted)]">
-              No analytics learnings recorded yet. Add rules here so every Agent Brief carries forward what worked.
-            </div>
-          ) : (
-            <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
-              {visibleLearnings.map(l => {
-                const chName = data.channels.find(c => c.id === l.channelId)?.name ?? l.channelId;
-                return (
-                  <div key={l.id} className="vsp-subcard rounded-lg p-3 text-xs">
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {activeChannelId === "all" && (
-                          <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--text-secondary)]">
-                            {chName}
-                          </span>
-                        )}
-                        <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono-num text-[10px] font-semibold uppercase text-[var(--accent-primary)]">
-                          {l.category}
-                        </span>
-                        <span
-                          className={`rounded px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${
-                            l.confidence === "high"
-                              ? "bg-emerald-500/15 text-emerald-400"
-                              : l.confidence === "medium"
-                                ? "bg-amber-500/15 text-amber-400"
-                                : "bg-slate-500/20 text-slate-300"
-                          }`}
-                        >
-                          {l.confidence}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void handleCycleLearningStatus(l)}
-                          title="Click to cycle status (active -> testing -> retired)"
-                          className={`rounded px-1.5 py-0.5 font-mono-num text-[10px] ${
-                            l.status === "active"
-                              ? "border border-emerald-500/30 text-emerald-300"
-                              : l.status === "testing"
-                                ? "border border-sky-500/30 text-sky-300"
-                                : "border border-slate-500/30 text-slate-400 line-through"
-                          }`}
-                        >
-                          {l.status}
-                        </button>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteLearning(l.id)}
-                        className="text-[var(--text-muted)] hover:text-rose-400"
-                        aria-label={`Delete learning ${l.title}`}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                    <div className="mt-1.5 font-semibold text-[var(--text-primary)]">{l.title}</div>
-                    <p className="mt-0.5 leading-relaxed text-[var(--text-secondary)]">{l.insight}</p>
-                    {l.evidence && (
-                      <div className="mt-1 font-mono-num text-[11px] text-[var(--text-muted)]">
-                        Evidence: {l.evidence}
-                      </div>
-                    )}
-                    {l.actionRule && (
-                      <div className="mt-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-2.5 py-1.5 text-[11px] text-amber-200">
-                        <span className="font-semibold text-amber-400">Rule: </span>
-                        {l.actionRule}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* Top Performing Content / Recent Releases Responsive Table */}
-      <div className="vsp-card overflow-hidden rounded-xl">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <Users className="h-4 w-4 text-[var(--accent-primary)]" />
-            <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
-              <button
-                type="button"
-                onClick={() => setContentView("top")}
-                className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
-                  contentView === "top"
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                Top Content ({visibleVideos.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setContentView("recent")}
-                className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
-                  contentView === "recent"
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                Recent Releases ({visibleRecent.length})
-              </button>
-            </div>
-            {report.retentionSummary && report.retentionSummary.measuredVideos > 0 && (
-              <span className="rounded-md bg-[var(--bg-elevated)] px-2 py-1 font-mono-num text-[10px] text-[var(--text-muted)]">
-                Retention: {report.retentionSummary.avgViewedVsSwipedPct ?? "—"}% stayed · {report.retentionSummary.avgRetentionPct ?? "—"}% avg
-              </span>
-            )}
-          </div>
-          {availableVideoPlatforms.length > 1 && (
-            <div className="flex flex-wrap items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setPlatformFilter("all")}
-                className={`rounded-md px-2 py-1 text-[11px] font-medium ${
-                  platformFilter === "all"
-                    ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold"
-                    : "bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                All Platforms
-              </button>
-              {availableVideoPlatforms.map(pid => (
-                <button
-                  key={pid}
-                  type="button"
-                  onClick={() => setPlatformFilter(pid)}
-                  className={`rounded-md px-2 py-1 text-[11px] font-medium ${
-                    platformFilter === pid
-                      ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold"
-                      : "bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  {platformById.get(pid)?.name ?? pid}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-
-        <div tabIndex={0} role="region" aria-label="Content performance metrics" className="vsp-table-wrap">
-          <table className="vsp-table text-xs">
-            <thead>
-              <tr className="border-b border-[var(--border-subtle)] text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
-                <th scope="col" className="px-4 py-2.5">Content</th>
-                <th scope="col" className="px-3 py-2.5">{contentView === "recent" ? "Date / Ep" : "Channel"}</th>
-                <th scope="col" className="px-3 py-2.5">Platform</th>
-                <th scope="col" className="px-3 py-2.5 text-right">Views</th>
-                <th scope="col" className="px-3 py-2.5 text-right">Likes</th>
-                <th scope="col" className="px-3 py-2.5 text-right">Retention</th>
-                <th scope="col" className="px-4 py-2.5 text-right">Engagement</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-subtle)]">
-              {contentView === "top" ? (
-                <>
-                  {visibleVideos.map(v => (
-                    <tr key={v.id} className="hover:bg-[var(--bg-hover)]">
-                      <td className="px-4 py-2.5">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          {v.coverAvailable && v.matchedJobId && (
-                            <img
-                              src={`/api/media/thumb/${v.matchedJobId}`}
-                              alt=""
-                              className="h-9 w-6 shrink-0 rounded object-cover border border-[var(--border-subtle)]"
-                            />
-                          )}
-                          <div className="min-w-0">
-                            <div className="truncate font-medium max-w-[340px]">{v.title}</div>
-                          </div>
-                          {v.url && (
-                            <a href={v.url} target="_blank" rel="noreferrer" className="shrink-0 text-[var(--accent-primary)]" aria-label="Open remote content">
-                              <ExternalLink className="h-3.5 w-3.5" />
-                            </a>
-                          )}
-                        </div>
-                      </td>
-                      <td data-label="Channel" className="px-3 py-2.5 font-mono-num text-[var(--text-secondary)]">
-                        {data.channels.find(c => c.id === v.channelId)?.name ?? v.channelId}
-                      </td>
-                      <td data-label="Platform" className="px-3 py-2.5">
-                        <PlatformBadge platformId={v.platform} platform={platformById.get(v.platform)} size="xs" />
-                      </td>
-                      <td data-label="Views" className="px-3 py-2.5 text-right font-mono-num font-semibold">{v.views.toLocaleString()}</td>
-                      <td data-label="Likes" className="px-3 py-2.5 text-right font-mono-num">{v.likes.toLocaleString()}</td>
-                      <td data-label="Retention" className="px-3 py-2.5 text-right font-mono-num text-[var(--text-muted)]">
-                        {v.viewedVsSwipedPct !== undefined || v.retentionPct !== undefined
-                          ? `${v.viewedVsSwipedPct ?? "—"}% / ${v.retentionPct ?? "—"}%`
-                          : "—"}
-                      </td>
-                      <td data-label="Engagement" className="px-4 py-2.5 text-right font-mono-num text-emerald-400">{v.engagementRate}%</td>
-                    </tr>
-                  ))}
-                  {visibleVideos.length === 0 && (
-                    <tr>
-                      <td colSpan={7} className="px-4 py-8 text-center text-[var(--text-muted)]">
-                        No synced video metrics match this filter yet.
-                      </td>
-                    </tr>
-                  )}
-                </>
-              ) : (
-                <>
-                  {visibleRecent.map(r => (
-                    <tr key={r.jobId} className="hover:bg-[var(--bg-hover)]">
-                      <td className="px-4 py-2.5">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <div className="min-w-0">
-                            <div className="truncate font-medium max-w-[340px]">{r.title}</div>
-                            <div className="text-[10px] text-[var(--text-muted)]">
-                              {data.channels.find(c => c.id === r.channelId)?.name ?? r.channelId}
-                            </div>
-                          </div>
-                          {r.remoteUrl && (
-                            <a href={r.remoteUrl} target="_blank" rel="noreferrer" className="shrink-0 text-[var(--accent-primary)]" aria-label="Open remote content">
-                              <ExternalLink className="h-3.5 w-3.5" />
-                            </a>
-                          )}
-                        </div>
-                      </td>
-                      <td data-label="Date / Ep" className="px-3 py-2.5 font-mono-num text-[var(--text-secondary)]">
-                        {r.targetDate} · {r.episode || "post"}
-                      </td>
-                      <td data-label="Platform" className="px-3 py-2.5">
-                        <PlatformBadge platformId={r.platform} platform={platformById.get(r.platform)} size="xs" />
-                      </td>
-                      <td data-label="Views" className="px-3 py-2.5 text-right font-mono-num font-semibold">
-                        {r.hasMetric ? r.views.toLocaleString() : "—"}
-                      </td>
-                      <td data-label="Likes" className="px-3 py-2.5 text-right font-mono-num">
-                        {r.hasMetric ? r.likes.toLocaleString() : "—"}
-                      </td>
-                      <td data-label="Retention" className="px-3 py-2.5 text-right font-mono-num text-[var(--text-muted)]">
-                        {r.viewedVsSwipedPct !== undefined || r.retentionPct !== undefined
-                          ? `${r.viewedVsSwipedPct ?? "—"}% / ${r.retentionPct ?? "—"}%`
-                          : "—"}
-                      </td>
-                      <td data-label="Engagement" className="px-4 py-2.5 text-right font-mono-num text-emerald-400">
-                        {r.hasMetric ? `${r.engagementRate}%` : "Pending"}
-                      </td>
-                    </tr>
-                  ))}
-                  {visibleRecent.length === 0 && (
-                    <tr>
-                      <td colSpan={7} className="px-4 py-8 text-center text-[var(--text-muted)]">
-                        No recent published releases found in the last 21 days.
-                      </td>
-                    </tr>
-                  )}
-                </>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {report.crossPlatformGaps.length > 0 && (
-        <div className="vsp-card rounded-xl p-4">
-          <h3 className="mb-2 text-sm font-semibold">Cross-Platform Coverage Gaps ({report.crossPlatformGaps.length})</h3>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-            {report.crossPlatformGaps.slice(0, 6).map(gap => (
-              <div key={`${gap.channelId}:${gap.videoId}`} className="vsp-subcard rounded-lg p-3 text-xs">
-                <div className="truncate font-medium">{gap.title}</div>
-                <div className="mt-1 text-[11px] text-[var(--text-muted)]">
-                  Missing on: <span className="font-semibold text-amber-400">{gap.missingOn.join(", ")}</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
+      {sectionTab === "playbook" && (
+        <AnalyticsPlaybookTab
+          channels={data.channels}
+          activeChannelId={activeChannelId}
+          playbooks={visiblePlaybooks}
+          learnings={visibleLearnings}
+          onNotify={onNotify}
+          onRefresh={onRefresh}
+        />
       )}
     </div>
   );

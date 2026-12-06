@@ -1,11 +1,14 @@
 import type { VesperaStore } from "../db.js";
 import type {
+  AnalyticsGranularity,
+  AnalyticsRange,
   ChannelAnalyticsGroup,
   ChannelPlatformAnalytics,
   RecentPublishedPerformance,
   VideoAnalyticsMetric,
   VideoIntelligenceReport,
 } from "../types.js";
+import { buildAnalyticsTimeSeries } from "./timeseries.js";
 
 function normalizeTitleKey(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -22,7 +25,7 @@ function classifyTitleStyle(title: string): string {
 
 export function buildVideoIntelligence(
   store: VesperaStore,
-  filters?: { channelId?: string; platform?: string },
+  filters?: { channelId?: string; platform?: string; range?: AnalyticsRange; granularity?: AnalyticsGranularity },
 ): VideoIntelligenceReport {
   const now = new Date().toISOString();
   const snapshots = store.listLatestChannelSnapshots(filters?.channelId);
@@ -252,6 +255,13 @@ export function buildVideoIntelligence(
 
   const playbooks = store.listChannelPlaybooks(filters?.channelId);
   const learnings = store.listChannelLearnings({ channelId: filters?.channelId });
+  const benchmarks = store.listChannelBenchmarks(filters?.channelId);
+  const history = store.listChannelSnapshotHistory(filters?.channelId);
+  const timeSeries = buildAnalyticsTimeSeries(history, allChannels, {
+    channelId: filters?.channelId,
+    range: filters?.range ?? "7d",
+    granularity: filters?.granularity ?? "daily",
+  });
 
   const metricByRemote = new Map<string, VideoAnalyticsMetric>();
   const metricByTitle = new Map<string, VideoAnalyticsMetric>();
@@ -422,6 +432,18 @@ export function buildVideoIntelligence(
           "",
         ]
       : []),
+    ...(benchmarks.length > 0
+      ? [
+          "## Niche Reference Benchmarks",
+          ...benchmarks.flatMap(b => [
+            `### ${b.displayName} (${b.handle} -> ${b.channelId}) · ${b.subscribers !== undefined ? `${b.subscribers.toLocaleString()} subs` : "subs n/a"}${b.avgRecentViews !== undefined ? ` · ~${b.avgRecentViews.toLocaleString()} median recent views` : ""}`,
+            ...(b.nicheNote ? [`- Why tracked: ${b.nicheNote}`] : []),
+            ...b.topVideos.slice(0, 2).map(v => `- Outlier: "${v.title}" (${v.views.toLocaleString()} views · ${v.hookStyle})`),
+            ...b.takeaways.map(t => `- Adapt: ${t}`),
+            "",
+          ]),
+        ]
+      : []),
     "## Key Takeaways",
     ...takeaways.map(t => `- ${t}`),
   ];
@@ -448,6 +470,8 @@ export function buildVideoIntelligence(
     retentionSummary,
     playbooks,
     learnings,
+    timeSeries,
+    benchmarks,
     markdownBrief: briefLines.join("\n"),
   };
 }

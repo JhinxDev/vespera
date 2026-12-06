@@ -4,6 +4,12 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.5.0 - 2026-12-06
+
+- **Clean Concise Analytics UI**: reorganize Analytics into 3 focused tabs (`Overview`, `Niche Benchmarks`, `Playbook & Learnings`), replace walls of text with a scannable 4-card KPI strip, 3-item Channel Pulse card, collapsible native `<details>` platform and learning accordions, conditional Retention columns, and top-8 content pagination.
+- **Daily, Weekly & Monthly Views Velocity**: add `buildAnalyticsTimeSeries` (`7D`, `30D`, `90D`, `All` ranges; `Daily`, `Weekly`, `Monthly` buckets; explicit views/day and views/week metrics) with baseline zero-delta and null carry-forward protection across multi-account snapshots.
+- **Niche Channel Benchmarks & Adaptation**: persist peer reference channels (`channel_benchmarks`), parse public YouTube `/about` & `/shorts` stats and outlier hooks (`syncChannelBenchmark`), expose CRUD/sync REST & MCP tools (`vespera_list_benchmarks`, `vespera_save_benchmark`, `vespera_sync_benchmark`), append benchmark takeaways to the Agent Intelligence Brief, and promote benchmark patterns into `channel_learnings` in one click.
+
 ## 1.4.0 - 2026-12-06
 
 - **Channel Creative Playbooks & Analytics Learnings**: persist per-channel target duration, hook formulas, winning lanes, avoid patterns, visual rules, packaging notes, and structured analytics learnings in SQLite (`channel_playbooks`, `channel_learnings`), editable directly in Analytics UI, exposed via REST (`/api/analytics/playbooks`, `/api/channels/:id/playbook`, `/api/channels/:id/learnings`, `/api/learnings/:id`) and MCP (`vespera_get_playbook`, `vespera_update_playbook`, `vespera_save_learning`), and included in the Copy Agent Brief.
