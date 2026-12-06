@@ -304,8 +304,66 @@ export interface VideoAnalyticsMetric {
   saves: number;
   avgWatchSeconds?: number;
   retentionPct?: number;
+  viewedVsSwipedPct?: number;
   engagementRate: number;
   capturedAt: string;
+}
+
+export type LearningCategory =
+  | "hook"
+  | "topic"
+  | "pacing"
+  | "visual"
+  | "packaging"
+  | "distribution"
+  | "experiment";
+
+export type LearningStatus = "active" | "testing" | "retired";
+export type LearningConfidence = "high" | "medium" | "low";
+
+export interface ChannelPlaybook {
+  channelId: string;
+  targetDurationSec: string;
+  hookFormula: string;
+  winningLanes: string[];
+  avoidPatterns: string[];
+  visualRules: string[];
+  packagingNotes: string;
+  updatedAt: string;
+}
+
+export interface ChannelLearning {
+  id: string;
+  channelId: string;
+  category: LearningCategory;
+  status: LearningStatus;
+  title: string;
+  insight: string;
+  evidence: string;
+  actionRule: string;
+  confidence: LearningConfidence;
+  sourcePeriod: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RecentPublishedPerformance {
+  jobId: string;
+  channelId: string;
+  episode: string;
+  targetDate: string;
+  platform: string;
+  title: string;
+  remoteId?: string;
+  remoteUrl?: string;
+  views: number;
+  likes: number;
+  comments: number;
+  engagementRate: number;
+  avgWatchSeconds?: number;
+  retentionPct?: number;
+  viewedVsSwipedPct?: number;
+  hasMetric: boolean;
 }
 
 export interface ChannelPlatformAnalytics {
@@ -386,6 +444,15 @@ export interface VideoIntelligenceReport {
     missingOn: string[];
   }>;
   takeaways: string[];
+  recentPerformance: RecentPublishedPerformance[];
+  retentionSummary: {
+    measuredVideos: number;
+    avgRetentionPct?: number;
+    avgViewedVsSwipedPct?: number;
+    avgWatchSeconds?: number;
+  };
+  playbooks: ChannelPlaybook[];
+  learnings: ChannelLearning[];
   markdownBrief: string;
 }
 

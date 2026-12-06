@@ -2,6 +2,8 @@ import type { VesperaStore } from "../db.js";
 import type {
   ChannelAnalyticsGroup,
   ChannelPlatformAnalytics,
+  RecentPublishedPerformance,
+  VideoAnalyticsMetric,
   VideoIntelligenceReport,
 } from "../types.js";
 
@@ -248,6 +250,70 @@ export function buildVideoIntelligence(
     .filter(g => g.missingOn.length > 0)
     .slice(0, 12);
 
+  const playbooks = store.listChannelPlaybooks(filters?.channelId);
+  const learnings = store.listChannelLearnings({ channelId: filters?.channelId });
+
+  const metricByRemote = new Map<string, VideoAnalyticsMetric>();
+  const metricByTitle = new Map<string, VideoAnalyticsMetric>();
+  for (const m of activeMetrics) {
+    if (m.remoteId) metricByRemote.set(`${m.channelId}:${m.platform}:${m.remoteId}`, m);
+    metricByTitle.set(`${m.channelId}:${m.platform}:${normalizeTitleKey(m.title)}`, m);
+  }
+
+  const recentCutoffIso = new Date(Date.now() - 21 * 86_400_000).toISOString().slice(0, 10);
+  const recentPerformance: RecentPublishedPerformance[] = jobs
+    .filter(j => {
+      if (j.status !== "published") return false;
+      if (filters?.platform && j.platform !== filters.platform) return false;
+      const enabledPlats = enabledSetByChannel.get(j.channelId);
+      if (enabledPlats && !enabledPlats.has(j.platform)) return false;
+      return j.targetDate >= recentCutoffIso;
+    })
+    .sort((a, b) => b.targetDate.localeCompare(a.targetDate) || b.publishAt.localeCompare(a.publishAt))
+    .slice(0, 40)
+    .map(j => {
+      const matched =
+        (j.remoteId ? metricByRemote.get(`${j.channelId}:${j.platform}:${j.remoteId}`) : undefined) ??
+        metricByTitle.get(`${j.channelId}:${j.platform}:${normalizeTitleKey(j.title)}`);
+      return {
+        jobId: j.id,
+        channelId: j.channelId,
+        episode: j.episode,
+        targetDate: j.targetDate,
+        platform: j.platform,
+        title: j.title,
+        remoteId: j.remoteId ?? matched?.remoteId,
+        remoteUrl: j.remoteUrl ?? matched?.url,
+        views: matched?.views ?? 0,
+        likes: matched?.likes ?? 0,
+        comments: matched?.comments ?? 0,
+        engagementRate: matched?.engagementRate ?? 0,
+        avgWatchSeconds: matched?.avgWatchSeconds,
+        retentionPct: matched?.retentionPct,
+        viewedVsSwipedPct: matched?.viewedVsSwipedPct,
+        hasMetric: Boolean(matched),
+      };
+    });
+
+  const retMetrics = activeMetrics.filter(m => typeof m.retentionPct === "number");
+  const swipedMetrics = activeMetrics.filter(m => typeof m.viewedVsSwipedPct === "number");
+  const watchMetrics = activeMetrics.filter(m => typeof m.avgWatchSeconds === "number");
+  const retentionSummary = {
+    measuredVideos: new Set([...retMetrics, ...swipedMetrics, ...watchMetrics].map(m => m.id)).size,
+    avgRetentionPct:
+      retMetrics.length > 0
+        ? Number((retMetrics.reduce((s, m) => s + (m.retentionPct ?? 0), 0) / retMetrics.length).toFixed(1))
+        : undefined,
+    avgViewedVsSwipedPct:
+      swipedMetrics.length > 0
+        ? Number((swipedMetrics.reduce((s, m) => s + (m.viewedVsSwipedPct ?? 0), 0) / swipedMetrics.length).toFixed(1))
+        : undefined,
+    avgWatchSeconds:
+      watchMetrics.length > 0
+        ? Math.round(watchMetrics.reduce((s, m) => s + (m.avgWatchSeconds ?? 0), 0) / watchMetrics.length)
+        : undefined,
+  };
+
   const takeaways: string[] = [];
   const hasLiveData = snapshots.length > 0 || activeMetrics.length > 0;
   if (!hasLiveData) {
@@ -265,6 +331,29 @@ export function buildVideoIntelligence(
       const winner = titleInsights[0];
       takeaways.push(`Strongest hook style: ${winner.bucket} averaging ${winner.avgViews.toLocaleString()} views across ${winner.count} videos.`);
     }
+    const ytRecent = recentPerformance.filter(r => r.platform === "youtube" && r.hasMetric && r.views > 0);
+    if (ytRecent.length >= 3) {
+      const sortedViews = [...ytRecent].map(r => r.views).sort((a, b) => a - b);
+      const medianViews = sortedViews[Math.floor(sortedViews.length / 2)];
+      const breakout = [...ytRecent].sort((a, b) => b.views - a.views)[0];
+      if (medianViews > 0 && breakout && breakout.views >= medianViews * 3) {
+        takeaways.push(`Breakout variance: "${breakout.title}" hit ${breakout.views.toLocaleString()} views (${(breakout.views / medianViews).toFixed(1)}x the recent YouTube median of ${medianViews.toLocaleString()}).`);
+      }
+    }
+    if (retentionSummary.measuredVideos > 0) {
+      const parts = [
+        retentionSummary.avgViewedVsSwipedPct !== undefined ? `${retentionSummary.avgViewedVsSwipedPct}% stayed to watch` : undefined,
+        retentionSummary.avgRetentionPct !== undefined ? `${retentionSummary.avgRetentionPct}% avg viewed` : undefined,
+        retentionSummary.avgWatchSeconds !== undefined ? `${retentionSummary.avgWatchSeconds}s avg watch` : undefined,
+      ].filter(Boolean);
+      if (parts.length > 0) {
+        takeaways.push(`Retention signal across ${retentionSummary.measuredVideos} measured videos: ${parts.join(" · ")}.`);
+      }
+    }
+  }
+  const activeLearnings = learnings.filter(l => l.status === "active");
+  if (activeLearnings.length > 0) {
+    takeaways.push(`${activeLearnings.length} active playbook learning${activeLearnings.length === 1 ? "" : "s"} recorded for production guidance.`);
   }
   if (crossPlatformGaps.length > 0) {
     takeaways.push(`${crossPlatformGaps.length} episode items are missing at least one active channel platform.`);
@@ -280,6 +369,11 @@ export function buildVideoIntelligence(
     `- Total Likes / Karma: ${totalLikes.toLocaleString()}`,
     `- Tracked Videos: ${activeMetrics.length}`,
     `- Avg Engagement Rate: ${avgEngagementRate}%`,
+    ...(retentionSummary.measuredVideos > 0
+      ? [
+          `- Retention Measured (${retentionSummary.measuredVideos} videos): Stayed ${retentionSummary.avgViewedVsSwipedPct ?? "n/a"}% · Avg Viewed ${retentionSummary.avgRetentionPct ?? "n/a"}% · Avg Watch ${retentionSummary.avgWatchSeconds ?? "n/a"}s`,
+        ]
+      : []),
     "",
     "## Channels & Platform Breakdown",
     ...channelBreakdown.flatMap(ch => [
@@ -289,6 +383,45 @@ export function buildVideoIntelligence(
       ),
       "",
     ]),
+    ...(recentPerformance.length > 0
+      ? [
+          "## Recent Published Performance (Last 21 Days)",
+          ...recentPerformance.slice(0, 20).map(r => {
+            const retBits = [
+              r.viewedVsSwipedPct !== undefined ? `stayed ${r.viewedVsSwipedPct}%` : undefined,
+              r.retentionPct !== undefined ? `avg ${r.retentionPct}%` : undefined,
+              r.avgWatchSeconds !== undefined ? `${r.avgWatchSeconds}s` : undefined,
+            ].filter(Boolean);
+            const retText = retBits.length > 0 ? ` · ${retBits.join(", ")}` : "";
+            return `- ${r.targetDate} [${r.channelId} · ${r.episode || "post"} · ${r.platform}]: ${r.hasMetric ? `${r.views.toLocaleString()} views, ${r.likes.toLocaleString()} likes (${r.engagementRate}% eng${retText})` : "pending metric"} — ${r.title}`;
+          }),
+          "",
+        ]
+      : []),
+    ...(playbooks.length > 0
+      ? [
+          "## Channel Creative Playbooks",
+          ...playbooks.flatMap(pb => [
+            `### ${pb.channelId} (updated ${pb.updatedAt.slice(0, 10)})`,
+            ...(pb.targetDurationSec ? [`- Target Duration: ${pb.targetDurationSec}`] : []),
+            ...(pb.hookFormula ? [`- Hook Formula: ${pb.hookFormula}`] : []),
+            ...(pb.winningLanes.length > 0 ? [`- Winning Lanes: ${pb.winningLanes.join("; ")}`] : []),
+            ...(pb.avoidPatterns.length > 0 ? [`- Avoid Patterns: ${pb.avoidPatterns.join("; ")}`] : []),
+            ...(pb.visualRules.length > 0 ? [`- Visual Rules: ${pb.visualRules.join("; ")}`] : []),
+            ...(pb.packagingNotes ? [`- Packaging Notes: ${pb.packagingNotes}`] : []),
+            "",
+          ]),
+        ]
+      : []),
+    ...(learnings.length > 0
+      ? [
+          "## Recorded Analytics Learnings",
+          ...learnings.map(
+            l => `- [${l.channelId} · ${l.category} · ${l.confidence} · ${l.status}] ${l.title}: ${l.insight}${l.evidence ? ` (Evidence: ${l.evidence})` : ""}${l.actionRule ? ` -> Rule: ${l.actionRule}` : ""}`,
+          ),
+          "",
+        ]
+      : []),
     "## Key Takeaways",
     ...takeaways.map(t => `- ${t}`),
   ];
@@ -311,6 +444,10 @@ export function buildVideoIntelligence(
     titleInsights,
     crossPlatformGaps,
     takeaways,
+    recentPerformance,
+    retentionSummary,
+    playbooks,
+    learnings,
     markdownBrief: briefLines.join("\n"),
   };
 }

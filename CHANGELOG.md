@@ -4,6 +4,11 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.4.0 - 2026-12-06
+
+- **Channel Creative Playbooks & Analytics Learnings**: persist per-channel target duration, hook formulas, winning lanes, avoid patterns, visual rules, packaging notes, and structured analytics learnings in SQLite (`channel_playbooks`, `channel_learnings`), editable directly in Analytics UI, exposed via REST (`/api/analytics/playbooks`, `/api/channels/:id/playbook`, `/api/channels/:id/learnings`, `/api/learnings/:id`) and MCP (`vespera_get_playbook`, `vespera_update_playbook`, `vespera_save_learning`), and included in the Copy Agent Brief.
+- **YouTube Real Likes Backfill & Fail-Soft Retention Scrape**: backfill integer like counts and view counts from public watch pages when Studio hides exact likes, preserve existing likes/retention on partial syncs, and fail-soft scrape YouTube Studio Shorts retention (`Viewed vs Swiped Away %`, `Avg % Viewed`, `Avg Watch Seconds`).
+- **Recent Releases Table & Breakout Variance Intelligence**: toggle between Top Content and Recent Releases (last 21 days joined with live metrics) to surface both breakouts and recent underperformers directly in Analytics.
 - Add Beta status badge and early-release note to `README.md`.
 
 ## 1.3.2 - 2026-12-01

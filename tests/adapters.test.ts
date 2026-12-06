@@ -27,12 +27,15 @@ import {
   YOUTUBE_SUBTITLES_BUTTON_SELECTOR,
 } from "../src/adapters/edge-studio.js";
 import {
+  parseDurationToSeconds,
   parseInstagramProfileSummary,
+  parsePercentageMetric,
   parseRedditAboutJson,
   parseTikTokRehydrationJson,
   parseXProfileMetrics,
   parseYouTubeLikesCell,
   parseYouTubePublicChannelHtml,
+  parseYouTubeWatchPageStats,
 } from "../src/analytics/collector.js";
 import { parseCompactMetric } from "../src/analytics/collector.js";
 import { buildWebhookRequestBody, isDiscordWebhookUrl } from "../src/automations/engine.js";
@@ -399,6 +402,17 @@ test("multi-platform analytics collector parsers extract followers, likes, views
   assert.equal(rdParsed.totalVideos, 1);
   assert.equal(rdParsed.posts[0].likes, 45);
   assert.equal(rdParsed.posts[0].comments, 9);
+
+  assert.equal(parseDurationToSeconds("0:48"), 48);
+  assert.equal(parseDurationToSeconds("1:05"), 65);
+  assert.equal(parsePercentageMetric("74.2%"), 74.2);
+
+  const watchStats = parseYouTubeWatchPageStats(
+    '{"viewCount":"1357","lengthSeconds":"55"} aria-label="like this video along with 21 other people"',
+  );
+  assert.equal(watchStats.views, 1357);
+  assert.equal(watchStats.likes, 21);
+  assert.equal(watchStats.durationSeconds, 55);
 });
 
 test("YouTube subtitles selector excludes Shorts related-video Add button and formats pointer interception", () => {

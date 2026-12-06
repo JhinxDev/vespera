@@ -326,6 +326,68 @@ test("buildVideoIntelligence groups channels cleanly first, excludes paused plat
     const betaGrp = intel.channelBreakdown.find(c => c.channelId === "beta")!;
     assert.equal(betaGrp.queuedJobs, 0);
     assert.equal(betaGrp.publishedJobs, 1);
+
+    // Channel Playbooks, Learnings, retention carry-forward, and enriched brief
+    const savedPb = store.upsertChannelPlaybook({
+      channelId: "alpha",
+      targetDurationSec: "45-50s",
+      hookFormula: "Open directly on the concrete failure at 0.0s.",
+      winningLanes: ["Infra debugging", "Local AI"],
+      avoidPatterns: ["Date-first intros"],
+      visualRules: ["Animated diagram above captions"],
+      packagingNotes: "Use crisp numbers in title.",
+    });
+    assert.equal(savedPb.targetDurationSec, "45-50s");
+
+    const savedLearning = store.upsertChannelLearning({
+      channelId: "alpha",
+      category: "hook",
+      confidence: "high",
+      title: "Fresh scripts beat recycled takes",
+      insight: "Original scripts averaged 6x views over recycled clips.",
+      evidence: "1100 vs 180 views",
+      actionRule: "Always write fresh pain-first openings.",
+    });
+    assert.equal(savedLearning.status, "active");
+
+    store.upsertVideoMetric({
+      channelId: "alpha",
+      platform: "youtube",
+      remoteId: "vid12345678",
+      title: "Old Beta Post",
+      views: 1000,
+      likes: 25,
+      comments: 2,
+      shares: 0,
+      saves: 0,
+      avgWatchSeconds: 42,
+      retentionPct: 86.5,
+      viewedVsSwipedPct: 71.2,
+      capturedAt: "2026-12-05T12:00:00Z",
+    });
+    // Subsequent partial upsert with likes=0 and undefined retention preserves prior likes & retention
+    const mergedMetric = store.upsertVideoMetric({
+      channelId: "alpha",
+      platform: "youtube",
+      remoteId: "vid12345678",
+      title: "Old Beta Post",
+      views: 1100,
+      likes: 0,
+      comments: 0,
+      shares: 0,
+      saves: 0,
+      capturedAt: "2026-12-06T12:00:00Z",
+    });
+    assert.equal(mergedMetric.likes, 25);
+    assert.equal(mergedMetric.retentionPct, 86.5);
+    assert.equal(mergedMetric.viewedVsSwipedPct, 71.2);
+
+    const alphaIntel = buildVideoIntelligence(store, { channelId: "alpha" });
+    assert.equal(alphaIntel.playbooks.length, 1);
+    assert.equal(alphaIntel.learnings.length, 1);
+    assert.equal(alphaIntel.retentionSummary.measuredVideos, 1);
+    assert.match(alphaIntel.markdownBrief, /Channel Creative Playbooks/);
+    assert.match(alphaIntel.markdownBrief, /Fresh scripts beat recycled takes/);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

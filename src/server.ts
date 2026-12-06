@@ -22,7 +22,17 @@ import {
   verifyOAuthSession,
 } from "./oauth.js";
 import { LiveBrowserManager } from "./live-browser.js";
-import type { AdapterKind, AutomationSettings, ExistingReceipt, JobStatus, PublishingManifest, SessionCheckResult } from "./types.js";
+import type {
+  AdapterKind,
+  AutomationSettings,
+  ExistingReceipt,
+  JobStatus,
+  LearningCategory,
+  LearningConfidence,
+  LearningStatus,
+  PublishingManifest,
+  SessionCheckResult,
+} from "./types.js";
 import type { PublishWorker } from "./worker.js";
 import { VESPERA_VERSION } from "./version.js";
 
@@ -530,6 +540,8 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           analytics: {
             snapshots: store.listLatestChannelSnapshots(),
             history: store.listChannelSnapshotHistory(),
+            playbooks: store.listChannelPlaybooks(),
+            learnings: store.listChannelLearnings(),
             intelligence: buildVideoIntelligence(store),
           },
         });
@@ -1175,6 +1187,106 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           ...resSync,
           intelligence: buildVideoIntelligence(store, { channelId: body.channelId, platform: body.platform }),
         });
+        return;
+      }
+
+      if (pathname === "/api/analytics/playbooks" && method === "GET") {
+        const channelId = url.searchParams.get("channelId") ?? undefined;
+        const statusParam = url.searchParams.get("status") ?? undefined;
+        const status =
+          statusParam === "active" || statusParam === "testing" || statusParam === "retired"
+            ? statusParam
+            : undefined;
+        sendJson(res, 200, {
+          ok: true,
+          playbooks: store.listChannelPlaybooks(channelId),
+          learnings: store.listChannelLearnings({ channelId, status }),
+        });
+        return;
+      }
+
+      const playbookMatch = /^\/api\/channels\/([a-zA-Z0-9_-]+)\/playbook$/.exec(pathname);
+      if (playbookMatch && method === "PUT") {
+        const channelId = playbookMatch[1];
+        if (!store.getChannel(channelId)) {
+          sendJson(res, 404, { ok: false, error: `Unknown channel '${channelId}'.` });
+          return;
+        }
+        const body = await readBodyJson<Record<string, unknown>>(req);
+        const toList = (v: unknown): string[] | undefined =>
+          Array.isArray(v)
+            ? v.map(x => String(x).trim()).filter(Boolean)
+            : typeof v === "string"
+              ? v
+                  .split(/\r?\n|,/)
+                  .map(s => s.trim())
+                  .filter(Boolean)
+              : undefined;
+        const playbook = store.upsertChannelPlaybook({
+          channelId,
+          targetDurationSec: body.targetDurationSec !== undefined ? String(body.targetDurationSec) : undefined,
+          hookFormula: body.hookFormula !== undefined ? String(body.hookFormula) : undefined,
+          winningLanes: toList(body.winningLanes),
+          avoidPatterns: toList(body.avoidPatterns),
+          visualRules: toList(body.visualRules),
+          packagingNotes: body.packagingNotes !== undefined ? String(body.packagingNotes) : undefined,
+        });
+        sendJson(res, 200, { ok: true, playbook });
+        return;
+      }
+
+      const learningMatch = /^\/api\/channels\/([a-zA-Z0-9_-]+)\/learnings$/.exec(pathname);
+      if (learningMatch && method === "POST") {
+        const channelId = learningMatch[1];
+        if (!store.getChannel(channelId)) {
+          sendJson(res, 404, { ok: false, error: `Unknown channel '${channelId}'.` });
+          return;
+        }
+        const body = await readBodyJson<Record<string, unknown>>(req);
+        const title = String(body.title ?? "").trim();
+        const insight = String(body.insight ?? "").trim();
+        if (!title || !insight) {
+          sendJson(res, 400, { ok: false, error: "title and insight are required." });
+          return;
+        }
+        const validCategories = new Set<LearningCategory>([
+          "hook",
+          "topic",
+          "pacing",
+          "visual",
+          "packaging",
+          "distribution",
+          "experiment",
+        ]);
+        const rawCat = String(body.category ?? "topic") as LearningCategory;
+        const category = validCategories.has(rawCat) ? rawCat : "topic";
+        const rawStatus = body.status ? String(body.status) : undefined;
+        const status: LearningStatus | undefined =
+          rawStatus === "active" || rawStatus === "testing" || rawStatus === "retired" ? rawStatus : undefined;
+        const rawConf = body.confidence ? String(body.confidence) : undefined;
+        const confidence: LearningConfidence | undefined =
+          rawConf === "high" || rawConf === "medium" || rawConf === "low" ? rawConf : undefined;
+
+        const learning = store.upsertChannelLearning({
+          id: body.id ? String(body.id) : undefined,
+          channelId,
+          category,
+          status,
+          title,
+          insight,
+          evidence: body.evidence !== undefined ? String(body.evidence) : undefined,
+          actionRule: body.actionRule !== undefined ? String(body.actionRule) : undefined,
+          confidence,
+          sourcePeriod: body.sourcePeriod !== undefined ? String(body.sourcePeriod) : undefined,
+        });
+        sendJson(res, 201, { ok: true, learning });
+        return;
+      }
+
+      const learningDelMatch = /^\/api\/learnings\/([a-zA-Z0-9_-]+)$/.exec(pathname);
+      if (learningDelMatch && method === "DELETE") {
+        const deleted = store.deleteChannelLearning(learningDelMatch[1]);
+        sendJson(res, deleted ? 200 : 404, { ok: deleted });
         return;
       }
 

@@ -2,7 +2,12 @@ import { createInterface } from "node:readline";
 import { collectChannelAnalytics } from "./analytics/collector.js";
 import { buildVideoIntelligence } from "./analytics/intelligence.js";
 import type { VesperaStore } from "./db.js";
-import type { JobStatus } from "./types.js";
+import type {
+  JobStatus,
+  LearningCategory,
+  LearningConfidence,
+  LearningStatus,
+} from "./types.js";
 import type { PublishWorker } from "./worker.js";
 import { VESPERA_VERSION } from "./version.js";
 
@@ -107,6 +112,57 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "vespera_get_playbook",
+    description: "Read channel creative playbooks and recorded analytics learnings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channelId: { type: "string" },
+        status: { type: "string", enum: ["active", "testing", "retired"] },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "vespera_update_playbook",
+    description: "Create or update a channel's creative playbook derived from analytics.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channelId: { type: "string" },
+        targetDurationSec: { type: "string" },
+        hookFormula: { type: "string" },
+        winningLanes: { type: "array", items: { type: "string" } },
+        avoidPatterns: { type: "array", items: { type: "string" } },
+        visualRules: { type: "array", items: { type: "string" } },
+        packagingNotes: { type: "string" },
+      },
+      required: ["channelId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "vespera_save_learning",
+    description: "Record or update an analytics-backed learning rule for a channel.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        channelId: { type: "string" },
+        category: { type: "string", enum: ["hook", "topic", "pacing", "visual", "packaging", "distribution", "experiment"] },
+        status: { type: "string", enum: ["active", "testing", "retired"] },
+        title: { type: "string" },
+        insight: { type: "string" },
+        evidence: { type: "string" },
+        actionRule: { type: "string" },
+        confidence: { type: "string", enum: ["high", "medium", "low"] },
+        sourcePeriod: { type: "string" },
+      },
+      required: ["channelId", "category", "title", "insight"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export async function handleMcpRequest(
@@ -187,6 +243,40 @@ export async function handleMcpRequest(
           platform: args.platform ? String(args.platform) : undefined,
           dryRun: Boolean(args.dryRun),
           limit: typeof args.limit === "number" ? args.limit : undefined,
+        });
+      } else if (name === "vespera_get_playbook") {
+        const channelId = args.channelId ? String(args.channelId) : undefined;
+        const status = args.status ? (String(args.status) as LearningStatus) : undefined;
+        data = {
+          playbooks: store.listChannelPlaybooks(channelId),
+          learnings: store.listChannelLearnings({ channelId, status }),
+        };
+      } else if (name === "vespera_update_playbook") {
+        const channelId = String(args.channelId);
+        if (!store.getChannel(channelId)) throw new Error(`Unknown channel '${channelId}'.`);
+        data = store.upsertChannelPlaybook({
+          channelId,
+          targetDurationSec: args.targetDurationSec !== undefined ? String(args.targetDurationSec) : undefined,
+          hookFormula: args.hookFormula !== undefined ? String(args.hookFormula) : undefined,
+          winningLanes: Array.isArray(args.winningLanes) ? args.winningLanes.map(String) : undefined,
+          avoidPatterns: Array.isArray(args.avoidPatterns) ? args.avoidPatterns.map(String) : undefined,
+          visualRules: Array.isArray(args.visualRules) ? args.visualRules.map(String) : undefined,
+          packagingNotes: args.packagingNotes !== undefined ? String(args.packagingNotes) : undefined,
+        });
+      } else if (name === "vespera_save_learning") {
+        const channelId = String(args.channelId);
+        if (!store.getChannel(channelId)) throw new Error(`Unknown channel '${channelId}'.`);
+        data = store.upsertChannelLearning({
+          id: args.id ? String(args.id) : undefined,
+          channelId,
+          category: String(args.category ?? "topic") as LearningCategory,
+          status: args.status ? (String(args.status) as LearningStatus) : undefined,
+          title: String(args.title),
+          insight: String(args.insight),
+          evidence: args.evidence !== undefined ? String(args.evidence) : undefined,
+          actionRule: args.actionRule !== undefined ? String(args.actionRule) : undefined,
+          confidence: args.confidence ? (String(args.confidence) as LearningConfidence) : undefined,
+          sourcePeriod: args.sourcePeriod !== undefined ? String(args.sourcePeriod) : undefined,
         });
       } else {
         return fail(-32601, `Unknown MCP tool: ${name}`);
