@@ -9,7 +9,9 @@ import type {
   AuthMethod,
   AutomationPlug,
   AutomationSettings,
+  BenchmarkVideoSample,
   ChannelAnalyticsSnapshot,
+  ChannelBenchmark,
   ChannelConfig,
   ChannelConnection,
   ChannelLearning,
@@ -413,10 +415,32 @@ export class VesperaStore {
         FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE
       );
 
+      CREATE TABLE IF NOT EXISTS channel_benchmarks (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        platform TEXT NOT NULL DEFAULT 'youtube',
+        handle TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        channel_url TEXT NOT NULL,
+        niche_note TEXT NOT NULL DEFAULT '',
+        subscribers INTEGER,
+        total_views INTEGER,
+        total_videos INTEGER,
+        avg_recent_views INTEGER,
+        top_videos_json TEXT NOT NULL DEFAULT '[]',
+        takeaways_json TEXT NOT NULL DEFAULT '[]',
+        last_synced_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(channel_id, platform, handle),
+        FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE
+      );
+
       CREATE INDEX IF NOT EXISTS idx_jobs_channel_date ON jobs(channel_id, target_date);
       CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, publish_at);
       CREATE INDEX IF NOT EXISTS idx_metrics_channel_views ON analytics_video_metrics(channel_id, views DESC);
       CREATE INDEX IF NOT EXISTS idx_channel_learnings_channel ON channel_learnings(channel_id, status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_channel_benchmarks_channel ON channel_benchmarks(channel_id, updated_at DESC);
     `);
 
     const jobColumns = this.db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name?: string }>;
@@ -2213,6 +2237,149 @@ export class VesperaStore {
 
   deleteChannelLearning(id: string): boolean {
     return Number(this.db.prepare("DELETE FROM channel_learnings WHERE id = ?").run(id).changes ?? 0) > 0;
+  }
+
+  private mapBenchmarkRow(r: Record<string, unknown>): ChannelBenchmark {
+    const parseJsonArray = <T>(raw: unknown): T[] => {
+      try {
+        const parsed = JSON.parse(String(raw ?? "[]"));
+        return Array.isArray(parsed) ? (parsed as T[]) : [];
+      } catch {
+        return [];
+      }
+    };
+    const numOrUndef = (v: unknown): number | undefined =>
+      typeof v === "number" && Number.isFinite(v) ? v : undefined;
+
+    return {
+      id: String(r.id),
+      channelId: String(r.channel_id),
+      platform: String(r.platform ?? "youtube"),
+      handle: String(r.handle),
+      displayName: String(r.display_name),
+      channelUrl: String(r.channel_url),
+      nicheNote: String(r.niche_note ?? ""),
+      subscribers: numOrUndef(r.subscribers),
+      totalViews: numOrUndef(r.total_views),
+      totalVideos: numOrUndef(r.total_videos),
+      avgRecentViews: numOrUndef(r.avg_recent_views),
+      topVideos: parseJsonArray<BenchmarkVideoSample>(r.top_videos_json),
+      takeaways: parseJsonArray<string>(r.takeaways_json).map(x => String(x)),
+      lastSyncedAt: r.last_synced_at ? String(r.last_synced_at) : undefined,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  getChannelBenchmark(id: string): ChannelBenchmark | undefined {
+    const row = this.db.prepare("SELECT * FROM channel_benchmarks WHERE id = ?").get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapBenchmarkRow(row) : undefined;
+  }
+
+  listChannelBenchmarks(channelId?: string): ChannelBenchmark[] {
+    const rows = (
+      channelId
+        ? this.db
+            .prepare("SELECT * FROM channel_benchmarks WHERE channel_id = ? ORDER BY updated_at DESC, created_at DESC")
+            .all(channelId)
+        : this.db
+            .prepare("SELECT * FROM channel_benchmarks ORDER BY channel_id ASC, updated_at DESC, created_at DESC")
+            .all()
+    ) as Record<string, unknown>[];
+    return rows.map(r => this.mapBenchmarkRow(r));
+  }
+
+  upsertChannelBenchmark(input: {
+    id?: string;
+    channelId: string;
+    platform?: string;
+    handle: string;
+    displayName?: string;
+    channelUrl?: string;
+    nicheNote?: string;
+    subscribers?: number;
+    totalViews?: number;
+    totalVideos?: number;
+    avgRecentViews?: number;
+    topVideos?: BenchmarkVideoSample[];
+    takeaways?: string[];
+    lastSyncedAt?: string;
+  }): ChannelBenchmark {
+    const platform = (input.platform?.trim() || "youtube").toLowerCase();
+    const handle = input.handle.trim();
+    const existingRow = (input.id
+      ? this.db.prepare("SELECT * FROM channel_benchmarks WHERE id = ?").get(input.id)
+      : this.db
+          .prepare("SELECT * FROM channel_benchmarks WHERE channel_id = ? AND platform = ? AND lower(handle) = lower(?)")
+          .get(input.channelId, platform, handle)) as Record<string, unknown> | undefined;
+    const existing = existingRow ? this.mapBenchmarkRow(existingRow) : undefined;
+    const now = new Date().toISOString();
+    const record: ChannelBenchmark = {
+      id: existing?.id ?? (input.id?.trim() || randomUUID()),
+      channelId: existing?.channelId ?? input.channelId,
+      platform,
+      handle,
+      displayName: (input.displayName ?? existing?.displayName ?? handle.replace(/^@/, "")).trim(),
+      channelUrl: (input.channelUrl ?? existing?.channelUrl ?? "").trim(),
+      nicheNote: (input.nicheNote ?? existing?.nicheNote ?? "").trim(),
+      subscribers: input.subscribers ?? existing?.subscribers,
+      totalViews: input.totalViews ?? existing?.totalViews,
+      totalVideos: input.totalVideos ?? existing?.totalVideos,
+      avgRecentViews: input.avgRecentViews ?? existing?.avgRecentViews,
+      topVideos: input.topVideos ?? existing?.topVideos ?? [],
+      takeaways: input.takeaways ?? existing?.takeaways ?? [],
+      lastSyncedAt: input.lastSyncedAt ?? existing?.lastSyncedAt,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+
+    this.db
+      .prepare(`
+        INSERT INTO channel_benchmarks (
+          id, channel_id, platform, handle, display_name, channel_url, niche_note,
+          subscribers, total_views, total_videos, avg_recent_views,
+          top_videos_json, takeaways_json, last_synced_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          platform = excluded.platform,
+          handle = excluded.handle,
+          display_name = excluded.display_name,
+          channel_url = excluded.channel_url,
+          niche_note = excluded.niche_note,
+          subscribers = excluded.subscribers,
+          total_views = excluded.total_views,
+          total_videos = excluded.total_videos,
+          avg_recent_views = excluded.avg_recent_views,
+          top_videos_json = excluded.top_videos_json,
+          takeaways_json = excluded.takeaways_json,
+          last_synced_at = excluded.last_synced_at,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        record.id,
+        record.channelId,
+        record.platform,
+        record.handle,
+        record.displayName,
+        record.channelUrl,
+        record.nicheNote,
+        record.subscribers ?? null,
+        record.totalViews ?? null,
+        record.totalVideos ?? null,
+        record.avgRecentViews ?? null,
+        JSON.stringify(record.topVideos),
+        JSON.stringify(record.takeaways),
+        record.lastSyncedAt ?? null,
+        record.createdAt,
+        record.updatedAt,
+      );
+    return record;
+  }
+
+  deleteChannelBenchmark(id: string): boolean {
+    return Number(this.db.prepare("DELETE FROM channel_benchmarks WHERE id = ?").run(id).changes ?? 0) > 0;
   }
 
   saveOAuthToken(input: {

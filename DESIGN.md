@@ -1,6 +1,6 @@
 # Vespera Design System (`DESIGN.md`)
 
-Updated: 2026-11-29
+Updated: 2026-12-06
 
 ## 1. Visual Direction & Brand Identity
 
@@ -61,7 +61,7 @@ Updated: 2026-11-29
   - Top bar includes working `⌘K` / `Ctrl+K` Command Search Modal, workspace scope switcher, theme switch, and refresh control.
 - **Overview (Default Home):**
   - Overview includes scoped KPI reach & follower chips, channel-first active platform tiles with live Followers/Views metrics, tightened `Channel Release Readiness` (zero vertical void, accurate queued-episode vs published counts), and `Publishing Overview` 7-day cadence bars (excluding cancelled jobs).
-  - Analytics uses a scrollable single-row channel `tablist`, per-channel Carbon Bento cards nesting active platforms (Followers, Views, Likes/Karma, Videos, View Share), an SVG Channel Growth Trend chart, Intelligence Brief, and a container-responsive Top Performing Content table.
+  - Analytics uses a clean 3-tab structure (`Overview`, `Niche Benchmarks`, `Playbook & Learnings`) with channel `tablist` + `7D`/`30D`/`90D`/`All` timeframe filters, Daily/Weekly/Monthly views-pace & gains SVG charts, a 3-item Channel Pulse card, collapsible native `<details>` channel platform & learnings disclosures, Niche Peer outlier benchmark cards with one-click learning promotion, and a container-responsive content table.
 - **Channels & Connect + Dedicated `/connect` App Route:**
   - Quick platform icon bar, `Verify All Workspaces` + Watchdog status chip, auth-method provenance badges (`Live Browser`, `OAuth2`, `Cookie Sync`), verification freshness (`Verified X ago`), wrapped workspace cards (zero horizontal clipping at `1024px`, `1280px`, `1440px`), and a standalone frameless `/connect` web view.
 

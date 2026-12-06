@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline";
+import { normalizeYouTubeBenchmarkHandle, syncChannelBenchmark } from "./analytics/benchmarks.js";
 import { collectChannelAnalytics } from "./analytics/collector.js";
 import { buildVideoIntelligence } from "./analytics/intelligence.js";
 import type { VesperaStore } from "./db.js";
@@ -163,6 +164,47 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "vespera_list_benchmarks",
+    description: "List niche reference benchmark channels and their top synced Shorts/videos and takeaways.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channelId: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "vespera_save_benchmark",
+    description: "Track or update a niche benchmark YouTube channel and what patterns to adapt from it.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        channelId: { type: "string" },
+        handle: { type: "string" },
+        displayName: { type: "string" },
+        nicheNote: { type: "string" },
+        takeaways: { type: "array", items: { type: "string" } },
+        skipSync: { type: "boolean" },
+      },
+      required: ["channelId", "handle"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "vespera_sync_benchmark",
+    description: "Sync live public stats and top Shorts/videos for one benchmark or all benchmarks for a channel.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        channelId: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 export async function handleMcpRequest(
@@ -278,6 +320,46 @@ export async function handleMcpRequest(
           confidence: args.confidence ? (String(args.confidence) as LearningConfidence) : undefined,
           sourcePeriod: args.sourcePeriod !== undefined ? String(args.sourcePeriod) : undefined,
         });
+      } else if (name === "vespera_list_benchmarks") {
+        data = { benchmarks: store.listChannelBenchmarks(args.channelId ? String(args.channelId) : undefined) };
+      } else if (name === "vespera_save_benchmark") {
+        const channelId = String(args.channelId);
+        if (!store.getChannel(channelId)) throw new Error(`Unknown channel '${channelId}'.`);
+        const normalized = normalizeYouTubeBenchmarkHandle(String(args.handle));
+        const created = store.upsertChannelBenchmark({
+          id: args.id ? String(args.id) : undefined,
+          channelId,
+          platform: "youtube",
+          handle: normalized.handle,
+          displayName: args.displayName !== undefined ? String(args.displayName) : undefined,
+          channelUrl: normalized.channelUrl,
+          nicheNote: args.nicheNote !== undefined ? String(args.nicheNote) : undefined,
+          takeaways: Array.isArray(args.takeaways) ? args.takeaways.map(String) : undefined,
+        });
+        if (args.skipSync !== true) {
+          try {
+            data = await syncChannelBenchmark(store, created.id);
+          } catch {
+            data = created;
+          }
+        } else {
+          data = created;
+        }
+      } else if (name === "vespera_sync_benchmark") {
+        if (args.id) {
+          data = await syncChannelBenchmark(store, String(args.id));
+        } else {
+          const list = store.listChannelBenchmarks(args.channelId ? String(args.channelId) : undefined);
+          const synced = [];
+          for (const b of list) {
+            try {
+              synced.push(await syncChannelBenchmark(store, b.id));
+            } catch {
+              synced.push(b);
+            }
+          }
+          data = { benchmarks: synced };
+        }
       } else {
         return fail(-32601, `Unknown MCP tool: ${name}`);
       }

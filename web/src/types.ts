@@ -349,6 +349,73 @@ export interface ChannelAnalyticsGroup {
   platforms: ChannelPlatformAnalytics[];
 }
 
+export type AnalyticsRange = "7d" | "30d" | "90d" | "all";
+export type AnalyticsGranularity = "daily" | "weekly" | "monthly";
+
+export interface AnalyticsTimeBucket {
+  key: string;
+  label: string;
+  startDate: string;
+  endDate: string;
+  viewsGained: number;
+  followersGained: number;
+  totalViews: number;
+  totalFollowers: number;
+  daysCovered: number;
+}
+
+export interface ChannelPeriodDelta {
+  channelId: string;
+  viewsGained: number;
+  followersGained: number;
+  viewsPerDay: number;
+  viewsPerWeek: number;
+}
+
+export interface AnalyticsTimeSeries {
+  range: AnalyticsRange;
+  granularity: AnalyticsGranularity;
+  startDate?: string;
+  endDate?: string;
+  elapsedDays: number;
+  viewsGained: number;
+  followersGained: number;
+  viewsPerDay: number;
+  viewsPerWeek: number;
+  momentum: "growing" | "steady" | "flat";
+  buckets: AnalyticsTimeBucket[];
+  channelDeltas: Record<string, ChannelPeriodDelta>;
+}
+
+export interface BenchmarkVideoSample {
+  id: string;
+  title: string;
+  url: string;
+  views: number;
+  viewsText?: string;
+  isShort: boolean;
+  hookStyle: string;
+}
+
+export interface ChannelBenchmark {
+  id: string;
+  channelId: string;
+  platform: string;
+  handle: string;
+  displayName: string;
+  channelUrl: string;
+  nicheNote: string;
+  subscribers?: number;
+  totalViews?: number;
+  totalVideos?: number;
+  avgRecentViews?: number;
+  topVideos: BenchmarkVideoSample[];
+  takeaways: string[];
+  lastSyncedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface VideoIntelligenceReport {
   generatedAt: string;
   hasLiveData: boolean;
@@ -394,6 +461,8 @@ export interface VideoIntelligenceReport {
   };
   playbooks?: ChannelPlaybook[];
   learnings?: ChannelLearning[];
+  timeSeries?: AnalyticsTimeSeries;
+  benchmarks?: ChannelBenchmark[];
   markdownBrief: string;
 }
 
@@ -451,6 +520,7 @@ export interface BootstrapPayload {
     history?: ChannelAnalyticsSnapshot[];
     playbooks?: ChannelPlaybook[];
     learnings?: ChannelLearning[];
+    benchmarks?: ChannelBenchmark[];
     intelligence: VideoIntelligenceReport;
   };
 }
