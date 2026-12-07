@@ -19,6 +19,7 @@ const WEBHOOK_EVENT_OPTIONS = [
   { id: "session.expired", label: "Session Expired (Watchdog)" },
   { id: "session.challenge", label: "Session Challenge" },
   { id: "job.published", label: "Post Published" },
+  { id: "comment.received", label: "New Viewer Comment" },
 ] as const;
 
 function isDiscordUrl(url: string): boolean {
@@ -40,6 +41,9 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
     rssAutoSyncEnabled: data.automationSettings?.rssAutoSyncEnabled ?? true,
     rssAutoSyncMinutes: data.automationSettings?.rssAutoSyncMinutes ?? 60,
     rssAutoSyncLastAt: data.automationSettings?.rssAutoSyncLastAt,
+    commentsAutoSyncEnabled: data.automationSettings?.commentsAutoSyncEnabled ?? true,
+    commentsAutoSyncMinutes: data.automationSettings?.commentsAutoSyncMinutes ?? 60,
+    commentsAutoSyncLastAt: data.automationSettings?.commentsAutoSyncLastAt,
   }));
   const [watchdogBusy, setWatchdogBusy] = useState(false);
 
@@ -90,6 +94,8 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
         analyticsAutoSyncHours: settingsDraft.analyticsAutoSyncHours,
         rssAutoSyncEnabled: settingsDraft.rssAutoSyncEnabled,
         rssAutoSyncMinutes: settingsDraft.rssAutoSyncMinutes,
+        commentsAutoSyncEnabled: settingsDraft.commentsAutoSyncEnabled,
+        commentsAutoSyncMinutes: settingsDraft.commentsAutoSyncMinutes,
       });
       await onRefresh();
       onNotify("success", "Saved Watchdog & Sync automation settings.");

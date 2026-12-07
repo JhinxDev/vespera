@@ -135,6 +135,8 @@ function getDiscordEmbedMeta(event: string): { title: string; color: number } {
       return { title: "Post Published Live", color: 0x10b981 };
     case "job.scheduled":
       return { title: "Post Scheduled", color: 0x38bdf8 };
+    case "comment.received":
+      return { title: "New Viewer Comment", color: 0x3b82f6 };
     case "webhook.test":
       return { title: "Vespera Webhook Test", color: 0x7c3aed };
     default:

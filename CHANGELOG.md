@@ -4,6 +4,12 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.6.0 - 2026-12-07
+
+- **Notification Center Popover**: add header bell button with unread badge and native `[popover="auto"]` dropdown (tethered via CSS Anchor Positioning with `@supports` fixed fallback) showing newly synced viewer comments, session/job alerts, 1-click mark-read, and direct jump into the Comments Inbox.
+- **Unified Comments Inbox (`/comments`)**: add persistent SQLite `channel_comments` storage, periodic comment auto-sync (`commentsAutoSyncEnabled`, `commentsAutoSyncMinutes`), webhook notifications (`comment.received`), and multi-platform collector (`syncChannelComments`) supporting YouTube Studio, TikTok Studio, and Reddit JSON.
+- **Live Direct Actions**: reply directly to viewer comments, toggle Like on YouTube/TikTok comments, and toggle Creator Heart on YouTube comments right from Vespera (`/api/comments/:id/reply`, `/api/comments/:id/react`, and MCP tools `vespera_list_comments`, `vespera_sync_comments`, `vespera_reply_comment`, `vespera_react_comment`).
+
 ## 1.5.0 - 2026-12-06
 
 - **Clean Concise Analytics UI**: reorganize Analytics into 3 focused tabs (`Overview`, `Niche Benchmarks`, `Playbook & Learnings`), replace walls of text with a scannable 4-card KPI strip, 3-item Channel Pulse card, collapsible native `<details>` platform and learning accordions, conditional Retention columns, and top-8 content pagination.

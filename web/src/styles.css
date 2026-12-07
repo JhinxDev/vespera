@@ -287,3 +287,34 @@
       display 180ms allow-discrete;
   }
 }
+
+.vsp-notif-trigger {
+  anchor-name: --vsp-notif-bell;
+}
+
+.vsp-notif-popover {
+  inline-size: min(25rem, calc(100vw - 1.5rem));
+  max-block-size: min(34rem, 80vh);
+  overflow: auto;
+  color: var(--text-primary);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+}
+
+@supports (position-area: block-end) {
+  .vsp-notif-popover {
+    inset: auto;
+    margin: 0;
+    margin-block-start: 0.5rem;
+    position-anchor: --vsp-notif-bell;
+    position-area: block-end span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+
+@supports not (position-area: block-end) {
+  .vsp-notif-popover {
+    position: fixed;
+    inset: 4.25rem 1rem auto auto;
+    margin: 0;
+  }
+}

@@ -13,6 +13,11 @@ import { normalizeYouTubeBenchmarkHandle, syncChannelBenchmark } from "./analyti
 import { collectChannelAnalytics } from "./analytics/collector.js";
 import { buildVideoIntelligence } from "./analytics/intelligence.js";
 import { dispatchWebhookEvent, sendTestWebhook, syncRssFeed } from "./automations/engine.js";
+import {
+  reactToChannelComment,
+  replyToChannelComment,
+  syncChannelComments,
+} from "./comments/collector.js";
 import type { RuntimeConfig } from "./config.js";
 import type { VesperaStore } from "./db.js";
 import {
@@ -389,6 +394,16 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         store.updateAutomationSettings({ analyticsAutoSyncLastAt: new Date().toISOString() });
       }
     }
+
+    // 4. Scheduled comments inbox auto-sync
+    if (settings.commentsAutoSyncEnabled) {
+      const enabledCount = store.listChannels().reduce((acc, c) => acc + c.connections.filter(x => x.enabled).length, 0);
+      const lastCommentsMs = settings.commentsAutoSyncLastAt ? Date.parse(settings.commentsAutoSyncLastAt) : 0;
+      if (enabledCount > 0 && nowMs - lastCommentsMs >= settings.commentsAutoSyncMinutes * 60_000) {
+        await syncChannelComments(store, {}).catch(() => {});
+        store.updateAutomationSettings({ commentsAutoSyncLastAt: new Date().toISOString() });
+      }
+    }
   }
 
   scheduler.setIdleMaintenance?.(runIdleMaintenance);
@@ -547,6 +562,10 @@ export function createVesperaServer(deps: ServerDependencies): Server {
             learnings: store.listChannelLearnings(),
             benchmarks: store.listChannelBenchmarks(),
             intelligence: buildVideoIntelligence(store),
+          },
+          comments: {
+            items: store.listChannelComments({ limit: 80 }),
+            summary: store.commentSummary(),
           },
         });
         return;
@@ -1411,6 +1430,113 @@ export function createVesperaServer(deps: ServerDependencies): Server {
       if (benchDelMatch && method === "DELETE") {
         const deleted = store.deleteChannelBenchmark(benchDelMatch[1]);
         sendJson(res, deleted ? 200 : 404, { ok: deleted });
+        return;
+      }
+
+      // ---------------- Comments Inbox & Notification Center ----------------
+
+      if (pathname === "/api/comments" && method === "GET") {
+        const channelId = url.searchParams.get("channelId") ?? undefined;
+        const platform = url.searchParams.get("platform") ?? undefined;
+        const unreadOnly = url.searchParams.get("unreadOnly") === "true";
+        const needsReplyOnly = url.searchParams.get("needsReplyOnly") === "true";
+        const rawLimit = Number(url.searchParams.get("limit"));
+        const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 100;
+        sendJson(res, 200, {
+          ok: true,
+          comments: store.listChannelComments({ channelId, platform, unreadOnly, needsReplyOnly, limit }),
+          summary: store.commentSummary(channelId),
+        });
+        return;
+      }
+
+      if (pathname === "/api/comments/sync" && method === "POST") {
+        const body = await readBodyJson<{ channelId?: string; platform?: string; headless?: boolean }>(req).catch(
+          () => ({} as { channelId?: string; platform?: string; headless?: boolean }),
+        );
+        assertNoLiveBrowserCollision(body.channelId);
+        const resSync = await syncChannelComments(store, {
+          channelId: body.channelId,
+          platform: body.platform,
+          headless: body.headless,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          ...resSync,
+          comments: store.listChannelComments({ channelId: body.channelId, limit: 100 }),
+          summary: store.commentSummary(),
+        });
+        return;
+      }
+
+      if (pathname === "/api/comments/mark-all-read" && method === "POST") {
+        const body = await readBodyJson<{ channelId?: string }>(req).catch(() => ({} as { channelId?: string }));
+        const updated = store.markAllCommentsRead(body.channelId);
+        sendJson(res, 200, {
+          ok: true,
+          updated,
+          summary: store.commentSummary(),
+        });
+        return;
+      }
+
+      const commentReadMatch = /^\/api\/comments\/([a-zA-Z0-9_-]+)\/read$/.exec(pathname);
+      if (commentReadMatch && method === "POST") {
+        const body = await readBodyJson<{ isRead?: boolean }>(req).catch(() => ({} as { isRead?: boolean }));
+        const comment = store.markCommentRead(commentReadMatch[1], body.isRead !== false);
+        if (!comment) {
+          sendJson(res, 404, { ok: false, error: `Unknown comment '${commentReadMatch[1]}'.` });
+          return;
+        }
+        sendJson(res, 200, { ok: true, comment, summary: store.commentSummary() });
+        return;
+      }
+
+      const commentDismissMatch = /^\/api\/comments\/([a-zA-Z0-9_-]+)\/dismiss$/.exec(pathname);
+      if (commentDismissMatch && method === "POST") {
+        const dismissed = store.dismissComment(commentDismissMatch[1]);
+        if (!dismissed) {
+          sendJson(res, 404, { ok: false, error: `Unknown comment '${commentDismissMatch[1]}'.` });
+          return;
+        }
+        sendJson(res, 200, { ok: true, summary: store.commentSummary() });
+        return;
+      }
+
+      const commentReplyMatch = /^\/api\/comments\/([a-zA-Z0-9_-]+)\/reply$/.exec(pathname);
+      if (commentReplyMatch && method === "POST") {
+        const existing = store.getChannelComment(commentReplyMatch[1]);
+        if (!existing) {
+          sendJson(res, 404, { ok: false, error: `Unknown comment '${commentReplyMatch[1]}'.` });
+          return;
+        }
+        const body = await readBodyJson<{ text?: string }>(req);
+        const text = String(body.text ?? "").trim();
+        if (!text) {
+          sendJson(res, 400, { ok: false, error: "Reply text is required." });
+          return;
+        }
+        assertNoLiveBrowserCollision(existing.channelId);
+        const comment = await replyToChannelComment(store, existing.id, text);
+        sendJson(res, 200, { ok: true, comment, summary: store.commentSummary() });
+        return;
+      }
+
+      const commentReactMatch = /^\/api\/comments\/([a-zA-Z0-9_-]+)\/react$/.exec(pathname);
+      if (commentReactMatch && method === "POST") {
+        const existing = store.getChannelComment(commentReactMatch[1]);
+        if (!existing) {
+          sendJson(res, 404, { ok: false, error: `Unknown comment '${commentReactMatch[1]}'.` });
+          return;
+        }
+        const body = await readBodyJson<{ action?: string }>(req);
+        if (body.action !== "like" && body.action !== "heart") {
+          sendJson(res, 400, { ok: false, error: "action must be 'like' or 'heart'." });
+          return;
+        }
+        assertNoLiveBrowserCollision(existing.channelId);
+        const comment = await reactToChannelComment(store, existing.id, body.action);
+        sendJson(res, 200, { ok: true, comment, summary: store.commentSummary() });
         return;
       }
 
