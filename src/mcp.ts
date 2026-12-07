@@ -2,6 +2,11 @@ import { createInterface } from "node:readline";
 import { normalizeYouTubeBenchmarkHandle, syncChannelBenchmark } from "./analytics/benchmarks.js";
 import { collectChannelAnalytics } from "./analytics/collector.js";
 import { buildVideoIntelligence } from "./analytics/intelligence.js";
+import {
+  reactToChannelComment,
+  replyToChannelComment,
+  syncChannelComments,
+} from "./comments/collector.js";
 import type { VesperaStore } from "./db.js";
 import type {
   JobStatus,
@@ -205,6 +210,59 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "vespera_list_comments",
+    description: "List synced viewer comments across channels and videos with unread and reply-needed summary counts.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channelId: { type: "string" },
+        platform: { type: "string" },
+        unreadOnly: { type: "boolean" },
+        needsReplyOnly: { type: "boolean" },
+        limit: { type: "number" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "vespera_sync_comments",
+    description: "Sync latest viewer comments from YouTube Studio, TikTok Studio, and Reddit across active channels.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channelId: { type: "string" },
+        platform: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "vespera_reply_comment",
+    description: "Post a live reply to a synced viewer comment from Vespera.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        commentId: { type: "string" },
+        text: { type: "string" },
+      },
+      required: ["commentId", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "vespera_react_comment",
+    description: "Like or Creator-Heart a synced viewer comment live on the source platform.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        commentId: { type: "string" },
+        action: { type: "string", enum: ["like", "heart"] },
+      },
+      required: ["commentId", "action"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export async function handleMcpRequest(
@@ -360,6 +418,28 @@ export async function handleMcpRequest(
           }
           data = { benchmarks: synced };
         }
+      } else if (name === "vespera_list_comments") {
+        const channelId = args.channelId ? String(args.channelId) : undefined;
+        data = {
+          comments: store.listChannelComments({
+            channelId,
+            platform: args.platform ? String(args.platform) : undefined,
+            unreadOnly: Boolean(args.unreadOnly),
+            needsReplyOnly: Boolean(args.needsReplyOnly),
+            limit: typeof args.limit === "number" ? args.limit : undefined,
+          }),
+          summary: store.commentSummary(channelId),
+        };
+      } else if (name === "vespera_sync_comments") {
+        data = await syncChannelComments(store, {
+          channelId: args.channelId ? String(args.channelId) : undefined,
+          platform: args.platform ? String(args.platform) : undefined,
+        });
+      } else if (name === "vespera_reply_comment") {
+        data = await replyToChannelComment(store, String(args.commentId), String(args.text));
+      } else if (name === "vespera_react_comment") {
+        const action = args.action === "heart" ? "heart" : "like";
+        data = await reactToChannelComment(store, String(args.commentId), action);
       } else {
         return fail(-32601, `Unknown MCP tool: ${name}`);
       }

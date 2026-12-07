@@ -10,6 +10,7 @@ import {
   LayoutGrid,
   Link2,
   Menu,
+  MessageSquare,
   Monitor,
   Moon,
   Pause,
@@ -28,11 +29,13 @@ import { ApiMcpView } from "./components/ApiMcpView";
 import { AutomationsView } from "./components/AutomationsView";
 import { CalendarView } from "./components/CalendarView";
 import { ChannelsView } from "./components/ChannelsView";
+import { CommentsView } from "./components/CommentsView";
 import { ConnectAppView } from "./components/ConnectAppView";
 import { JobInspectorDrawer } from "./components/JobInspectorDrawer";
 import { LiveBrowserModal, type LiveVerifyResult } from "./components/LiveBrowserModal";
 import { NewChannelModal } from "./components/NewChannelModal";
 import { NewPostModal } from "./components/NewPostModal";
+import { NotificationCenter } from "./components/NotificationCenter";
 import { OverviewView } from "./components/OverviewView";
 import { PlatformIcon } from "./components/PlatformIcon";
 import { QueueView } from "./components/QueueView";
@@ -40,7 +43,7 @@ import { ToastStack, type ToastItem, type ToastTone } from "./components/ToastSt
 import { VesperaLogo } from "./components/VesperaLogo";
 import type { BootstrapPayload, LiveBrowserSession, PlatformDefinition, PublishJob } from "./types";
 
-export type NavView = "overview" | "calendar" | "queue" | "analytics" | "channels" | "automations" | "api";
+export type NavView = "overview" | "calendar" | "queue" | "analytics" | "comments" | "channels" | "automations" | "api";
 
 interface NavItem {
   id: NavView;
@@ -55,6 +58,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: "calendar", path: "/calendar", label: "Calendar", section: "MAIN MENU", icon: Calendar },
   { id: "queue", path: "/queue", label: "Queue", section: "MAIN MENU", icon: Layers },
   { id: "analytics", path: "/analytics", label: "Analytics", section: "MAIN MENU", icon: BarChart3 },
+  { id: "comments", path: "/comments", label: "Comments", section: "MAIN MENU", icon: MessageSquare },
   { id: "channels", path: "/channels", label: "Channels & Connect", section: "CHANNELS", icon: Link2 },
   { id: "automations", path: "/automations", label: "Automations", section: "SYSTEM", icon: Workflow },
   { id: "api", path: "/api-mcp", label: "API & MCP", section: "SYSTEM", icon: Key },
@@ -113,6 +117,7 @@ export function App() {
   const [newPostOpen, setNewPostOpen] = useState(false);
   const [newPostDate, setNewPostDate] = useState<string | undefined>(undefined);
   const [newChannelOpen, setNewChannelOpen] = useState(false);
+  const [focusedCommentId, setFocusedCommentId] = useState<string | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState("");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -313,6 +318,7 @@ export function App() {
     () => attentionJobs.filter(j => j.status === "failed").length,
     [attentionJobs],
   );
+  const unreadCommentsCount = data?.comments?.summary?.unreadCount ?? 0;
 
   const firstLoginIssue = useMemo(() => {
     const broken = brokenConnections[0];
@@ -509,7 +515,9 @@ export function App() {
                       ? attentionJobs.length
                       : item.id === "channels"
                         ? brokenConnections.length
-                        : 0;
+                        : item.id === "comments"
+                          ? unreadCommentsCount
+                          : 0;
                   return (
                     <button
                       key={item.id}
@@ -530,7 +538,13 @@ export function App() {
                       <Icon className="h-4 w-4 shrink-0" />
                       {!sidebarCollapsed && <span className="truncate flex-1 text-left">{item.label}</span>}
                       {!sidebarCollapsed && badgeCount > 0 && (
-                        <span className="rounded-full bg-rose-500/20 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-rose-400">
+                        <span
+                          className={`rounded-full px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${
+                            item.id === "comments"
+                              ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                              : "bg-rose-500/20 text-rose-400"
+                          }`}
+                        >
                           {badgeCount}
                         </span>
                       )}
@@ -592,7 +606,12 @@ export function App() {
                     }`}
                   >
                     <Icon className="h-4 w-4" />
-                    <span>{item.label}</span>
+                    <span className="flex-1 text-left">{item.label}</span>
+                    {item.id === "comments" && unreadCommentsCount > 0 && (
+                      <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--accent-primary)]">
+                        {unreadCommentsCount}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -694,6 +713,22 @@ export function App() {
             >
               {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
             </button>
+            {data && (
+              <NotificationCenter
+                data={data}
+                attentionJobsCount={attentionJobs.length}
+                brokenConnectionsCount={brokenConnections.length}
+                onNavigateComments={(chId, focusId) => {
+                  if (chId) selectWorkspace(chId);
+                  setFocusedCommentId(focusId ?? null);
+                  navigateView("comments");
+                }}
+                onNavigateQueue={() => navigateView("queue")}
+                onNavigateChannels={() => navigateView("channels")}
+                onNotify={pushToast}
+                onRefresh={() => loadData(false)}
+              />
+            )}
             <button
               type="button"
               onClick={() => void loadData(true)}
@@ -868,6 +903,15 @@ export function App() {
             <AnalyticsView
               data={data}
               activeChannelId={activeChannelId}
+              onSelectChannel={selectWorkspace}
+              onNotify={pushToast}
+              onRefresh={() => loadData(false)}
+            />
+          ) : view === "comments" ? (
+            <CommentsView
+              data={data}
+              activeChannelId={activeChannelId}
+              focusedCommentId={focusedCommentId}
               onSelectChannel={selectWorkspace}
               onNotify={pushToast}
               onRefresh={() => loadData(false)}

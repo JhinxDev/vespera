@@ -95,6 +95,9 @@ export interface AutomationSettings {
   rssAutoSyncEnabled: boolean;
   rssAutoSyncMinutes: number;
   rssAutoSyncLastAt?: string;
+  commentsAutoSyncEnabled: boolean;
+  commentsAutoSyncMinutes: number;
+  commentsAutoSyncLastAt?: string;
 }
 
 export interface ChannelConfig {
@@ -473,6 +476,41 @@ export interface ChannelBenchmark {
   lastSyncedAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ChannelComment {
+  id: string;
+  channelId: string;
+  platform: string;
+  remoteCommentId: string;
+  videoRemoteId: string;
+  videoTitle: string;
+  videoUrl: string;
+  commentUrl: string;
+  authorName: string;
+  authorHandle: string;
+  authorAvatarUrl: string;
+  text: string;
+  publishedLabel: string;
+  publishedAt?: string;
+  likeCount: number;
+  replyCount: number;
+  likedByOwner: boolean;
+  heartedByOwner: boolean;
+  repliedByOwner: boolean;
+  ownerReplyText: string;
+  ownerRepliedAt?: string;
+  isRead: boolean;
+  isDismissed: boolean;
+  firstSeenAt: string;
+  lastSyncedAt: string;
+}
+
+export interface CommentInboxSummary {
+  unreadCount: number;
+  needsReplyCount: number;
+  totalCount: number;
+  lastSyncedAt?: string;
 }
 
 export interface VideoIntelligenceReport {

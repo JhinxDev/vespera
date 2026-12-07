@@ -12,11 +12,13 @@ import type {
   BenchmarkVideoSample,
   ChannelAnalyticsSnapshot,
   ChannelBenchmark,
+  ChannelComment,
   ChannelConfig,
   ChannelConnection,
   ChannelLearning,
   ChannelPlaybook,
   ChannelsFileDocument,
+  CommentInboxSummary,
   ExistingReceipt,
   FollowUpComment,
   GroupConfig,
@@ -441,6 +443,38 @@ export class VesperaStore {
       CREATE INDEX IF NOT EXISTS idx_metrics_channel_views ON analytics_video_metrics(channel_id, views DESC);
       CREATE INDEX IF NOT EXISTS idx_channel_learnings_channel ON channel_learnings(channel_id, status, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_channel_benchmarks_channel ON channel_benchmarks(channel_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS channel_comments (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        remote_comment_id TEXT NOT NULL,
+        video_remote_id TEXT NOT NULL DEFAULT '',
+        video_title TEXT NOT NULL DEFAULT '',
+        video_url TEXT NOT NULL DEFAULT '',
+        comment_url TEXT NOT NULL DEFAULT '',
+        author_name TEXT NOT NULL,
+        author_handle TEXT NOT NULL DEFAULT '',
+        author_avatar_url TEXT NOT NULL DEFAULT '',
+        text TEXT NOT NULL,
+        published_label TEXT NOT NULL DEFAULT '',
+        published_at TEXT,
+        like_count INTEGER NOT NULL DEFAULT 0,
+        reply_count INTEGER NOT NULL DEFAULT 0,
+        liked_by_owner INTEGER NOT NULL DEFAULT 0,
+        hearted_by_owner INTEGER NOT NULL DEFAULT 0,
+        replied_by_owner INTEGER NOT NULL DEFAULT 0,
+        owner_reply_text TEXT NOT NULL DEFAULT '',
+        owner_replied_at TEXT,
+        is_read INTEGER NOT NULL DEFAULT 0,
+        is_dismissed INTEGER NOT NULL DEFAULT 0,
+        first_seen_at TEXT NOT NULL,
+        last_synced_at TEXT NOT NULL,
+        UNIQUE(channel_id, platform, remote_comment_id),
+        FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_channel_comments_inbox ON channel_comments(is_dismissed, is_read, last_synced_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_channel_comments_channel ON channel_comments(channel_id, platform, last_synced_at DESC);
     `);
 
     const jobColumns = this.db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name?: string }>;
@@ -2516,6 +2550,9 @@ export class VesperaStore {
       rssAutoSyncEnabled: readBool("rss_auto_sync_enabled", true),
       rssAutoSyncMinutes: readPositiveInt("rss_auto_sync_minutes", 60, 5, 1440),
       rssAutoSyncLastAt: this.getSetting("rss_auto_sync_last_at"),
+      commentsAutoSyncEnabled: readBool("comments_auto_sync_enabled", true),
+      commentsAutoSyncMinutes: readPositiveInt("comments_auto_sync_minutes", 60, 10, 1440),
+      commentsAutoSyncLastAt: this.getSetting("comments_auto_sync_last_at"),
     };
   }
 
@@ -2550,7 +2587,283 @@ export class VesperaStore {
     if (typeof patch.rssAutoSyncLastAt === "string") {
       this.setSetting("rss_auto_sync_last_at", patch.rssAutoSyncLastAt);
     }
+    if (typeof patch.commentsAutoSyncEnabled === "boolean") {
+      this.setSetting("comments_auto_sync_enabled", patch.commentsAutoSyncEnabled ? "true" : "false");
+    }
+    if (typeof patch.commentsAutoSyncMinutes === "number" && Number.isFinite(patch.commentsAutoSyncMinutes)) {
+      this.setSetting("comments_auto_sync_minutes", String(Math.min(1440, Math.max(10, Math.round(patch.commentsAutoSyncMinutes)))));
+    }
+    if (typeof patch.commentsAutoSyncLastAt === "string") {
+      this.setSetting("comments_auto_sync_last_at", patch.commentsAutoSyncLastAt);
+    }
     return this.getAutomationSettings();
+  }
+
+  // ---------------- Channel Comments Inbox ----------------
+
+  private mapCommentRow(r: Record<string, unknown>): ChannelComment {
+    return {
+      id: String(r.id),
+      channelId: String(r.channel_id),
+      platform: String(r.platform),
+      remoteCommentId: String(r.remote_comment_id),
+      videoRemoteId: String(r.video_remote_id ?? ""),
+      videoTitle: String(r.video_title ?? ""),
+      videoUrl: String(r.video_url ?? ""),
+      commentUrl: String(r.comment_url ?? ""),
+      authorName: String(r.author_name),
+      authorHandle: String(r.author_handle ?? ""),
+      authorAvatarUrl: String(r.author_avatar_url ?? ""),
+      text: String(r.text),
+      publishedLabel: String(r.published_label ?? ""),
+      publishedAt: r.published_at ? String(r.published_at) : undefined,
+      likeCount: Number(r.like_count ?? 0),
+      replyCount: Number(r.reply_count ?? 0),
+      likedByOwner: Number(r.liked_by_owner ?? 0) === 1,
+      heartedByOwner: Number(r.hearted_by_owner ?? 0) === 1,
+      repliedByOwner: Number(r.replied_by_owner ?? 0) === 1,
+      ownerReplyText: String(r.owner_reply_text ?? ""),
+      ownerRepliedAt: r.owner_replied_at ? String(r.owner_replied_at) : undefined,
+      isRead: Number(r.is_read ?? 0) === 1,
+      isDismissed: Number(r.is_dismissed ?? 0) === 1,
+      firstSeenAt: String(r.first_seen_at),
+      lastSyncedAt: String(r.last_synced_at),
+    };
+  }
+
+  getChannelComment(id: string): ChannelComment | undefined {
+    const row = this.db.prepare("SELECT * FROM channel_comments WHERE id = ?").get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapCommentRow(row) : undefined;
+  }
+
+  listChannelComments(filters?: {
+    channelId?: string;
+    platform?: string;
+    unreadOnly?: boolean;
+    needsReplyOnly?: boolean;
+    includeDismissed?: boolean;
+    limit?: number;
+  }): ChannelComment[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (!filters?.includeDismissed) {
+      clauses.push("is_dismissed = 0");
+    }
+    if (filters?.channelId && filters.channelId !== "all") {
+      clauses.push("channel_id = ?");
+      params.push(filters.channelId);
+    }
+    if (filters?.platform && filters.platform !== "all") {
+      clauses.push("platform = ?");
+      params.push(filters.platform);
+    }
+    if (filters?.unreadOnly) {
+      clauses.push("is_read = 0");
+    }
+    if (filters?.needsReplyOnly) {
+      clauses.push("replied_by_owner = 0");
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.min(250, Math.max(1, filters?.limit ?? 100));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM channel_comments ${where} ORDER BY is_read ASC, replied_by_owner ASC, first_seen_at DESC LIMIT ?`,
+      )
+      .all(...params, limit) as Record<string, unknown>[];
+    return rows.map(r => this.mapCommentRow(r));
+  }
+
+  upsertChannelComment(input: {
+    channelId: string;
+    platform: string;
+    remoteCommentId: string;
+    videoRemoteId?: string;
+    videoTitle?: string;
+    videoUrl?: string;
+    commentUrl?: string;
+    authorName: string;
+    authorHandle?: string;
+    authorAvatarUrl?: string;
+    text: string;
+    publishedLabel?: string;
+    publishedAt?: string;
+    likeCount?: number;
+    replyCount?: number;
+    likedByOwner?: boolean;
+    heartedByOwner?: boolean;
+    repliedByOwner?: boolean;
+    ownerReplyText?: string;
+    ownerRepliedAt?: string;
+    syncedAt?: string;
+  }): { comment: ChannelComment; created: boolean } {
+    const platform = input.platform.trim().toLowerCase();
+    const remoteCommentId = input.remoteCommentId.trim();
+    const existingRow = this.db
+      .prepare("SELECT * FROM channel_comments WHERE channel_id = ? AND platform = ? AND remote_comment_id = ?")
+      .get(input.channelId, platform, remoteCommentId) as Record<string, unknown> | undefined;
+    const existing = existingRow ? this.mapCommentRow(existingRow) : undefined;
+    const now = input.syncedAt ?? new Date().toISOString();
+
+    const record: ChannelComment = {
+      id: existing?.id ?? randomUUID(),
+      channelId: input.channelId,
+      platform,
+      remoteCommentId,
+      videoRemoteId: (input.videoRemoteId ?? existing?.videoRemoteId ?? "").trim(),
+      videoTitle: (input.videoTitle || existing?.videoTitle || "").trim(),
+      videoUrl: (input.videoUrl || existing?.videoUrl || "").trim(),
+      commentUrl: (input.commentUrl || existing?.commentUrl || "").trim(),
+      authorName: input.authorName.trim() || existing?.authorName || "Viewer",
+      authorHandle: (input.authorHandle || existing?.authorHandle || "").trim(),
+      authorAvatarUrl: (input.authorAvatarUrl || existing?.authorAvatarUrl || "").trim(),
+      text: input.text.trim(),
+      publishedLabel: (input.publishedLabel || existing?.publishedLabel || "").trim(),
+      publishedAt: input.publishedAt ?? existing?.publishedAt,
+      likeCount: input.likeCount ?? existing?.likeCount ?? 0,
+      replyCount: input.replyCount ?? existing?.replyCount ?? 0,
+      likedByOwner: Boolean(existing?.likedByOwner || input.likedByOwner),
+      heartedByOwner: Boolean(existing?.heartedByOwner || input.heartedByOwner),
+      repliedByOwner: Boolean(existing?.repliedByOwner || input.repliedByOwner),
+      ownerReplyText: existing?.ownerReplyText || input.ownerReplyText || "",
+      ownerRepliedAt: existing?.ownerRepliedAt ?? input.ownerRepliedAt,
+      isRead: existing?.isRead ?? false,
+      isDismissed: existing?.isDismissed ?? false,
+      firstSeenAt: existing?.firstSeenAt ?? now,
+      lastSyncedAt: now,
+    };
+
+    this.db
+      .prepare(`
+        INSERT INTO channel_comments (
+          id, channel_id, platform, remote_comment_id, video_remote_id, video_title, video_url, comment_url,
+          author_name, author_handle, author_avatar_url, text, published_label, published_at,
+          like_count, reply_count, liked_by_owner, hearted_by_owner, replied_by_owner,
+          owner_reply_text, owner_replied_at, is_read, is_dismissed, first_seen_at, last_synced_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(channel_id, platform, remote_comment_id) DO UPDATE SET
+          video_remote_id = CASE WHEN excluded.video_remote_id != '' THEN excluded.video_remote_id ELSE channel_comments.video_remote_id END,
+          video_title = CASE WHEN excluded.video_title != '' THEN excluded.video_title ELSE channel_comments.video_title END,
+          video_url = CASE WHEN excluded.video_url != '' THEN excluded.video_url ELSE channel_comments.video_url END,
+          comment_url = CASE WHEN excluded.comment_url != '' THEN excluded.comment_url ELSE channel_comments.comment_url END,
+          author_name = excluded.author_name,
+          author_handle = CASE WHEN excluded.author_handle != '' THEN excluded.author_handle ELSE channel_comments.author_handle END,
+          author_avatar_url = CASE WHEN excluded.author_avatar_url != '' THEN excluded.author_avatar_url ELSE channel_comments.author_avatar_url END,
+          text = excluded.text,
+          published_label = CASE WHEN excluded.published_label != '' THEN excluded.published_label ELSE channel_comments.published_label END,
+          published_at = COALESCE(excluded.published_at, channel_comments.published_at),
+          like_count = excluded.like_count,
+          reply_count = excluded.reply_count,
+          liked_by_owner = excluded.liked_by_owner,
+          hearted_by_owner = excluded.hearted_by_owner,
+          replied_by_owner = excluded.replied_by_owner,
+          last_synced_at = excluded.last_synced_at
+      `)
+      .run(
+        record.id,
+        record.channelId,
+        record.platform,
+        record.remoteCommentId,
+        record.videoRemoteId,
+        record.videoTitle,
+        record.videoUrl,
+        record.commentUrl,
+        record.authorName,
+        record.authorHandle,
+        record.authorAvatarUrl,
+        record.text,
+        record.publishedLabel,
+        record.publishedAt ?? null,
+        record.likeCount,
+        record.replyCount,
+        record.likedByOwner ? 1 : 0,
+        record.heartedByOwner ? 1 : 0,
+        record.repliedByOwner ? 1 : 0,
+        record.ownerReplyText,
+        record.ownerRepliedAt ?? null,
+        record.isRead ? 1 : 0,
+        record.isDismissed ? 1 : 0,
+        record.firstSeenAt,
+        record.lastSyncedAt,
+      );
+
+    return { comment: record, created: !existing };
+  }
+
+  markCommentRead(id: string, isRead = true): ChannelComment | undefined {
+    const existing = this.getChannelComment(id);
+    if (!existing) return undefined;
+    this.db.prepare("UPDATE channel_comments SET is_read = ? WHERE id = ?").run(isRead ? 1 : 0, id);
+    return { ...existing, isRead };
+  }
+
+  markAllCommentsRead(channelId?: string): number {
+    const res = channelId && channelId !== "all"
+      ? this.db.prepare("UPDATE channel_comments SET is_read = 1 WHERE is_dismissed = 0 AND is_read = 0 AND channel_id = ?").run(channelId)
+      : this.db.prepare("UPDATE channel_comments SET is_read = 1 WHERE is_dismissed = 0 AND is_read = 0").run();
+    return Number(res.changes ?? 0);
+  }
+
+  dismissComment(id: string): boolean {
+    return Number(this.db.prepare("UPDATE channel_comments SET is_dismissed = 1, is_read = 1 WHERE id = ?").run(id).changes ?? 0) > 0;
+  }
+
+  recordCommentReaction(
+    id: string,
+    patch: { likedByOwner?: boolean; heartedByOwner?: boolean; likeCount?: number },
+  ): ChannelComment | undefined {
+    const existing = this.getChannelComment(id);
+    if (!existing) return undefined;
+    const likedByOwner = patch.likedByOwner !== undefined ? patch.likedByOwner : existing.likedByOwner;
+    const heartedByOwner = patch.heartedByOwner !== undefined ? patch.heartedByOwner : existing.heartedByOwner;
+    const likeCount = patch.likeCount !== undefined ? patch.likeCount : existing.likeCount;
+    this.db
+      .prepare("UPDATE channel_comments SET liked_by_owner = ?, hearted_by_owner = ?, like_count = ?, is_read = 1 WHERE id = ?")
+      .run(likedByOwner ? 1 : 0, heartedByOwner ? 1 : 0, likeCount, id);
+    return { ...existing, likedByOwner, heartedByOwner, likeCount, isRead: true };
+  }
+
+  recordCommentReply(id: string, replyText: string): ChannelComment | undefined {
+    const existing = this.getChannelComment(id);
+    if (!existing) return undefined;
+    const now = new Date().toISOString();
+    const cleanReply = replyText.trim();
+    this.db
+      .prepare(
+        "UPDATE channel_comments SET replied_by_owner = 1, owner_reply_text = ?, owner_replied_at = ?, reply_count = reply_count + 1, is_read = 1 WHERE id = ?",
+      )
+      .run(cleanReply, now, id);
+    return {
+      ...existing,
+      repliedByOwner: true,
+      ownerReplyText: cleanReply,
+      ownerRepliedAt: now,
+      replyCount: existing.replyCount + 1,
+      isRead: true,
+    };
+  }
+
+  commentSummary(channelId?: string): CommentInboxSummary {
+    const scoped = channelId && channelId !== "all";
+    const where = scoped ? "WHERE is_dismissed = 0 AND channel_id = ?" : "WHERE is_dismissed = 0";
+    const row = (scoped
+      ? this.db
+          .prepare(
+            `SELECT COUNT(*) AS totalCount, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unreadCount, SUM(CASE WHEN replied_by_owner = 0 THEN 1 ELSE 0 END) AS needsReplyCount, MAX(last_synced_at) AS lastSyncedAt FROM channel_comments ${where}`,
+          )
+          .get(channelId)
+      : this.db
+          .prepare(
+            `SELECT COUNT(*) AS totalCount, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unreadCount, SUM(CASE WHEN replied_by_owner = 0 THEN 1 ELSE 0 END) AS needsReplyCount, MAX(last_synced_at) AS lastSyncedAt FROM channel_comments ${where}`,
+          )
+          .get()) as Record<string, unknown>;
+    return {
+      totalCount: Number(row?.totalCount ?? 0),
+      unreadCount: Number(row?.unreadCount ?? 0),
+      needsReplyCount: Number(row?.needsReplyCount ?? 0),
+      lastSyncedAt: row?.lastSyncedAt ? String(row.lastSyncedAt) : this.getSetting("comments_auto_sync_last_at"),
+    };
   }
 
   statusSummary(): {

@@ -1,0 +1,570 @@
+import {
+  Check,
+  CheckCheck,
+  ExternalLink,
+  Heart,
+  MessageSquare,
+  RefreshCw,
+  Reply,
+  Send,
+  ThumbsUp,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api } from "../api";
+import type { BootstrapPayload, ChannelComment, PlatformDefinition } from "../types";
+import { PlatformIcon } from "./PlatformIcon";
+import { PlatformBadge } from "./PlatformPill";
+import type { NotifyFn } from "./ToastStack";
+
+interface Props {
+  data: BootstrapPayload;
+  activeChannelId: string;
+  focusedCommentId?: string | null;
+  onSelectChannel: (channelId: string) => void;
+  onNotify: NotifyFn;
+  onRefresh: () => Promise<void>;
+}
+
+type StatusFilter = "needs_reply" | "unread" | "replied" | "all";
+
+function canCommentReply(platform: string): boolean {
+  const p = platform.toLowerCase();
+  return p === "youtube" || p === "tiktok" || p === "reddit";
+}
+
+function canCommentLike(platform: string): boolean {
+  const p = platform.toLowerCase();
+  return p === "youtube" || p === "tiktok";
+}
+
+function canCommentHeart(platform: string): boolean {
+  return platform.toLowerCase() === "youtube";
+}
+
+function formatSyncTime(iso?: string): string {
+  if (!iso) return "Never";
+  const ms = Date.now() - Date.parse(iso);
+  if (!Number.isFinite(ms) || ms < 0) return iso.slice(0, 10);
+  const mins = Math.round(ms / 60_000);
+  if (mins < 2) return "just now";
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 48) return `${hrs}h ago`;
+  return iso.slice(0, 10);
+}
+
+export function CommentsView({
+  data,
+  activeChannelId,
+  focusedCommentId,
+  onSelectChannel,
+  onNotify,
+  onRefresh,
+}: Props) {
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("needs_reply");
+  const [platformFilter, setPlatformFilter] = useState<string>("all");
+  const [syncing, setSyncing] = useState(false);
+  const [reactingKey, setReactingKey] = useState<string | null>(null);
+  const [replyOpenId, setReplyOpenId] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState("");
+  const [sendingReply, setSendingReply] = useState(false);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    if (!focusedCommentId) return;
+    const item = (data.comments?.items ?? []).find(c => c.id === focusedCommentId);
+    if (item) {
+      if (item.repliedByOwner && statusFilter === "needs_reply") {
+        setStatusFilter("all");
+      }
+      if (canCommentReply(item.platform)) {
+        setReplyOpenId(item.id);
+      }
+    }
+  }, [focusedCommentId, data.comments?.items, statusFilter]);
+
+  const allItems = data.comments?.items ?? [];
+  const summary = data.comments?.summary ?? { unreadCount: 0, needsReplyCount: 0, totalCount: 0 };
+
+  const platformById = useMemo(() => {
+    const map = new Map<string, PlatformDefinition>();
+    for (const p of data.platforms) map.set(p.id, p);
+    return map;
+  }, [data.platforms]);
+
+  const availablePlatforms = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of allItems) {
+      if (activeChannelId === "all" || c.channelId === activeChannelId) {
+        set.add(c.platform);
+      }
+    }
+    return Array.from(set);
+  }, [allItems, activeChannelId]);
+
+  const visibleComments = useMemo<ChannelComment[]>(() => {
+    return allItems.filter(c => {
+      if (activeChannelId !== "all" && c.channelId !== activeChannelId) return false;
+      if (platformFilter !== "all" && c.platform !== platformFilter) return false;
+      if (statusFilter === "needs_reply") return !c.repliedByOwner;
+      if (statusFilter === "unread") return !c.isRead;
+      if (statusFilter === "replied") return c.repliedByOwner;
+      return true;
+    });
+  }, [allItems, activeChannelId, platformFilter, statusFilter]);
+
+  const tabOptions = useMemo(
+    () => [
+      { id: "all", label: "All Channels" },
+      ...data.channels.map(ch => ({ id: ch.id, label: ch.name })),
+    ],
+    [data.channels],
+  );
+
+  function handleTabKeyDown(idx: number, e: React.KeyboardEvent<HTMLButtonElement>) {
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabOptions.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabOptions.length) % tabOptions.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = tabOptions.length - 1;
+    if (nextIdx === null) return;
+    e.preventDefault();
+    onSelectChannel(tabOptions[nextIdx].id);
+    setPlatformFilter("all");
+    const btn = tabRefs.current[nextIdx];
+    btn?.focus();
+    btn?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+
+  async function handleSyncComments() {
+    setSyncing(true);
+    try {
+      const res = await api.post<{
+        ok: boolean;
+        synced: number;
+        newComments: number;
+        errors?: string[];
+      }>("/api/comments/sync", {
+        channelId: activeChannelId === "all" ? undefined : activeChannelId,
+        platform: platformFilter === "all" ? undefined : platformFilter,
+      });
+      await onRefresh();
+      const errNote = res.errors && res.errors.length > 0 ? ` (${res.errors.length} note: ${res.errors[0]})` : "";
+      onNotify(
+        "success",
+        `Synced ${res.synced} comment(s)${res.newComments > 0 ? `, ${res.newComments} new` : ""}${errNote}.`,
+      );
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function handleMarkAllRead() {
+    try {
+      await api.post("/api/comments/mark-all-read", {
+        channelId: activeChannelId === "all" ? undefined : activeChannelId,
+      });
+      await onRefresh();
+      onNotify("success", "Marked comments as read.");
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleToggleRead(c: ChannelComment) {
+    try {
+      await api.post(`/api/comments/${encodeURIComponent(c.id)}/read`, { isRead: !c.isRead });
+      await onRefresh();
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleDismiss(c: ChannelComment) {
+    try {
+      await api.post(`/api/comments/${encodeURIComponent(c.id)}/dismiss`, {});
+      await onRefresh();
+      onNotify("success", "Dismissed comment from inbox.");
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleReact(c: ChannelComment, action: "like" | "heart") {
+    const key = `${c.id}:${action}`;
+    setReactingKey(key);
+    try {
+      await api.post(`/api/comments/${encodeURIComponent(c.id)}/react`, { action });
+      await onRefresh();
+      onNotify("success", action === "heart" ? "Updated Creator Heart on YouTube." : `Updated Like on ${c.platform}.`);
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setReactingKey(null);
+    }
+  }
+
+  async function handlePostReply(e: React.FormEvent, c: ChannelComment) {
+    e.preventDefault();
+    if (!replyDraft.trim()) return;
+    setSendingReply(true);
+    try {
+      await api.post(`/api/comments/${encodeURIComponent(c.id)}/reply`, {
+        text: replyDraft.trim(),
+      });
+      setReplyDraft("");
+      setReplyOpenId(null);
+      await onRefresh();
+      onNotify("success", `Reply posted live to ${platformById.get(c.platform)?.name ?? c.platform}.`);
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setSendingReply(false);
+    }
+  }
+
+  return (
+    <div className="space-y-5">
+      {/* Top Bar: Single-row Channel Tabs + Inbox Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-2">
+        <div role="tablist" aria-label="Filter comments by channel" className="vsp-tablist">
+          {tabOptions.map((tab, idx) => {
+            const selected = activeChannelId === tab.id;
+            return (
+              <button
+                key={tab.id}
+                ref={el => {
+                  tabRefs.current[idx] = el;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                tabIndex={selected ? 0 : -1}
+                onClick={e => {
+                  onSelectChannel(tab.id);
+                  setPlatformFilter("all");
+                  e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+                }}
+                onKeyDown={e => handleTabKeyDown(idx, e)}
+                className="vsp-tab"
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {summary.unreadCount > 0 && (
+            <button
+              type="button"
+              onClick={() => void handleMarkAllRead()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-hover)]"
+            >
+              <CheckCheck className="h-3.5 w-3.5" />
+              Mark All Read
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={syncing}
+            onClick={() => void handleSyncComments()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
+            {syncing ? "Syncing..." : "Sync Comments"}
+          </button>
+        </div>
+      </div>
+
+      {/* Filter Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label="Filter comments by status"
+            className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5"
+          >
+            {(
+              [
+                { id: "needs_reply", label: `Needs Reply (${allItems.filter(c => (activeChannelId === "all" || c.channelId === activeChannelId) && !c.repliedByOwner).length})` },
+                { id: "unread", label: `Unread (${allItems.filter(c => (activeChannelId === "all" || c.channelId === activeChannelId) && !c.isRead).length})` },
+                { id: "replied", label: "Replied" },
+                { id: "all", label: "All" },
+              ] as const
+            ).map(opt => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setStatusFilter(opt.id)}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
+                  statusFilter === opt.id
+                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {availablePlatforms.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setPlatformFilter("all")}
+                className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                  platformFilter === "all"
+                    ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold"
+                    : "bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                All Platforms
+              </button>
+              {availablePlatforms.map(pid => (
+                <button
+                  key={pid}
+                  type="button"
+                  onClick={() => setPlatformFilter(pid)}
+                  className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                    platformFilter === pid
+                      ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold"
+                      : "bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {platformById.get(pid)?.name ?? pid}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+          Last synced {formatSyncTime(summary.lastSyncedAt)}
+        </span>
+      </div>
+
+      {/* Comments Feed */}
+      {visibleComments.length === 0 ? (
+        <div className="vsp-card px-5 py-12 text-center text-xs text-[var(--text-muted)]">
+          <MessageSquare className="mx-auto mb-2 h-6 w-6 opacity-40" />
+          <div className="font-medium text-[var(--text-secondary)]">
+            {statusFilter === "needs_reply"
+              ? "No unanswered comments in this view."
+              : "No comments match this filter."}
+          </div>
+          <p className="mt-1">Click <span className="font-semibold text-[var(--text-primary)]">Sync Comments</span> to check YouTube Studio, TikTok Studio, and Reddit.</p>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {visibleComments.map(c => {
+            const chName = data.channels.find(ch => ch.id === c.channelId)?.name ?? c.channelId;
+            const pDef = platformById.get(c.platform);
+            const isReplying = replyOpenId === c.id;
+            const likeCapable = canCommentLike(c.platform);
+            const heartCapable = canCommentHeart(c.platform);
+            const replyCapable = canCommentReply(c.platform);
+
+            return (
+              <article
+                key={c.id}
+                className={`vsp-card space-y-3 p-4 ${
+                  focusedCommentId === c.id
+                    ? "border-[var(--accent-primary)]"
+                    : !c.isRead
+                      ? "border-[var(--border-strong)]"
+                      : ""
+                }`}
+              >
+                {/* Header */}
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-3">
+                    {c.authorAvatarUrl ? (
+                      <img
+                        src={c.authorAvatarUrl}
+                        alt=""
+                        className="h-8 w-8 shrink-0 rounded-full border border-[var(--border-subtle)] object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] font-mono-num text-xs font-semibold text-[var(--text-secondary)]">
+                        {c.authorName.replace(/^[@u/]+/, "").slice(0, 1).toUpperCase() || "V"}
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {!c.isRead && (
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--accent-primary)]" title="Unread" />
+                        )}
+                        <span className="truncate text-xs font-semibold text-[var(--text-primary)]">{c.authorName}</span>
+                        <PlatformBadge platformId={c.platform} platform={pDef} size="xs" />
+                        <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--text-secondary)]">
+                          {chName}
+                        </span>
+                        {c.repliedByOwner && (
+                          <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--status-green)]">
+                            Replied
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                        {c.videoTitle && (
+                          <span className="max-w-md truncate text-[var(--text-secondary)]">
+                            On: <strong className="font-medium text-[var(--text-primary)]">{c.videoTitle}</strong>
+                          </span>
+                        )}
+                        {c.publishedLabel && <span className="font-mono-num">· {c.publishedLabel}</span>}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleRead(c)}
+                      title={c.isRead ? "Mark unread" : "Mark read"}
+                      className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      aria-label={c.isRead ? "Mark unread" : "Mark read"}
+                    >
+                      <Check className={`h-3.5 w-3.5 ${c.isRead ? "text-[var(--status-green)]" : ""}`} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDismiss(c)}
+                      title="Dismiss from inbox"
+                      className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-rose)]"
+                      aria-label="Dismiss comment"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Comment Text */}
+                <p className="text-xs leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
+                  {c.text}
+                </p>
+
+                {/* Stored Owner Reply Preview */}
+                {c.repliedByOwner && c.ownerReplyText && (
+                  <div className="vsp-subcard flex items-start gap-2 rounded-lg px-3 py-2 text-xs">
+                    <PlatformIcon platformId={c.platform} platform={pDef} size="sm" />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-mono-num text-[10px] font-semibold uppercase tracking-wider text-[var(--status-green)]">
+                        Your Reply {c.ownerRepliedAt ? `· ${formatSyncTime(c.ownerRepliedAt)}` : ""}
+                      </div>
+                      <p className="mt-0.5 text-[var(--text-secondary)]">{c.ownerReplyText}</p>
+                    </div>
+                  </div>
+                )}
+
+                {/* Actions Row */}
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {likeCapable && (
+                      <button
+                        type="button"
+                        disabled={reactingKey === `${c.id}:like`}
+                        onClick={() => void handleReact(c, "like")}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-mono-num text-[11px] font-medium transition ${
+                          c.likedByOwner
+                            ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <ThumbsUp className="h-3 w-3" />
+                        <span>{c.likedByOwner ? "Liked" : "Like"}{c.likeCount > 0 ? ` (${c.likeCount})` : ""}</span>
+                      </button>
+                    )}
+
+                    {heartCapable && (
+                      <button
+                        type="button"
+                        disabled={reactingKey === `${c.id}:heart`}
+                        onClick={() => void handleReact(c, "heart")}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                          c.heartedByOwner
+                            ? "border-rose-500/45 bg-rose-500/12 text-[var(--status-rose)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--status-rose)]"
+                        }`}
+                      >
+                        <Heart className={`h-3 w-3 ${c.heartedByOwner ? "fill-current" : ""}`} />
+                        <span>{c.heartedByOwner ? "Hearted" : "Heart"}</span>
+                      </button>
+                    )}
+
+                    {replyCapable && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReplyOpenId(isReplying ? null : c.id);
+                          setReplyDraft("");
+                        }}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
+                          isReplying
+                            ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <Reply className="h-3 w-3" />
+                        <span>{c.repliedByOwner ? "Reply Again" : "Reply"}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {(c.commentUrl || c.videoUrl) && (
+                    <a
+                      href={c.commentUrl || c.videoUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-primary)] hover:underline"
+                    >
+                      Open on {pDef?.name ?? c.platform}
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                </div>
+
+                {/* Inline Live Reply Composer */}
+                {isReplying && (
+                  <form onSubmit={e => void handlePostReply(e, c)} className="vsp-subcard space-y-2 rounded-lg p-3 text-xs">
+                    <textarea
+                      rows={2}
+                      required
+                      placeholder={`Write a reply as ${chName}...`}
+                      value={replyDraft}
+                      onChange={e => setReplyDraft(e.target.value)}
+                      className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                    />
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReplyOpenId(null);
+                          setReplyDraft("");
+                        }}
+                        className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={sendingReply || !replyDraft.trim()}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                      >
+                        <Send className="h-3 w-3" />
+                        {sendingReply ? "Posting..." : "Post Reply"}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

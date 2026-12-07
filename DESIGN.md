@@ -1,6 +1,6 @@
 # Vespera Design System (`DESIGN.md`)
 
-Updated: 2026-12-06
+Updated: 2026-12-07
 
 ## 1. Visual Direction & Brand Identity
 
@@ -55,10 +55,10 @@ Updated: 2026-12-06
 ## 4. Bento Architecture & Views
 
 - **Grouped Navigation Rail (`228px` expanded, `74px` collapsed, slide-in drawer below `md`):**
-  - `MAIN MENU`: Overview, Calendar, Queue, Analytics
+  - `MAIN MENU`: Overview, Calendar, Queue, Analytics, Comments
   - `CHANNELS`: Channels & Connect
   - `SYSTEM`: Automations, API & MCP
-  - Top bar includes working `⌘K` / `Ctrl+K` Command Search Modal, workspace scope switcher, theme switch, and refresh control.
+  - Top bar includes working `⌘K` / `Ctrl+K` Command Search Modal, workspace scope switcher, theme switch, Notification Center bell popover (`[popover="auto"]` tethered via CSS anchor positioning with `@supports` fixed fallback), and refresh control.
 - **Overview (Default Home):**
   - Overview includes scoped KPI reach & follower chips, channel-first active platform tiles with live Followers/Views metrics, tightened `Channel Release Readiness` (zero vertical void, accurate queued-episode vs published counts), and `Publishing Overview` 7-day cadence bars (excluding cancelled jobs).
   - Analytics uses a clean 3-tab structure (`Overview`, `Niche Benchmarks`, `Playbook & Learnings`) with channel `tablist` + `7D`/`30D`/`90D`/`All` timeframe filters, Daily/Weekly/Monthly views-pace & gains SVG charts, a 3-item Channel Pulse card, collapsible native `<details>` channel platform & learnings disclosures, Niche Peer outlier benchmark cards with one-click learning promotion, and a container-responsive content table.
