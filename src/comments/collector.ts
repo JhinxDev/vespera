@@ -859,7 +859,8 @@ export async function replyToChannelComment(
               "YouTube Studio did not confirm the reply submission (composer remained open). Please retry or open the comment directly on YouTube.",
             );
           }
-          await page.waitForTimeout(500);
+          // Allow YouTube Studio post-reply attestation calls (att/get, att/esr, ars/grst) to finish before closing.
+          await page.waitForTimeout(4000);
         } finally {
           page.off("response", onResponse);
         }
@@ -987,7 +988,7 @@ export async function reactToChannelComment(
             }
             await page.waitForTimeout(200);
           }
-          await page.waitForTimeout(300);
+          await page.waitForTimeout(1500);
         } finally {
           page.off("response", onActionResp);
         }

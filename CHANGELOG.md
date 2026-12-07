@@ -4,6 +4,10 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.7.1 - 2026-12-07
+
+- **YouTube Studio Post-Submit Attestation Settle Window**: wait `4000ms` after `create_comment_reply` confirmation (and `1500ms` after reaction confirmations) before closing the browser context so YouTube Studio's post-reply attestation calls (`att/get`, `att/esr`, `ars/grst`) complete reliably.
+
 ## 1.7.0 - 2026-12-07
 
 - **YouTube Studio Verified Reply & Reaction Submission**: resolve inner native `<button>` elements ahead of Polymer wrapper elements (`#reply-dialog-id #submit-button button`, `#reply-button button`, `#like-button button`, `#creator-heart-button button`), fall back to keyboard typing when `.fill()` does not bind, and verify the live `create_comment_reply` response or composer dismissal (plus `perform_comment_action` / attribute changes for Like and Heart) before saving local reply state.
