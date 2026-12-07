@@ -267,6 +267,7 @@ async function openVerifiedYouTubeStudio(
 
 async function scrapeYouTubeCommentsFromPage(
   page: Page,
+  channelId: string,
   fallbackVideo?: { id: string; title: string; url?: string },
 ): Promise<ExtractedCommentDraft[]> {
   const rawRows = await page
@@ -293,8 +294,18 @@ async function scrapeYouTubeCommentsFromPage(
       const q = (root: Element, sel: string): Element | null => {
         const direct = root.querySelector(sel);
         if (direct) return direct;
-        const sr = (root as unknown as { shadowRoot?: ShadowRoot | null }).shadowRoot;
-        return sr ? sr.querySelector(sel) : null;
+        const queue: Element[] = [root];
+        while (queue.length > 0) {
+          const cur = queue.shift()!;
+          const sr = (cur as unknown as { shadowRoot?: ShadowRoot | null }).shadowRoot;
+          if (sr) {
+            const hit = sr.querySelector(sel);
+            if (hit) return hit;
+            for (const ch of Array.from(sr.querySelectorAll("*"))) queue.push(ch);
+          }
+          for (const ch of Array.from(cur.children)) queue.push(ch);
+        }
+        return null;
       };
 
       for (const thread of threads.slice(0, 35)) {
@@ -355,7 +366,7 @@ async function scrapeYouTubeCommentsFromPage(
     .catch(() => []);
 
   return rawRows.map(r => ({
-    remoteCommentId: r.lcId || buildStableCommentId(r.videoId || "channel", r.authorName, r.text),
+    remoteCommentId: r.lcId || buildStableCommentId(channelId, r.authorName, r.text),
     videoRemoteId: r.videoId,
     videoTitle: r.videoTitle || fallbackVideo?.title || "YouTube Video",
     videoUrl: r.videoUrl,
@@ -392,7 +403,7 @@ async function syncYouTubeComments(
   await page.locator("ytcp-comment-thread, #empty-state-message, ytcp-comments-section").first().waitFor({ state: "attached", timeout: 10_000 }).catch(() => {});
   await page.waitForTimeout(1600);
 
-  for (const c of await scrapeYouTubeCommentsFromPage(page)) {
+  for (const c of await scrapeYouTubeCommentsFromPage(page, channel.id)) {
     collected.set(c.remoteCommentId, c);
   }
 
@@ -409,8 +420,11 @@ async function syncYouTubeComments(
     }).catch(() => {});
     await page.locator("ytcp-comment-thread, #empty-state-message").first().waitFor({ state: "attached", timeout: 8_000 }).catch(() => {});
     await page.waitForTimeout(1100);
-    for (const c of await scrapeYouTubeCommentsFromPage(page, { id: vid.remoteId, title: vid.title, url: vid.url })) {
-      if (!collected.has(c.remoteCommentId)) collected.set(c.remoteCommentId, c);
+    for (const c of await scrapeYouTubeCommentsFromPage(page, channel.id, { id: vid.remoteId, title: vid.title, url: vid.url })) {
+      const prev = collected.get(c.remoteCommentId);
+      if (!prev || (!prev.videoRemoteId && c.videoRemoteId)) {
+        collected.set(c.remoteCommentId, c);
+      }
     }
   }
 
