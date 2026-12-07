@@ -913,6 +913,7 @@ export function App() {
               activeChannelId={activeChannelId}
               focusedCommentId={focusedCommentId}
               onSelectChannel={selectWorkspace}
+              onOpenAiSettings={() => navigateView("automations")}
               onNotify={pushToast}
               onRefresh={() => loadData(false)}
             />

@@ -1,7 +1,7 @@
-import { Bell, Plus, RefreshCw, Send, ShieldCheck, Trash2 } from "lucide-react";
+import { Bell, Plus, RefreshCw, Send, ShieldCheck, Sparkles, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, formatRelativeTime } from "../api";
-import type { AutomationSettings, BootstrapPayload } from "../types";
+import type { AiProviderKind, AutomationSettings, BootstrapPayload } from "../types";
 import type { NotifyFn } from "./ToastStack";
 
 interface Props {
@@ -47,6 +47,20 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
   }));
   const [watchdogBusy, setWatchdogBusy] = useState(false);
 
+  // AI Reply Assistant settings
+  const [aiProvider, setAiProvider] = useState<AiProviderKind>(
+    data.aiSettings?.provider ?? "gemini",
+  );
+  const [aiModel, setAiModel] = useState(data.aiSettings?.model ?? "gemini-4-neon");
+  const [aiBaseUrl, setAiBaseUrl] = useState(
+    data.aiSettings?.baseUrl ?? "https://generativelanguage.googleapis.com/v1beta",
+  );
+  const [aiCustomInstructions, setAiCustomInstructions] = useState(
+    data.aiSettings?.customInstructions ?? "",
+  );
+  const [aiApiKeyDraft, setAiApiKeyDraft] = useState("");
+  const [aiBusy, setAiBusy] = useState(false);
+
   // Forms
   const [setName, setSetName] = useState("");
   const [setTime, setSetTime] = useState("10:00");
@@ -73,6 +87,68 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
       setSettingsDraft(data.automationSettings);
     }
   }, [data.automationSettings]);
+
+  useEffect(() => {
+    if (data.aiSettings) {
+      setAiProvider(data.aiSettings.provider);
+      setAiModel(data.aiSettings.model);
+      setAiBaseUrl(data.aiSettings.baseUrl);
+      setAiCustomInstructions(data.aiSettings.customInstructions);
+    }
+  }, [data.aiSettings]);
+
+  function handleSelectAiProvider(next: AiProviderKind) {
+    setAiProvider(next);
+    if (next === "gemini") {
+      if (!aiModel || aiModel === "google/gemini-2.5-flash") setAiModel("gemini-4-neon");
+      if (!aiBaseUrl || aiBaseUrl.includes("openrouter.ai")) {
+        setAiBaseUrl("https://generativelanguage.googleapis.com/v1beta");
+      }
+    } else {
+      if (!aiModel || aiModel === "gemini-4-neon") setAiModel("google/gemini-2.5-flash");
+      if (!aiBaseUrl || aiBaseUrl.includes("generativelanguage.googleapis.com")) {
+        setAiBaseUrl("https://openrouter.ai/api/v1");
+      }
+    }
+  }
+
+  async function handleSaveAiSettings(e: React.FormEvent) {
+    e.preventDefault();
+    setAiBusy(true);
+    try {
+      await api.put("/api/ai/settings", {
+        provider: aiProvider,
+        model: aiModel.trim(),
+        baseUrl: aiBaseUrl.trim(),
+        customInstructions: aiCustomInstructions.trim(),
+        ...(aiApiKeyDraft.trim() ? { apiKey: aiApiKeyDraft.trim() } : {}),
+      });
+      setAiApiKeyDraft("");
+      await onRefresh();
+      onNotify("success", "Saved AI Reply Assistant settings.");
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  async function handleClearAiKey() {
+    setAiBusy(true);
+    try {
+      await api.put("/api/ai/settings", {
+        provider: aiProvider,
+        clearApiKey: true,
+      });
+      setAiApiKeyDraft("");
+      await onRefresh();
+      onNotify("info", "Cleared saved API key from Vespera settings.");
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setAiBusy(false);
+    }
+  }
 
   async function runAction(label: string, fn: () => Promise<void>) {
     try {
@@ -277,6 +353,35 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
                   <span className="text-[var(--text-muted)]">min</span>
                 </div>
               </div>
+
+              <div className="vsp-subcard flex flex-wrap items-center justify-between gap-3 p-3.5">
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settingsDraft.commentsAutoSyncEnabled}
+                    onChange={e => setSettingsDraft(s => ({ ...s, commentsAutoSyncEnabled: e.target.checked }))}
+                    className="h-4 w-4 rounded accent-[var(--accent-primary)]"
+                  />
+                  <div>
+                    <div className="font-semibold text-[var(--text-primary)]">Comments Auto-Sync</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      Polls YouTube Studio, TikTok Studio, and Reddit for new viewer comments during idle windows.
+                    </div>
+                  </div>
+                </label>
+                <div className="flex items-center gap-1.5 font-mono-num">
+                  <span className="text-[var(--text-muted)]">Every</span>
+                  <input
+                    type="number"
+                    min={10}
+                    max={1440}
+                    value={settingsDraft.commentsAutoSyncMinutes}
+                    onChange={e => setSettingsDraft(s => ({ ...s, commentsAutoSyncMinutes: Number(e.target.value) || 60 }))}
+                    className="vsp-input w-16 rounded-lg px-2 py-1 text-center text-xs"
+                  />
+                  <span className="text-[var(--text-muted)]">min</span>
+                </div>
+              </div>
             </div>
 
             <div className="flex justify-end">
@@ -307,6 +412,10 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
               <div className="text-[11px] text-[var(--text-muted)]">Last RSS Poll</div>
               <div className="font-mono-num font-semibold">{formatRelativeTime(data.automationSettings?.rssAutoSyncLastAt)}</div>
             </div>
+            <div className="vsp-subcard p-3 space-y-1">
+              <div className="text-[11px] text-[var(--text-muted)]">Last Comments Sync</div>
+              <div className="font-mono-num font-semibold">{formatRelativeTime(data.automationSettings?.commentsAutoSyncLastAt)}</div>
+            </div>
             <div className="vsp-subcard p-3 space-y-1 border-indigo-500/25">
               <div className="text-[11px] font-semibold text-indigo-300">Auto-Retry Policy</div>
               <div className="text-[11px] text-[var(--text-secondary)]">
@@ -314,6 +423,131 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
               </div>
             </div>
           </div>
+
+          <form onSubmit={handleSaveAiSettings} className="vsp-card space-y-4 rounded-xl p-5 lg:col-span-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-[var(--accent-primary)]" />
+                <div>
+                  <h3 className="text-sm font-semibold">AI Reply Assistant</h3>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Powers 1-click editable reply suggestions inside the Comments inbox.
+                  </p>
+                </div>
+              </div>
+              {(() => {
+                const hasKey = data.aiSettings?.hasApiKey ?? false;
+                const src = data.aiSettings?.keySource ?? "none";
+                return (
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 font-mono-num text-[11px] font-semibold ${
+                      hasKey
+                        ? "bg-emerald-500/12 text-[var(--status-green)]"
+                        : "bg-amber-500/12 text-amber-400"
+                    }`}
+                  >
+                    {hasKey
+                      ? `Configured (${src === "settings" ? "Settings" : "Env"})`
+                      : "Needs API Key"}
+                  </span>
+                );
+              })()}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 text-xs md:grid-cols-2">
+              <label className="space-y-1">
+                <span className="block text-[11px] font-medium text-[var(--text-secondary)]">AI Provider</span>
+                <select
+                  value={aiProvider}
+                  onChange={e => handleSelectAiProvider(e.target.value as AiProviderKind)}
+                  className="vsp-input w-full rounded-lg px-3 py-1.5 text-xs"
+                >
+                  <option value="gemini">Google Gemini (generativelanguage.googleapis.com)</option>
+                  <option value="openai_compatible">OpenAI-Compatible (OpenRouter / OpenAI / Custom)</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="block text-[11px] font-medium text-[var(--text-secondary)]">Model ID</span>
+                <input
+                  required
+                  value={aiModel}
+                  onChange={e => setAiModel(e.target.value)}
+                  placeholder={aiProvider === "gemini" ? "gemini-4-neon" : "google/gemini-2.5-flash"}
+                  className="vsp-input w-full rounded-lg px-3 py-1.5 font-mono-num text-xs"
+                />
+              </label>
+
+              {aiProvider === "openai_compatible" && (
+                <label className="space-y-1 md:col-span-2">
+                  <span className="block text-[11px] font-medium text-[var(--text-secondary)]">Base URL</span>
+                  <input
+                    required
+                    value={aiBaseUrl}
+                    onChange={e => setAiBaseUrl(e.target.value)}
+                    placeholder="https://openrouter.ai/api/v1"
+                    className="vsp-input w-full rounded-lg px-3 py-1.5 font-mono-num text-xs"
+                  />
+                </label>
+              )}
+
+              <div className="space-y-1 md:col-span-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                    API Key {data.aiSettings?.keyMasked ? `(Saved: ${data.aiSettings.keyMasked})` : ""}
+                  </span>
+                  {data.aiSettings?.keySource === "settings" && (
+                    <button
+                      type="button"
+                      disabled={aiBusy}
+                      onClick={() => void handleClearAiKey()}
+                      className="text-[11px] font-medium text-[var(--status-rose)] hover:underline disabled:opacity-50"
+                    >
+                      Clear Saved Key
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={aiApiKeyDraft}
+                  onChange={e => setAiApiKeyDraft(e.target.value)}
+                  placeholder={
+                    data.aiSettings?.hasApiKey
+                      ? `Saved (${data.aiSettings.keyMasked ?? "configured"}). Leave blank to keep existing key.`
+                      : aiProvider === "gemini"
+                        ? "Paste Gemini API key..."
+                        : "Paste OpenRouter or OpenAI API key..."
+                  }
+                  className="vsp-input w-full rounded-lg px-3 py-1.5 text-xs"
+                />
+              </div>
+
+              <label className="space-y-1 md:col-span-2">
+                <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                  Custom Reply Voice Instructions (Optional)
+                </span>
+                <textarea
+                  rows={2}
+                  value={aiCustomInstructions}
+                  onChange={e => setAiCustomInstructions(e.target.value)}
+                  placeholder="e.g. Keep answers grounded in practical VRAM/homelab benchmarks, friendly and concise."
+                  className="vsp-input w-full rounded-lg px-3 py-1.5 text-xs"
+                />
+              </label>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={aiBusy}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Save AI Settings
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

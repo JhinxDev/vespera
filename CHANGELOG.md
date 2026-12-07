@@ -4,6 +4,13 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.7.0 - 2026-12-07
+
+- **YouTube Studio Verified Reply & Reaction Submission**: resolve inner native `<button>` elements ahead of Polymer wrapper elements (`#reply-dialog-id #submit-button button`, `#reply-button button`, `#like-button button`, `#creator-heart-button button`), fall back to keyboard typing when `.fill()` does not bind, and verify the live `create_comment_reply` response or composer dismissal (plus `perform_comment_action` / attribute changes for Like and Heart) before saving local reply state.
+- **Comments Inbox Smart Default & Counts**: add live counts to all filter pills (`Needs Reply`, `Unread`, `Replied`, `All`), automatically switch to `All` on refresh or after answering the last pending comment so posted replies remain easy to inspect, and offer a `View N Replied` button from the empty unanswered state.
+- **AI Comment Reply Recommendations**: generate 3 distinct, editable creator reply options (`Direct Answer`, `Short & Casual`, `Follow-up Hook`) with optional steering hints directly inside the `/comments` reply composer (`POST /api/comments/:id/suggest-replies`, MCP `vespera_suggest_comment_replies`).
+- **Flexible AI Provider & Comments Auto-Sync UI**: configure Google Gemini (`gemini-4-neon`, key via `x-goog-api-key` header) or OpenAI-compatible/OpenRouter endpoints (`GET/PUT /api/ai/settings`) alongside the `Comments Auto-Sync` toggle and telemetry in **Automations -> Watchdog & Sync**.
+
 ## 1.6.1 - 2026-12-07
 
 - **YouTube Studio Comment Dedupe & Shadow-DOM Video ID Extraction**: stabilize `remoteCommentId` across channel-wide and per-video YouTube Studio inbox scans so comments are never duplicated without a video link, and search nested Polymer/Shadow DOM elements for video links.

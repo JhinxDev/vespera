@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Page } from "playwright";
+import type { Locator, Page, Response } from "playwright";
 import {
   clearProfileSessionRestore,
   detectAuthOrChallengeSnapshot,
@@ -657,6 +657,34 @@ async function locateYouTubeThreadIndex(page: Page, comment: ChannelComment): Pr
   );
 }
 
+async function resolveInnerActionLocator(scope: Locator, selectors: string[]): Promise<Locator> {
+  for (const selector of selectors) {
+    const loc = scope.locator(selector);
+    const count = await loc.count().catch(() => 0);
+    for (let i = 0; i < count; i++) {
+      const candidate = loc.nth(i);
+      const visible = await candidate.isVisible().catch(() => false);
+      if (visible) return candidate;
+    }
+  }
+  return scope.locator(selectors[selectors.length - 1]).first();
+}
+
+async function hasVisibleErrorToast(page: Page): Promise<string | null> {
+  return page.evaluate(() => {
+    const toasts = Array.from(document.querySelectorAll("tp-yt-paper-toast, ytcp-toast"));
+    for (const t of toasts) {
+      const rect = t.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      const txt = (t.textContent || "").replace(/\s+/g, " ").trim();
+      if (/couldn't|error|failed|try again|unable/i.test(txt)) {
+        return txt;
+      }
+    }
+    return null;
+  }).catch(() => null);
+}
+
 export async function replyToChannelComment(
   store: VesperaStore,
   commentId: string,
@@ -720,16 +748,121 @@ export async function replyToChannelComment(
           throw new Error("Could not find this comment in YouTube Studio inbox (it may have been deleted or filtered).");
         }
         const thread = page.locator("ytcp-comment-thread").nth(idx);
-        const replyBtn = thread.locator('#reply-button button, #reply-button, button:has-text("Reply")').first();
+        const replyBtn = await resolveInnerActionLocator(thread, [
+          "#reply-button button",
+          'button[aria-label="Reply"]',
+          "#reply-button",
+        ]);
         await replyBtn.click({ timeout: 8000 });
-        const input = thread.locator('#contenteditable-root[contenteditable="true"], textarea').first();
+
+        const dialog = thread.locator("#reply-dialog-id, ytcp-commentbox").first();
+        await dialog.waitFor({ state: "visible", timeout: 8000 });
+
+        const input = await resolveInnerActionLocator(thread, [
+          "#reply-dialog-id textarea",
+          '#reply-dialog-id #contenteditable-root[contenteditable="true"]',
+          "textarea",
+          '#contenteditable-root[contenteditable="true"]',
+        ]);
         await input.waitFor({ state: "visible", timeout: 8000 });
         await input.click();
         await input.fill(cleanReply);
-        const submitBtn = thread.locator('#submit-button button, #submit-button').first();
+        await page.waitForTimeout(200);
+
+        const expectedPrefix = cleanReply.slice(0, 20);
+        const boundOk = await input.evaluate((el, prefix) => {
+          const val =
+            el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement
+              ? el.value
+              : (el.textContent ?? "");
+          return val.includes(prefix);
+        }, expectedPrefix).catch(() => false);
+        if (!boundOk) {
+          await input.fill("");
+          await input.click();
+          await page.keyboard.type(cleanReply, { delay: 10 });
+          await page.waitForTimeout(200);
+        }
+
+        const submitBtn = await resolveInnerActionLocator(thread, [
+          "#reply-dialog-id #submit-button button",
+          "#reply-dialog-id button[aria-label='Reply']",
+          "#submit-button button",
+          "#reply-dialog-id #submit-button",
+          "#submit-button",
+        ]);
         await submitBtn.waitFor({ state: "visible", timeout: 5000 });
-        await submitBtn.click();
-        await page.waitForTimeout(1800);
+        const submitState = await submitBtn.evaluate(el => ({
+          disabled: el.hasAttribute("disabled") || (el as HTMLButtonElement).disabled === true,
+          ariaDisabled: el.getAttribute("aria-disabled"),
+        })).catch(() => ({ disabled: false, ariaDisabled: null }));
+        if (submitState.disabled || submitState.ariaDisabled === "true") {
+          throw new Error("YouTube Studio reply submit button remained disabled after entering reply text.");
+        }
+
+        let networkStatus: number | null = null;
+        let networkErrorText: string | null = null;
+        let networkConfirmed = false;
+        const onResponse = async (resp: Response) => {
+          try {
+            const url = resp.url();
+            if (
+              resp.request().method() === "POST" &&
+              (url.includes("create_comment_reply") || url.includes("comment/create_comment"))
+            ) {
+              networkStatus = resp.status();
+              if (networkStatus >= 200 && networkStatus < 300) {
+                const bodyText = await resp.text().catch(() => "");
+                try {
+                  const parsed = JSON.parse(bodyText) as { error?: unknown };
+                  if (parsed && parsed.error) {
+                    networkErrorText =
+                      typeof parsed.error === "string" ? parsed.error : JSON.stringify(parsed.error);
+                    return;
+                  }
+                } catch {
+                  // non-JSON or empty 2xx is fine
+                }
+                networkConfirmed = true;
+              } else {
+                networkErrorText = `HTTP ${networkStatus}`;
+              }
+            }
+          } catch {
+            // ignore listener inspection errors
+          }
+        };
+        page.on("response", onResponse);
+        try {
+          await submitBtn.click({ timeout: 8000 });
+          const deadline = Date.now() + 12_000;
+          let confirmed = false;
+          while (Date.now() < deadline) {
+            if (networkErrorText || (networkStatus !== null && networkStatus >= 400)) {
+              throw new Error(
+                `YouTube Studio rejected the comment reply (${networkErrorText ?? `HTTP ${networkStatus}`}).`,
+              );
+            }
+            const toastErr = await hasVisibleErrorToast(page);
+            if (toastErr) {
+              throw new Error(`YouTube Studio error toast: ${toastErr}`);
+            }
+            const dialogVisible = await dialog.isVisible().catch(() => false);
+            if (networkConfirmed || !dialogVisible) {
+              confirmed = true;
+              break;
+            }
+            await page.waitForTimeout(250);
+          }
+          if (!confirmed) {
+            throw new Error(
+              "YouTube Studio did not confirm the reply submission (composer remained open). Please retry or open the comment directly on YouTube.",
+            );
+          }
+          await page.waitForTimeout(500);
+        } finally {
+          page.off("response", onResponse);
+        }
       } else {
         await page.goto("https://www.tiktok.com/tiktokstudio/comment", { waitUntil: "domcontentloaded", timeout: 35_000 });
         await page.waitForTimeout(2200);
@@ -793,15 +926,75 @@ export async function reactToChannelComment(
           throw new Error("Could not find this comment in YouTube Studio inbox.");
         }
         const thread = page.locator("ytcp-comment-thread").nth(idx);
-        if (action === "like") {
-          const btn = thread.locator("#like-button button, #like-button").first();
+        const btn =
+          action === "like"
+            ? await resolveInnerActionLocator(thread, [
+                "#like-button button",
+                "#like-button ytcp-icon-button",
+                "#like-button",
+              ])
+            : await resolveInnerActionLocator(thread, [
+                "#creator-heart-button button",
+                "ytcp-creator-heart button",
+                "#creator-heart-button",
+              ]);
+
+        const prevState = await btn
+          .evaluate(el => ({
+            ariaPressed: el.getAttribute("aria-pressed"),
+            ariaLabel: el.getAttribute("aria-label"),
+          }))
+          .catch(() => ({ ariaPressed: null, ariaLabel: null }));
+
+        let actionStatus: number | null = null;
+        let actionConfirmed = false;
+        const onActionResp = (resp: Response) => {
+          const url = resp.url();
+          if (
+            resp.request().method() === "POST" &&
+            (url.includes("perform_comment_action") || url.includes("comment_action"))
+          ) {
+            actionStatus = resp.status();
+            if (actionStatus >= 200 && actionStatus < 300) {
+              actionConfirmed = true;
+            }
+          }
+        };
+        page.on("response", onActionResp);
+        try {
           await btn.click({ timeout: 6000 });
-          await page.waitForTimeout(900);
+          const deadline = Date.now() + 6000;
+          while (Date.now() < deadline) {
+            if (actionStatus !== null && actionStatus >= 400) {
+              throw new Error(`YouTube Studio rejected comment ${action} (HTTP ${actionStatus}).`);
+            }
+            const toastErr = await hasVisibleErrorToast(page);
+            if (toastErr) {
+              throw new Error(`YouTube Studio error toast: ${toastErr}`);
+            }
+            const nextState = await btn
+              .evaluate(el => ({
+                ariaPressed: el.getAttribute("aria-pressed"),
+                ariaLabel: el.getAttribute("aria-label"),
+              }))
+              .catch(() => ({ ariaPressed: null, ariaLabel: null }));
+            if (
+              actionConfirmed ||
+              nextState.ariaPressed !== prevState.ariaPressed ||
+              nextState.ariaLabel !== prevState.ariaLabel
+            ) {
+              break;
+            }
+            await page.waitForTimeout(200);
+          }
+          await page.waitForTimeout(300);
+        } finally {
+          page.off("response", onActionResp);
+        }
+
+        if (action === "like") {
           likedByOwner = !comment.likedByOwner;
         } else {
-          const btn = thread.locator("#creator-heart-button button, #creator-heart-button, ytcp-creator-heart button").first();
-          await btn.click({ timeout: 6000 });
-          await page.waitForTimeout(900);
           heartedByOwner = !comment.heartedByOwner;
         }
       } else {

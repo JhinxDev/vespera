@@ -5,6 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import { getBuiltinPlatform, mergePlatformRegistry } from "./platforms/registry.js";
 import type {
   AdapterKind,
+  AiProviderKind,
+  AiReplySettings,
   ApiKeyRecord,
   AuthMethod,
   AutomationPlug,
@@ -63,6 +65,21 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function maskApiKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length < 10) return "****";
+  return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
+}
+
+export interface ResolvedAiConfig {
+  provider: AiProviderKind;
+  model: string;
+  baseUrl: string;
+  customInstructions: string;
+  apiKey: string;
+  keySource: "settings" | "env" | "none";
 }
 
 export interface UpsertChannelInput {
@@ -2864,6 +2881,114 @@ export class VesperaStore {
       needsReplyCount: Number(row?.needsReplyCount ?? 0),
       lastSyncedAt: row?.lastSyncedAt ? String(row.lastSyncedAt) : this.getSetting("comments_auto_sync_last_at"),
     };
+  }
+
+  // ---------------- AI Reply Settings ----------------
+
+  getResolvedAiConfig(): ResolvedAiConfig {
+    const rawProvider = (this.getSetting("ai_provider") || process.env.VESPERA_AI_PROVIDER || "gemini").trim().toLowerCase();
+    const provider: AiProviderKind = rawProvider === "openai_compatible" ? "openai_compatible" : "gemini";
+    const defaultModel = provider === "gemini" ? "gemini-4-neon" : "google/gemini-2.5-flash";
+    const defaultBaseUrl =
+      provider === "openai_compatible"
+        ? "https://openrouter.ai/api/v1"
+        : "https://generativelanguage.googleapis.com/v1beta";
+
+    const model = (this.getSetting("ai_model") || process.env.VESPERA_AI_MODEL || defaultModel).trim() || defaultModel;
+    const rawBaseUrl = (this.getSetting("ai_base_url") || process.env.VESPERA_AI_BASE_URL || defaultBaseUrl).trim();
+    const baseUrl = (rawBaseUrl || defaultBaseUrl).replace(/\/+$/, "");
+    const customInstructions = this.getSetting("ai_custom_instructions") ?? "";
+
+    const storedKey =
+      provider === "gemini"
+        ? (this.getSetting("ai_api_key_gemini") ?? "").trim()
+        : (this.getSetting("ai_api_key_openai") ?? "").trim();
+
+    if (storedKey) {
+      return {
+        provider,
+        model,
+        baseUrl,
+        customInstructions,
+        apiKey: storedKey,
+        keySource: "settings",
+      };
+    }
+
+    const envKey =
+      provider === "gemini"
+        ? (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim()
+        : (process.env.OPENROUTER_API_KEY || process.env.OPENAI_API_KEY || "").trim();
+
+    if (envKey) {
+      return {
+        provider,
+        model,
+        baseUrl,
+        customInstructions,
+        apiKey: envKey,
+        keySource: "env",
+      };
+    }
+
+    return {
+      provider,
+      model,
+      baseUrl,
+      customInstructions,
+      apiKey: "",
+      keySource: "none",
+    };
+  }
+
+  getAiReplySettings(): AiReplySettings {
+    const cfg = this.getResolvedAiConfig();
+    return {
+      provider: cfg.provider,
+      model: cfg.model,
+      baseUrl: cfg.baseUrl,
+      customInstructions: cfg.customInstructions,
+      hasApiKey: Boolean(cfg.apiKey),
+      keySource: cfg.keySource,
+      keyMasked: cfg.apiKey ? maskApiKey(cfg.apiKey) : undefined,
+    };
+  }
+
+  updateAiReplySettings(patch: {
+    provider?: AiProviderKind;
+    model?: string;
+    baseUrl?: string;
+    customInstructions?: string;
+    apiKey?: string;
+    clearApiKey?: boolean;
+  }): AiReplySettings {
+    const current = this.getResolvedAiConfig();
+    const nextProvider: AiProviderKind =
+      patch.provider === "openai_compatible" || patch.provider === "gemini"
+        ? patch.provider
+        : current.provider;
+
+    if (patch.provider === "openai_compatible" || patch.provider === "gemini") {
+      this.setSetting("ai_provider", patch.provider);
+    }
+    if (typeof patch.model === "string") {
+      this.setSetting("ai_model", patch.model.trim());
+    }
+    if (typeof patch.baseUrl === "string") {
+      this.setSetting("ai_base_url", patch.baseUrl.trim().replace(/\/+$/, ""));
+    }
+    if (typeof patch.customInstructions === "string") {
+      this.setSetting("ai_custom_instructions", patch.customInstructions.trim());
+    }
+
+    const keySettingName = nextProvider === "gemini" ? "ai_api_key_gemini" : "ai_api_key_openai";
+    if (patch.clearApiKey) {
+      this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(keySettingName);
+    } else if (typeof patch.apiKey === "string" && patch.apiKey.trim()) {
+      this.setSetting(keySettingName, patch.apiKey.trim());
+    }
+
+    return this.getAiReplySettings();
   }
 
   statusSummary(): {
