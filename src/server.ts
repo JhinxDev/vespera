@@ -13,6 +13,7 @@ import { normalizeYouTubeBenchmarkHandle, syncChannelBenchmark } from "./analyti
 import { collectChannelAnalytics } from "./analytics/collector.js";
 import { buildVideoIntelligence } from "./analytics/intelligence.js";
 import { dispatchWebhookEvent, sendTestWebhook, syncRssFeed } from "./automations/engine.js";
+import { generateCommentReplySuggestions } from "./comments/ai-replies.js";
 import {
   reactToChannelComment,
   replyToChannelComment,
@@ -30,6 +31,7 @@ import {
 import { LiveBrowserManager } from "./live-browser.js";
 import type {
   AdapterKind,
+  AiProviderKind,
   AnalyticsGranularity,
   AnalyticsRange,
   AutomationSettings,
@@ -567,6 +569,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
             items: store.listChannelComments({ limit: 80 }),
             summary: store.commentSummary(),
           },
+          aiSettings: store.getAiReplySettings(),
         });
         return;
       }
@@ -1537,6 +1540,68 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         assertNoLiveBrowserCollision(existing.channelId);
         const comment = await reactToChannelComment(store, existing.id, body.action);
         sendJson(res, 200, { ok: true, comment, summary: store.commentSummary() });
+        return;
+      }
+
+      const commentSuggestMatch = /^\/api\/comments\/([a-zA-Z0-9_-]+)\/suggest-replies$/.exec(pathname);
+      if (commentSuggestMatch && method === "POST") {
+        const existing = store.getChannelComment(commentSuggestMatch[1]);
+        if (!existing) {
+          sendJson(res, 404, { ok: false, error: `Unknown comment '${commentSuggestMatch[1]}'.` });
+          return;
+        }
+        const body = await readBodyJson<{ hint?: string }>(req).catch(() => ({} as { hint?: string }));
+        if (!store.getResolvedAiConfig().apiKey) {
+          sendJson(res, 400, {
+            ok: false,
+            error:
+              "AI reply suggestions need an API key. Add a Gemini or OpenRouter/OpenAI key in Automations -> AI Reply Assistant.",
+          });
+          return;
+        }
+        try {
+          const result = await generateCommentReplySuggestions(store, existing.id, {
+            hint: typeof body.hint === "string" ? body.hint : undefined,
+          });
+          sendJson(res, 200, { ok: true, ...result });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          sendJson(res, 502, { ok: false, error: msg });
+        }
+        return;
+      }
+
+      if (pathname === "/api/ai/settings" && method === "GET") {
+        sendJson(res, 200, { ok: true, aiSettings: store.getAiReplySettings() });
+        return;
+      }
+
+      if (pathname === "/api/ai/settings" && method === "PUT") {
+        const body = await readBodyJson<{
+          provider?: string;
+          model?: string;
+          baseUrl?: string;
+          customInstructions?: string;
+          apiKey?: string;
+          clearApiKey?: boolean;
+        }>(req);
+        if (
+          body.provider !== undefined &&
+          body.provider !== "gemini" &&
+          body.provider !== "openai_compatible"
+        ) {
+          sendJson(res, 400, { ok: false, error: "provider must be 'gemini' or 'openai_compatible'." });
+          return;
+        }
+        const aiSettings = store.updateAiReplySettings({
+          provider: body.provider as AiProviderKind | undefined,
+          model: typeof body.model === "string" ? body.model : undefined,
+          baseUrl: typeof body.baseUrl === "string" ? body.baseUrl : undefined,
+          customInstructions: typeof body.customInstructions === "string" ? body.customInstructions : undefined,
+          apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
+          clearApiKey: body.clearApiKey === true,
+        });
+        sendJson(res, 200, { ok: true, aiSettings });
         return;
       }
 

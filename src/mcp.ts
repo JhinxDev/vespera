@@ -2,6 +2,7 @@ import { createInterface } from "node:readline";
 import { normalizeYouTubeBenchmarkHandle, syncChannelBenchmark } from "./analytics/benchmarks.js";
 import { collectChannelAnalytics } from "./analytics/collector.js";
 import { buildVideoIntelligence } from "./analytics/intelligence.js";
+import { generateCommentReplySuggestions } from "./comments/ai-replies.js";
 import {
   reactToChannelComment,
   replyToChannelComment,
@@ -263,6 +264,19 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "vespera_suggest_comment_replies",
+    description: "Generate 3 editable creator reply suggestions for a synced viewer comment using configured AI provider settings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        commentId: { type: "string" },
+        hint: { type: "string" },
+      },
+      required: ["commentId"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export async function handleMcpRequest(
@@ -440,6 +454,10 @@ export async function handleMcpRequest(
       } else if (name === "vespera_react_comment") {
         const action = args.action === "heart" ? "heart" : "like";
         data = await reactToChannelComment(store, String(args.commentId), action);
+      } else if (name === "vespera_suggest_comment_replies") {
+        data = await generateCommentReplySuggestions(store, String(args.commentId), {
+          hint: args.hint ? String(args.hint) : undefined,
+        });
       } else {
         return fail(-32601, `Unknown MCP tool: ${name}`);
       }

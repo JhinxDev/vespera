@@ -64,6 +64,8 @@ Updated: 2026-12-07
   - Analytics uses a clean 3-tab structure (`Overview`, `Niche Benchmarks`, `Playbook & Learnings`) with channel `tablist` + `7D`/`30D`/`90D`/`All` timeframe filters, Daily/Weekly/Monthly views-pace & gains SVG charts, a 3-item Channel Pulse card, collapsible native `<details>` channel platform & learnings disclosures, Niche Peer outlier benchmark cards with one-click learning promotion, and a container-responsive content table.
 - **Channels & Connect + Dedicated `/connect` App Route:**
   - Quick platform icon bar, `Verify All Workspaces` + Watchdog status chip, auth-method provenance badges (`Live Browser`, `OAuth2`, `Cookie Sync`), verification freshness (`Verified X ago`), wrapped workspace cards (zero horizontal clipping at `1024px`, `1280px`, `1440px`), and a standalone frameless `/connect` web view.
+- **Comments Inbox (`/comments`) & Automations (`/automations`):**
+  - Scoped `Needs Reply`, `Unread`, `Replied`, and `All` filter bar with counts and smart default to `All` when no unanswered comments remain; inline live reply composer with optional angle hint and 3 editable AI Reply Suggestion draft cards; and an `AI Reply Assistant` settings card alongside `Comments Auto-Sync` under `Watchdog & Sync`.
 
 ## 5. Motion, Accessibility & Verification Checklist
 

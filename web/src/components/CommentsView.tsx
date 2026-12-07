@@ -7,12 +7,13 @@ import {
   RefreshCw,
   Reply,
   Send,
+  Sparkles,
   ThumbsUp,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import type { BootstrapPayload, ChannelComment, PlatformDefinition } from "../types";
+import type { BootstrapPayload, ChannelComment, CommentReplySuggestion, PlatformDefinition } from "../types";
 import { PlatformIcon } from "./PlatformIcon";
 import { PlatformBadge } from "./PlatformPill";
 import type { NotifyFn } from "./ToastStack";
@@ -22,6 +23,7 @@ interface Props {
   activeChannelId: string;
   focusedCommentId?: string | null;
   onSelectChannel: (channelId: string) => void;
+  onOpenAiSettings?: () => void;
   onNotify: NotifyFn;
   onRefresh: () => Promise<void>;
 }
@@ -59,16 +61,31 @@ export function CommentsView({
   activeChannelId,
   focusedCommentId,
   onSelectChannel,
+  onOpenAiSettings,
   onNotify,
   onRefresh,
 }: Props) {
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("needs_reply");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(() => {
+    const items = data.comments?.items ?? [];
+    const scopedNeedsReply = items.filter(
+      c => (activeChannelId === "all" || c.channelId === activeChannelId) && !c.repliedByOwner,
+    ).length;
+    const scopedTotal = items.filter(c => activeChannelId === "all" || c.channelId === activeChannelId).length;
+    return scopedNeedsReply === 0 && scopedTotal > 0 ? "all" : "needs_reply";
+  });
+  const [userPickedFilter, setUserPickedFilter] = useState(false);
   const [platformFilter, setPlatformFilter] = useState<string>("all");
   const [syncing, setSyncing] = useState(false);
   const [reactingKey, setReactingKey] = useState<string | null>(null);
   const [replyOpenId, setReplyOpenId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState("");
   const [sendingReply, setSendingReply] = useState(false);
+  const [aiHint, setAiHint] = useState("");
+  const [suggestingId, setSuggestingId] = useState<string | null>(null);
+  const [suggestionsByComment, setSuggestionsByComment] = useState<
+    Record<string, { provider: string; model: string; suggestions: CommentReplySuggestion[] }>
+  >({});
+  const [aiError, setAiError] = useState<string | null>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
@@ -86,6 +103,23 @@ export function CommentsView({
 
   const allItems = data.comments?.items ?? [];
   const summary = data.comments?.summary ?? { unreadCount: 0, needsReplyCount: 0, totalCount: 0 };
+
+  const scopedCounts = useMemo(() => {
+    const scoped = allItems.filter(c => activeChannelId === "all" || c.channelId === activeChannelId);
+    return {
+      total: scoped.length,
+      needsReply: scoped.filter(c => !c.repliedByOwner).length,
+      unread: scoped.filter(c => !c.isRead).length,
+      replied: scoped.filter(c => c.repliedByOwner).length,
+    };
+  }, [allItems, activeChannelId]);
+
+  useEffect(() => {
+    if (userPickedFilter) return;
+    if (scopedCounts.needsReply === 0 && scopedCounts.total > 0 && statusFilter === "needs_reply") {
+      setStatusFilter("all");
+    }
+  }, [userPickedFilter, scopedCounts.needsReply, scopedCounts.total, statusFilter]);
 
   const platformById = useMemo(() => {
     const map = new Map<string, PlatformDefinition>();
@@ -207,6 +241,35 @@ export function CommentsView({
     }
   }
 
+  async function handleSuggestReplies(c: ChannelComment) {
+    setSuggestingId(c.id);
+    setAiError(null);
+    try {
+      const res = await api.post<{
+        ok: boolean;
+        provider: string;
+        model: string;
+        suggestions: CommentReplySuggestion[];
+      }>(`/api/comments/${encodeURIComponent(c.id)}/suggest-replies`, {
+        hint: aiHint.trim() || undefined,
+      });
+      setSuggestionsByComment(prev => ({
+        ...prev,
+        [c.id]: {
+          provider: res.provider,
+          model: res.model,
+          suggestions: res.suggestions,
+        },
+      }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAiError(msg);
+      onNotify("error", msg);
+    } finally {
+      setSuggestingId(null);
+    }
+  }
+
   async function handlePostReply(e: React.FormEvent, c: ChannelComment) {
     e.preventDefault();
     if (!replyDraft.trim()) return;
@@ -217,8 +280,13 @@ export function CommentsView({
       });
       setReplyDraft("");
       setReplyOpenId(null);
+      setAiHint("");
+      setAiError(null);
+      if (statusFilter === "needs_reply" && scopedCounts.needsReply <= 1) {
+        setStatusFilter("all");
+      }
       await onRefresh();
-      onNotify("success", `Reply posted live to ${platformById.get(c.platform)?.name ?? c.platform}.`);
+      onNotify("success", `Reply verified and posted live to ${platformById.get(c.platform)?.name ?? c.platform}.`);
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -290,16 +358,19 @@ export function CommentsView({
           >
             {(
               [
-                { id: "needs_reply", label: `Needs Reply (${allItems.filter(c => (activeChannelId === "all" || c.channelId === activeChannelId) && !c.repliedByOwner).length})` },
-                { id: "unread", label: `Unread (${allItems.filter(c => (activeChannelId === "all" || c.channelId === activeChannelId) && !c.isRead).length})` },
-                { id: "replied", label: "Replied" },
-                { id: "all", label: "All" },
+                { id: "needs_reply", label: `Needs Reply (${scopedCounts.needsReply})` },
+                { id: "unread", label: `Unread (${scopedCounts.unread})` },
+                { id: "replied", label: `Replied (${scopedCounts.replied})` },
+                { id: "all", label: `All (${scopedCounts.total})` },
               ] as const
             ).map(opt => (
               <button
                 key={opt.id}
                 type="button"
-                onClick={() => setStatusFilter(opt.id)}
+                onClick={() => {
+                  setUserPickedFilter(true);
+                  setStatusFilter(opt.id);
+                }}
                 className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
                   statusFilter === opt.id
                     ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold"
@@ -357,6 +428,18 @@ export function CommentsView({
               : "No comments match this filter."}
           </div>
           <p className="mt-1">Click <span className="font-semibold text-[var(--text-primary)]">Sync Comments</span> to check YouTube Studio, TikTok Studio, and Reddit.</p>
+          {statusFilter === "needs_reply" && scopedCounts.replied > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setUserPickedFilter(true);
+                setStatusFilter("replied");
+              }}
+              className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              View {scopedCounts.replied} Replied
+            </button>
+          )}
         </div>
       ) : (
         <div className="space-y-3">
@@ -499,8 +582,11 @@ export function CommentsView({
                       <button
                         type="button"
                         onClick={() => {
-                          setReplyOpenId(isReplying ? null : c.id);
+                          const nextOpen = isReplying ? null : c.id;
+                          setReplyOpenId(nextOpen);
                           setReplyDraft("");
+                          setAiHint("");
+                          setAiError(null);
                         }}
                         className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
                           isReplying
@@ -528,38 +614,118 @@ export function CommentsView({
                 </div>
 
                 {/* Inline Live Reply Composer */}
-                {isReplying && (
-                  <form onSubmit={e => void handlePostReply(e, c)} className="vsp-subcard space-y-2 rounded-lg p-3 text-xs">
-                    <textarea
-                      rows={2}
-                      required
-                      placeholder={`Write a reply as ${chName}...`}
-                      value={replyDraft}
-                      onChange={e => setReplyDraft(e.target.value)}
-                      className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
-                    />
-                    <div className="flex items-center justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setReplyOpenId(null);
-                          setReplyDraft("");
-                        }}
-                        className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={sendingReply || !replyDraft.trim()}
-                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
-                      >
-                        <Send className="h-3 w-3" />
-                        {sendingReply ? "Posting..." : "Post Reply"}
-                      </button>
-                    </div>
-                  </form>
-                )}
+                {isReplying && (() => {
+                  const aiBundle = suggestionsByComment[c.id];
+                  const isSuggesting = suggestingId === c.id;
+                  const hasAiKey = data.aiSettings?.hasApiKey ?? false;
+
+                  return (
+                    <form onSubmit={e => void handlePostReply(e, c)} className="vsp-subcard space-y-2.5 rounded-lg p-3 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={aiHint}
+                          onChange={e => setAiHint(e.target.value)}
+                          placeholder="Optional angle (e.g. recommend Qwen2.5-Coder 32B Q4)..."
+                          className="vsp-input min-w-[200px] flex-1 rounded-lg px-2.5 py-1 text-[11px]"
+                        />
+                        <button
+                          type="button"
+                          disabled={isSuggesting}
+                          onClick={() => void handleSuggestReplies(c)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                        >
+                          <Sparkles className={`h-3 w-3 text-[var(--accent-primary)] ${isSuggesting ? "animate-pulse" : ""}`} />
+                          <span>
+                            {isSuggesting
+                              ? "Drafting..."
+                              : aiBundle
+                                ? "Regenerate"
+                                : "Suggest Reply"}
+                          </span>
+                        </button>
+                      </div>
+
+                      {!hasAiKey && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--text-muted)]">
+                          <span>Configure Gemini or OpenRouter in AI Reply Assistant to enable 1-click drafts.</span>
+                          {onOpenAiSettings && (
+                            <button
+                              type="button"
+                              onClick={onOpenAiSettings}
+                              className="font-semibold text-[var(--accent-primary)] hover:underline"
+                            >
+                              Open Settings
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {aiError && (
+                        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-[var(--status-rose)]">
+                          {aiError}
+                        </div>
+                      )}
+
+                      {aiBundle && aiBundle.suggestions.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                            <span className="font-semibold uppercase tracking-wider">Pick a draft to edit</span>
+                            <span className="font-mono-num">{aiBundle.model}</span>
+                          </div>
+                          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                            {aiBundle.suggestions.map((opt, idx) => (
+                              <button
+                                key={`${opt.label}-${idx}`}
+                                type="button"
+                                onClick={() => setReplyDraft(opt.text)}
+                                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 text-left transition hover:border-[var(--accent-primary)] hover:bg-[var(--bg-hover)]"
+                              >
+                                <div className="mb-1 inline-block rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-primary)]">
+                                  {opt.label}
+                                </div>
+                                <p className="line-clamp-3 text-[11px] leading-snug text-[var(--text-secondary)]">
+                                  {opt.text}
+                                </p>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <textarea
+                        rows={3}
+                        required
+                        placeholder={`Write a reply as ${chName}...`}
+                        value={replyDraft}
+                        onChange={e => setReplyDraft(e.target.value)}
+                        className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                      />
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReplyOpenId(null);
+                            setReplyDraft("");
+                            setAiHint("");
+                            setAiError(null);
+                          }}
+                          className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={sendingReply || !replyDraft.trim()}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                        >
+                          <Send className="h-3 w-3" />
+                          {sendingReply ? "Posting..." : "Post Reply"}
+                        </button>
+                      </div>
+                    </form>
+                  );
+                })()}
               </article>
             );
           })}

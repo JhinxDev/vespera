@@ -680,3 +680,20 @@ export interface ExistingReceipt {
     screenshot?: string;
   };
 }
+
+export type AiProviderKind = "gemini" | "openai_compatible";
+
+export interface AiReplySettings {
+  provider: AiProviderKind;
+  model: string;
+  baseUrl: string;
+  customInstructions: string;
+  hasApiKey: boolean;
+  keySource: "settings" | "env" | "none";
+  keyMasked?: string;
+}
+
+export interface CommentReplySuggestion {
+  label: string;
+  text: string;
+}
