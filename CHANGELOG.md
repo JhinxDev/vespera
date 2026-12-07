@@ -4,6 +4,10 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.6.1 - 2026-12-07
+
+- **YouTube Studio Comment Dedupe & Shadow-DOM Video ID Extraction**: stabilize `remoteCommentId` across channel-wide and per-video YouTube Studio inbox scans so comments are never duplicated without a video link, and search nested Polymer/Shadow DOM elements for video links.
+
 ## 1.6.0 - 2026-12-07
 
 - **Notification Center Popover**: add header bell button with unread badge and native `[popover="auto"]` dropdown (tethered via CSS Anchor Positioning with `@supports` fixed fallback) showing newly synced viewer comments, session/job alerts, 1-click mark-read, and direct jump into the Comments Inbox.
