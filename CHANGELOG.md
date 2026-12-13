@@ -4,6 +4,10 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.8.1 - 2026-12-13
+
+- **YouTube Studio Reaction Persistence & `ytcp-icon-button` Selectors**: target YouTube Studio's actual `#creator-heart-button ytcp-icon-button`, `#like-button ytcp-icon-button`, `#show-replies-button`, and `#vote-count` elements, read `hearted` / `#hearted-thumbnail` / `Remove heart` / `Remove like` state accurately, fail closed instead of faking success when Studio does not confirm `perform_comment_action` or DOM state changes, wait `3500ms` for attestation settle, clear Studio's `"Response status: Unresponded"` filter chip (`#delete-icon`) so engaged and hearted threads remain syncable and actionable, heal stale reaction flags during authoritative syncs, and disable overlapping reaction buttons per comment while saving.
+
 ## 1.8.0 - 2026-12-13
 
 - **Threaded Comment Replies & Per-Reply Reactions**: scrape and store nested child replies (`replies_json`, `CommentReplyItem`) across YouTube Studio and Reddit, distinguish channel-owner replies (`isAuthorMatchingChannelOwner`) from community replies so viewer replies no longer falsely clear `Needs Reply`, include thread context in AI reply prompts, and support live per-reply `Like`, YouTube `Creator Heart`, and `@mention` reply actions (`POST /api/comments/:id/react` with `replyId`, MCP `vespera_react_comment`).
