@@ -84,6 +84,31 @@ export function parseYouTubeCommentIdFromHref(href?: string): string | undefined
   return lcMatch?.[1] || undefined;
 }
 
+export function interpretYouTubeHeartState(input: {
+  ariaLabel?: string | null;
+  ariaPressed?: string | null;
+  hasHeartedAttr?: boolean;
+  heartedThumbVisible?: boolean;
+}): boolean {
+  if (input.hasHeartedAttr || input.heartedThumbVisible) return true;
+  if (input.ariaPressed === "true") return true;
+  const label = (input.ariaLabel ?? "").trim();
+  if (!label) return false;
+  return /remove\s*heart|unheart|^hearted\b/i.test(label);
+}
+
+export function interpretYouTubeLikeState(input: {
+  ariaLabel?: string | null;
+  ariaPressed?: string | null;
+  hasLikedAttr?: boolean;
+}): boolean {
+  if (input.hasLikedAttr) return true;
+  if (input.ariaPressed === "true") return true;
+  const label = (input.ariaLabel ?? "").trim();
+  if (!label) return false;
+  return /remove\s*like|unlike|^liked\b/i.test(label);
+}
+
 export function supportsDirectCommentActions(platform: string): {
   canReply: boolean;
   canLike: boolean;
@@ -346,7 +371,10 @@ async function expandYouTubeReplyThreads(page: Page, maxThreads = 25, maxClicks 
         if (clicks >= limitClicks) break;
         const hasExpandedReplies = qAll(thread, "#replies ytcp-comment, ytcp-comment-replies-section ytcp-comment").length > 0;
         if (hasExpandedReplies) continue;
-        const candidates = qAll(thread, "#more-replies button, #more-replies, ytcp-comment-replies-section #more-replies button, ytcp-button#more-replies");
+        const candidates = qAll(
+          thread,
+          "#show-replies-button button, #show-replies-button, #more-replies button, #more-replies, ytcp-comment-replies-section #more-replies button, ytcp-button#more-replies",
+        );
         for (const btn of candidates) {
           const rect = btn.getBoundingClientRect();
           if (rect.width <= 0 || rect.height <= 0) continue;
@@ -454,13 +482,29 @@ async function scrapeYouTubeCommentsFromPage(
         const authorName = (authorEl?.textContent ?? "").replace(/\s+/g, " ").trim();
         const text = (contentEl?.textContent ?? "").replace(/\s+/g, " ").trim();
         const avatarEl = q(node, "img#img, img.yt-img-shadow, img") as HTMLImageElement | null;
-        const likeBtn = q(node, "#like-button button, #like-button");
-        const heartBtn = q(node, "#creator-heart-button button, #creator-heart-button, ytcp-creator-heart button");
-        const voteEl = q(node, "#vote-count-middle, #vote-count-left");
-        const likePressed = likeBtn?.getAttribute("aria-pressed") === "true" ||
-          /remove like|unlike/i.test(likeBtn?.getAttribute("aria-label") ?? "");
-        const heartPressed = heartBtn?.getAttribute("aria-pressed") === "true" ||
-          /remove heart|unheart|hearted/i.test(heartBtn?.getAttribute("aria-label") ?? "");
+        const likeHost = q(node, "#like-button");
+        const likeBtn = q(node, '#like-button ytcp-icon-button, #like-button button, #like-button [role="button"], #like-button');
+        const heartHost = q(node, "ytcp-comment-creator-heart, #creator-heart");
+        const heartBtn = q(
+          node,
+          '#creator-heart-button ytcp-icon-button, ytcp-comment-creator-heart ytcp-icon-button, #creator-heart-button button, #creator-heart-button [role="button"], #creator-heart-button',
+        );
+        const heartedThumb = q(node, "#hearted-thumbnail, #hearted");
+        const heartedThumbRect = heartedThumb?.getBoundingClientRect();
+        const heartedThumbVisible = Boolean(heartedThumbRect && heartedThumbRect.width > 0 && heartedThumbRect.height > 0);
+        const voteEl = q(node, "#vote-count, #vote-count-middle, #vote-count-left");
+        const likeLabel = likeBtn?.getAttribute("aria-label") ?? "";
+        const likePressed =
+          likeHost?.hasAttribute("liked") ||
+          likeHost?.hasAttribute("active") ||
+          likeBtn?.getAttribute("aria-pressed") === "true" ||
+          /remove\s*like|unlike|^liked\b/i.test(likeLabel);
+        const heartLabel = heartBtn?.getAttribute("aria-label") ?? "";
+        const heartPressed =
+          Boolean(heartHost?.hasAttribute("hearted") || heartHost?.getAttribute("is-hearted") === "true") ||
+          heartedThumbVisible ||
+          heartBtn?.getAttribute("aria-pressed") === "true" ||
+          /remove\s*heart|unheart|^hearted\b/i.test(heartLabel);
         const hasCreatorBadge = Boolean(
           q(node, "#author-comment-badge, ytcp-comment-creator-badge, [is-creator], [is-owner], .creator-badge") ||
           authorEl?.closest("[is-creator], [is-owner]") ||
@@ -497,7 +541,7 @@ async function scrapeYouTubeCommentsFromPage(
         const videoId = vidMatch?.[1] || vidMatch?.[2] || fb?.id || "";
         const videoTitleEl = q(thread, "#video-title, .video-title, a[href*='/video/'] #video-name, .entity-title");
         const videoTitle = (videoTitleEl?.textContent || vidLink?.textContent || fb?.title || "").replace(/\s+/g, " ").trim();
-        const replyToggleEl = q(thread, "#more-replies, #less-replies, .more-replies-text");
+        const replyToggleEl = q(thread, "#show-replies-button, #more-replies, #less-replies, .more-replies-text");
 
         const childEls = (repliesContainer
           ? qAll(repliesContainer, "ytcp-comment")
@@ -611,6 +655,25 @@ async function scrapeYouTubeCommentsFromPage(
   });
 }
 
+async function clearYouTubeUnengagedFilterIfNeeded(page: Page): Promise<boolean> {
+  const removeBtn = page
+    .locator(
+      'ytcp-chip[aria-label*="Unresponded" i] #delete-icon, ytcp-chip:has-text("Unresponded") #delete-icon, ytcp-chip:has-text("responded") #delete-icon',
+    )
+    .first();
+  if (await removeBtn.isVisible().catch(() => false)) {
+    await removeBtn.click({ timeout: 5000 }).catch(() => {});
+    await page
+      .locator("ytcp-comment-thread, #empty-state-message")
+      .first()
+      .waitFor({ state: "attached", timeout: 8_000 })
+      .catch(() => {});
+    await page.waitForTimeout(1400);
+    return true;
+  }
+  return false;
+}
+
 async function syncYouTubeComments(
   page: Page,
   channel: ChannelConfig,
@@ -629,13 +692,14 @@ async function syncYouTubeComments(
     timeout: 35_000,
   }).catch(() => {});
   await page.locator("ytcp-comment-thread, #empty-state-message, ytcp-comments-section").first().waitFor({ state: "attached", timeout: 10_000 }).catch(() => {});
-  await page.waitForTimeout(1600);
+  await page.waitForTimeout(1400);
+  await clearYouTubeUnengagedFilterIfNeeded(page);
 
   for (const c of await scrapeYouTubeCommentsFromPage(page, channel.id, undefined, ownerIdentity)) {
     collected.set(c.remoteCommentId, c);
   }
 
-  // Also check top 6 videos with recorded comment counts in case "I haven't responded" filter hid threads.
+  // Also check top 6 videos with recorded comment counts and clear Studio's Unresponded filter so engaged/hearted threads stay synced.
   const videosWithComments = store
     .listVideoMetrics({ channelId: channel.id, platform: "youtube" })
     .filter(v => v.comments > 0 && /^[A-Za-z0-9_-]{8,}$/.test(v.remoteId))
@@ -647,7 +711,8 @@ async function syncYouTubeComments(
       timeout: 30_000,
     }).catch(() => {});
     await page.locator("ytcp-comment-thread, #empty-state-message").first().waitFor({ state: "attached", timeout: 8_000 }).catch(() => {});
-    await page.waitForTimeout(1100);
+    await page.waitForTimeout(1000);
+    await clearYouTubeUnengagedFilterIfNeeded(page);
     for (const c of await scrapeYouTubeCommentsFromPage(
       page,
       channel.id,
@@ -664,6 +729,8 @@ async function syncYouTubeComments(
           videoRemoteId: prev.videoRemoteId || c.videoRemoteId,
           videoTitle: prev.videoTitle || c.videoTitle,
           videoUrl: prev.videoUrl || c.videoUrl,
+          likedByOwner: c.likedByOwner,
+          heartedByOwner: c.heartedByOwner,
           replies: mergedReplies,
           replyCount: Math.max(prev.replyCount, c.replyCount, mergedReplies.length),
           repliedByOwner: mergedReplies.some(r => r.isOwnerReply) || prev.repliedByOwner || c.repliedByOwner,
@@ -989,7 +1056,12 @@ export async function replyToChannelComment(
         await page.locator("ytcp-comment-thread").first().waitFor({ state: "attached", timeout: 12_000 }).catch(() => {});
         await page.waitForTimeout(1200);
 
-        const idx = await locateYouTubeThreadIndex(page, comment);
+        let idx = await locateYouTubeThreadIndex(page, comment);
+        if (idx < 0) {
+          if (await clearYouTubeUnengagedFilterIfNeeded(page)) {
+            idx = await locateYouTubeThreadIndex(page, comment);
+          }
+        }
         if (idx < 0) {
           throw new Error("Could not find this comment in YouTube Studio inbox (it may have been deleted or filtered).");
         }
@@ -1182,6 +1254,72 @@ async function locateYouTubeReplyIndex(
   );
 }
 
+async function readYouTubeReactionState(
+  scope: Locator,
+  action: "like" | "heart",
+): Promise<{ active: boolean; ariaLabel: string | null; ariaPressed: string | null }> {
+  const raw = await scope
+    .evaluate((el, act) => {
+      const q = (root: Element, sel: string): Element | null => {
+        const direct = root.querySelector(sel);
+        if (direct) return direct;
+        const queue: Element[] = [root];
+        while (queue.length > 0) {
+          const cur = queue.shift()!;
+          const sr = (cur as unknown as { shadowRoot?: ShadowRoot | null }).shadowRoot;
+          if (sr) {
+            const hit = sr.querySelector(sel);
+            if (hit) return hit;
+            for (const ch of Array.from(sr.querySelectorAll("*"))) queue.push(ch);
+          }
+          for (const ch of Array.from(cur.children)) queue.push(ch);
+        }
+        return null;
+      };
+      if (act === "heart") {
+        const host = q(el, "ytcp-comment-creator-heart, #creator-heart");
+        const btn = q(
+          el,
+          '#creator-heart-button ytcp-icon-button, ytcp-comment-creator-heart ytcp-icon-button, #creator-heart-button button, #creator-heart-button [role="button"], #creator-heart-button',
+        );
+        const thumb = q(el, "#hearted-thumbnail, #hearted");
+        const rect = thumb?.getBoundingClientRect();
+        return {
+          ariaLabel: btn?.getAttribute("aria-label") ?? null,
+          ariaPressed: btn?.getAttribute("aria-pressed") ?? null,
+          hasHeartedAttr: Boolean(host?.hasAttribute("hearted") || host?.getAttribute("is-hearted") === "true"),
+          heartedThumbVisible: Boolean(rect && rect.width > 0 && rect.height > 0),
+          hasLikedAttr: false,
+        };
+      }
+      const host = q(el, "#like-button");
+      const btn = q(el, '#like-button ytcp-icon-button, #like-button button, #like-button [role="button"], #like-button');
+      return {
+        ariaLabel: btn?.getAttribute("aria-label") ?? null,
+        ariaPressed: btn?.getAttribute("aria-pressed") ?? null,
+        hasHeartedAttr: false,
+        heartedThumbVisible: false,
+        hasLikedAttr: Boolean(host?.hasAttribute("liked") || host?.hasAttribute("active") || btn?.hasAttribute("active")),
+      };
+    }, action)
+    .catch(() => ({
+      ariaLabel: null,
+      ariaPressed: null,
+      hasHeartedAttr: false,
+      heartedThumbVisible: false,
+      hasLikedAttr: false,
+    }));
+
+  return {
+    active:
+      action === "heart"
+        ? interpretYouTubeHeartState(raw)
+        : interpretYouTubeLikeState(raw),
+    ariaLabel: raw.ariaLabel,
+    ariaPressed: raw.ariaPressed,
+  };
+}
+
 export async function reactToChannelComment(
   store: VesperaStore,
   commentId: string,
@@ -1228,7 +1366,12 @@ export async function reactToChannelComment(
         await page.locator("ytcp-comment-thread").first().waitFor({ state: "attached", timeout: 12_000 }).catch(() => {});
         await page.waitForTimeout(1200);
 
-        const idx = await locateYouTubeThreadIndex(page, comment);
+        let idx = await locateYouTubeThreadIndex(page, comment);
+        if (idx < 0) {
+          if (await clearYouTubeUnengagedFilterIfNeeded(page)) {
+            idx = await locateYouTubeThreadIndex(page, comment);
+          }
+        }
         if (idx < 0) {
           throw new Error("Could not find this comment in YouTube Studio inbox.");
         }
@@ -1239,13 +1382,15 @@ export async function reactToChannelComment(
           const childLocator = thread.locator("#replies ytcp-comment, ytcp-comment-replies-section ytcp-comment");
           if ((await childLocator.count().catch(() => 0)) === 0) {
             const expandBtn = await resolveInnerActionLocator(thread, [
+              "#show-replies-button button",
+              "#show-replies-button",
               "#more-replies button",
               "ytcp-comment-replies-section #more-replies button",
               "#more-replies",
             ]);
             await expandBtn.click({ timeout: 6000 }).catch(() => {});
             await childLocator.first().waitFor({ state: "attached", timeout: 5000 }).catch(() => {});
-            await page.waitForTimeout(600);
+            await page.waitForTimeout(700);
           }
           const replyIdx = await locateYouTubeReplyIndex(page, idx, targetReply);
           if (replyIdx < 0) {
@@ -1257,73 +1402,99 @@ export async function reactToChannelComment(
         const btn =
           action === "like"
             ? await resolveInnerActionLocator(actionScope, [
-                "#like-button button",
                 "#like-button ytcp-icon-button",
+                "#like-button button",
+                '#like-button [role="button"]',
                 "#like-button",
               ])
             : await resolveInnerActionLocator(actionScope, [
+                "#creator-heart-button ytcp-icon-button",
+                "ytcp-comment-creator-heart ytcp-icon-button",
                 "#creator-heart-button button",
-                "ytcp-creator-heart button",
+                '#creator-heart-button [role="button"]',
                 "#creator-heart-button",
               ]);
 
-        const prevState = await btn
-          .evaluate(el => ({
-            ariaPressed: el.getAttribute("aria-pressed"),
-            ariaLabel: el.getAttribute("aria-label"),
-          }))
-          .catch(() => ({ ariaPressed: null, ariaLabel: null }));
+        await btn.waitFor({ state: "visible", timeout: 6000 });
+        const prevState = await readYouTubeReactionState(actionScope, action);
 
         let actionStatus: number | null = null;
+        let actionErrorText: string | null = null;
         let actionConfirmed = false;
-        const onActionResp = (resp: Response) => {
-          const url = resp.url();
-          if (
-            resp.request().method() === "POST" &&
-            (url.includes("perform_comment_action") || url.includes("comment_action"))
-          ) {
-            actionStatus = resp.status();
-            if (actionStatus >= 200 && actionStatus < 300) {
-              actionConfirmed = true;
+        const onActionResp = async (resp: Response) => {
+          try {
+            const url = resp.url();
+            if (
+              resp.request().method() === "POST" &&
+              (url.includes("perform_comment_action") || url.includes("comment_action"))
+            ) {
+              actionStatus = resp.status();
+              if (actionStatus >= 200 && actionStatus < 300) {
+                const bodyText = await resp.text().catch(() => "");
+                if (/STATUS_FAILED|"error"/i.test(bodyText)) {
+                  actionErrorText = bodyText.slice(0, 180);
+                  return;
+                }
+                actionConfirmed = true;
+              } else {
+                actionErrorText = `HTTP ${actionStatus}`;
+              }
             }
+          } catch {
+            // ignore response inspection issues
           }
         };
         page.on("response", onActionResp);
+        let domChanged = false;
+        let finalState = prevState;
         try {
           await btn.click({ timeout: 6000 });
-          const deadline = Date.now() + 6000;
+          const deadline = Date.now() + 10_000;
           while (Date.now() < deadline) {
-            if (actionStatus !== null && actionStatus >= 400) {
-              throw new Error(`YouTube Studio rejected comment ${action} (HTTP ${actionStatus}).`);
+            if (actionErrorText || (actionStatus !== null && actionStatus >= 400)) {
+              throw new Error(
+                `YouTube Studio rejected comment ${action} (${actionErrorText ?? `HTTP ${actionStatus}`}).`,
+              );
             }
             const toastErr = await hasVisibleErrorToast(page);
             if (toastErr) {
               throw new Error(`YouTube Studio error toast: ${toastErr}`);
             }
-            const nextState = await btn
-              .evaluate(el => ({
-                ariaPressed: el.getAttribute("aria-pressed"),
-                ariaLabel: el.getAttribute("aria-label"),
-              }))
-              .catch(() => ({ ariaPressed: null, ariaLabel: null }));
+            finalState = await readYouTubeReactionState(actionScope, action);
             if (
-              actionConfirmed ||
-              nextState.ariaPressed !== prevState.ariaPressed ||
-              nextState.ariaLabel !== prevState.ariaLabel
+              finalState.active !== prevState.active ||
+              finalState.ariaLabel !== prevState.ariaLabel ||
+              finalState.ariaPressed !== prevState.ariaPressed
             ) {
+              domChanged = true;
+            }
+            if (actionConfirmed && domChanged) {
               break;
             }
-            await page.waitForTimeout(200);
+            if ((actionConfirmed || domChanged) && Date.now() + 3000 > deadline) {
+              break;
+            }
+            await page.waitForTimeout(250);
           }
-          await page.waitForTimeout(1500);
+
+          if (!actionConfirmed && !domChanged) {
+            throw new Error(
+              `YouTube Studio did not confirm comment ${action} (button state did not change).`,
+            );
+          }
+          // Allow YouTube Studio attestation & background RPCs to finish cleanly before closing browser context.
+          await page.waitForTimeout(3500);
+          finalState = await readYouTubeReactionState(actionScope, action);
         } finally {
           page.off("response", onActionResp);
         }
 
+        const resolvedActive =
+          finalState.active !== prevState.active ? finalState.active : !prevState.active;
         if (action === "like") {
-          likedByOwner = !likedByOwner;
+          likedByOwner = resolvedActive;
         } else {
-          heartedByOwner = !heartedByOwner;
+          heartedByOwner = resolvedActive;
         }
       } else {
         await page.goto("https://www.tiktok.com/tiktokstudio/comment", { waitUntil: "domcontentloaded", timeout: 35_000 });

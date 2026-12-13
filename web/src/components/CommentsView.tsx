@@ -571,6 +571,7 @@ export function CommentsView({
             const chName = data.channels.find(ch => ch.id === c.channelId)?.name ?? c.channelId;
             const pDef = platformById.get(c.platform);
             const isReplying = replyOpenId === c.id;
+            const commentReacting = reactingKey?.startsWith(`${c.id}:`) ?? false;
             const likeCapable = canCommentLike(c.platform);
             const heartCapable = canCommentHeart(c.platform);
             const replyCapable = canCommentReply(c.platform);
@@ -732,31 +733,35 @@ export function CommentsView({
                               {likeCapable && (
                                 <button
                                   type="button"
-                                  disabled={repLikeBusy}
+                                  disabled={commentReacting}
                                   onClick={() => void handleReact(c, "like", rep)}
-                                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono-num text-[10px] font-medium transition ${
+                                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono-num text-[10px] font-medium transition disabled:opacity-60 ${
                                     rep.likedByOwner
                                       ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
                                       : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                                   }`}
                                 >
-                                  <ThumbsUp className="h-2.5 w-2.5" />
-                                  <span>{rep.likedByOwner ? "Liked" : "Like"}{rep.likeCount > 0 ? ` (${rep.likeCount})` : ""}</span>
+                                  <ThumbsUp className={`h-2.5 w-2.5 ${repLikeBusy ? "animate-pulse" : ""}`} />
+                                  <span>
+                                    {repLikeBusy
+                                      ? "Saving..."
+                                      : `${rep.likedByOwner ? "Liked" : "Like"}${rep.likeCount > 0 ? ` (${rep.likeCount})` : ""}`}
+                                  </span>
                                 </button>
                               )}
                               {heartCapable && (
                                 <button
                                   type="button"
-                                  disabled={repHeartBusy}
+                                  disabled={commentReacting}
                                   onClick={() => void handleReact(c, "heart", rep)}
-                                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-medium transition ${
+                                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-medium transition disabled:opacity-60 ${
                                     rep.heartedByOwner
                                       ? "border-rose-500/45 bg-rose-500/12 text-[var(--status-rose)]"
                                       : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--status-rose)]"
                                   }`}
                                 >
-                                  <Heart className={`h-2.5 w-2.5 ${rep.heartedByOwner ? "fill-current" : ""}`} />
-                                  <span>{rep.heartedByOwner ? "Hearted" : "Heart"}</span>
+                                  <Heart className={`h-2.5 w-2.5 ${rep.heartedByOwner ? "fill-current" : ""} ${repHeartBusy ? "animate-pulse" : ""}`} />
+                                  <span>{repHeartBusy ? "Saving..." : rep.heartedByOwner ? "Hearted" : "Heart"}</span>
                                 </button>
                               )}
                               {replyCapable && (
@@ -804,32 +809,36 @@ export function CommentsView({
                         {likeCapable && (
                           <button
                             type="button"
-                            disabled={reactingKey === `${c.id}:like`}
+                            disabled={commentReacting}
                             onClick={() => void handleReact(c, "like")}
-                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-mono-num text-[11px] font-medium transition ${
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-mono-num text-[11px] font-medium transition disabled:opacity-60 ${
                               c.likedByOwner
                                 ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
                                 : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                             }`}
                           >
-                            <ThumbsUp className="h-3 w-3" />
-                            <span>{c.likedByOwner ? "Liked" : "Like"}{c.likeCount > 0 ? ` (${c.likeCount})` : ""}</span>
+                            <ThumbsUp className={`h-3 w-3 ${reactingKey === `${c.id}:like` ? "animate-pulse" : ""}`} />
+                            <span>
+                              {reactingKey === `${c.id}:like`
+                                ? "Saving..."
+                                : `${c.likedByOwner ? "Liked" : "Like"}${c.likeCount > 0 ? ` (${c.likeCount})` : ""}`}
+                            </span>
                           </button>
                         )}
 
                         {heartCapable && (
                           <button
                             type="button"
-                            disabled={reactingKey === `${c.id}:heart`}
+                            disabled={commentReacting}
                             onClick={() => void handleReact(c, "heart")}
-                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition disabled:opacity-60 ${
                               c.heartedByOwner
                                 ? "border-rose-500/45 bg-rose-500/12 text-[var(--status-rose)]"
                                 : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--status-rose)]"
                             }`}
                           >
-                            <Heart className={`h-3 w-3 ${c.heartedByOwner ? "fill-current" : ""}`} />
-                            <span>{c.heartedByOwner ? "Hearted" : "Heart"}</span>
+                            <Heart className={`h-3 w-3 ${c.heartedByOwner ? "fill-current" : ""} ${reactingKey === `${c.id}:heart` ? "animate-pulse" : ""}`} />
+                            <span>{reactingKey === `${c.id}:heart` ? "Saving..." : c.heartedByOwner ? "Hearted" : "Heart"}</span>
                           </button>
                         )}
 

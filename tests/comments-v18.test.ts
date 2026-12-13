@@ -8,7 +8,12 @@ import { EdgeStudioAdapter } from "../src/adapters/edge-studio.js";
 import { WebhookAdapter } from "../src/adapters/webhook.js";
 import { YouTubeApiAdapter } from "../src/adapters/youtube-api.js";
 import { buildCommentReplyPrompt } from "../src/comments/ai-replies.js";
-import { isAuthorMatchingChannelOwner, parseRedditPostCommentsJson } from "../src/comments/collector.js";
+import {
+  interpretYouTubeHeartState,
+  interpretYouTubeLikeState,
+  isAuthorMatchingChannelOwner,
+  parseRedditPostCommentsJson,
+} from "../src/comments/collector.js";
 import { resolveRuntimeConfig } from "../src/config.js";
 import { VesperaStore } from "../src/db.js";
 import { createVesperaServer } from "../src/server.js";
@@ -223,9 +228,54 @@ test("VesperaStore & HTTP routes handle threaded replies, false-positive cleanup
     assert.equal(restoreRes.comment.isDismissed, false);
     assert.equal(restoreRes.summary.dismissedCount, 0);
     assert.equal(restoreRes.summary.totalCount, 1);
+
+    // Authoritative resync heals stale heartedByOwner / likedByOwner back to false
+    const healed = store.upsertChannelComment({
+      channelId: ch.id,
+      platform: "youtube",
+      remoteCommentId: "UgxCommunityAnswered",
+      authorName: "ImigrentfromMars",
+      text: "So in other words it's taking and using everyone's personal phones around it without permission.",
+      likedByOwner: false,
+      heartedByOwner: false,
+      repliedByOwner: false,
+      authoritativeReplyState: true,
+      replies: [
+        {
+          id: "UgxCommunityAnswered.Reply1",
+          authorName: "HelpfulResponder",
+          authorHandle: "@HelpfulResponder",
+          authorAvatarUrl: "",
+          text: "It only relays an encrypted tiny ping anonymously, and you can opt out in Find My settings.",
+          publishedLabel: "2 hours ago",
+          likeCount: 3,
+          likedByOwner: false,
+          heartedByOwner: false,
+          isOwnerReply: false,
+        },
+      ],
+    });
+    assert.equal(healed.comment.heartedByOwner, false);
+    assert.equal(healed.comment.likedByOwner, false);
+    assert.equal(healed.comment.replies[0]?.heartedByOwner, false);
+    assert.equal(healed.comment.replies[0]?.likedByOwner, false);
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("interpretYouTubeHeartState and interpretYouTubeLikeState detect active and inactive Studio buttons accurately", () => {
+  assert.equal(interpretYouTubeHeartState({ ariaLabel: "Heart", ariaPressed: null, hasHeartedAttr: false, heartedThumbVisible: false }), false);
+  assert.equal(interpretYouTubeHeartState({ ariaLabel: "Remove heart", ariaPressed: null }), true);
+  assert.equal(interpretYouTubeHeartState({ ariaLabel: "Heart", hasHeartedAttr: true }), true);
+  assert.equal(interpretYouTubeHeartState({ ariaLabel: "Heart", heartedThumbVisible: true }), true);
+  assert.equal(interpretYouTubeHeartState({ ariaPressed: "true" }), true);
+
+  assert.equal(interpretYouTubeLikeState({ ariaLabel: "Like", ariaPressed: null, hasLikedAttr: false }), false);
+  assert.equal(interpretYouTubeLikeState({ ariaLabel: "Remove like", ariaPressed: null }), true);
+  assert.equal(interpretYouTubeLikeState({ ariaLabel: "Unlike", ariaPressed: null }), true);
+  assert.equal(interpretYouTubeLikeState({ ariaLabel: "Like", hasLikedAttr: true }), true);
+  assert.equal(interpretYouTubeLikeState({ ariaPressed: "true" }), true);
 });
