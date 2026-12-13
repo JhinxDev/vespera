@@ -1584,11 +1584,11 @@ export async function reactToChannelComment(
                 "#like-button",
               ])
             : await resolveInnerActionLocator(actionScope, [
+                "#creator-heart-button",
                 "#creator-heart-button ytcp-icon-button",
                 "ytcp-comment-creator-heart ytcp-icon-button",
                 "#creator-heart-button button",
                 '#creator-heart-button [role="button"]',
-                "#creator-heart-button",
               ]);
 
         await btn.waitFor({ state: "visible", timeout: 6000 });
