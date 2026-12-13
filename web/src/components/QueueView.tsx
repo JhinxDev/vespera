@@ -1,6 +1,6 @@
 import { Calendar, CheckSquare, Monitor, Pause, Play, RefreshCw, Search, Sparkles, Trash2, XCircle } from "lucide-react";
 import { useMemo, useState } from "react";
-import { api, buildChannelZonedIso, formatBytesCompact, formatFriendlyError, formatRelativeTime, formatTimeDisplay, statusColorClasses } from "../api";
+import { api, buildChannelZonedIso, formatBytesCompact, formatFriendlyError, formatRelativeDateLabel, formatRelativeTime, formatTime12h, statusColorClasses } from "../api";
 import type { BootstrapPayload, LiveBrowserSession, PlatformDefinition, PublishJob } from "../types";
 import { PlatformBadge } from "./PlatformPill";
 
@@ -108,38 +108,79 @@ export function QueueView({
     return map;
   }, [data.channels]);
 
-  const rows = useMemo(() => {
-    const q = query.trim().toLowerCase();
+  const todayIso = new Date().toLocaleDateString("en-CA");
+
+  const scopedBaseJobs = useMemo(() => {
     return data.jobs.filter(j => {
-      if (statusFilter === "attention") {
-        if (j.status !== "failed" && j.status !== "needs_login" && j.status !== "needs_human_action") return false;
-      } else if (statusFilter !== "all" && j.status !== statusFilter) {
-        return false;
-      }
       if (platformFilter !== "all" && j.platform !== platformFilter) return false;
       if (activeChannelId !== "all" && j.channelId !== activeChannelId) return false;
-      if (q && !`${j.title} ${j.episode} ${j.platform} ${j.handle} ${j.lastError ?? ""}`.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [data.jobs, query, statusFilter, platformFilter, activeChannelId]);
+  }, [data.jobs, platformFilter, activeChannelId]);
 
-  const attentionCount = useMemo(
-    () =>
-      data.jobs.filter(
-        j =>
-          (activeChannelId === "all" || j.channelId === activeChannelId) &&
-          (j.status === "failed" || j.status === "needs_login" || j.status === "needs_human_action"),
-      ).length,
-    [data.jobs, activeChannelId],
-  );
+  const queueCounts = useMemo(() => {
+    let queued = 0;
+    let published = 0;
+    let attention = 0;
+    let failed = 0;
+    let draft = 0;
+    let nextSlot: string | undefined;
+    for (const j of scopedBaseJobs) {
+      if (j.status === "queued" || j.status === "scheduled" || j.status === "running") {
+        queued += 1;
+        if (!nextSlot || j.publishAt < nextSlot) nextSlot = j.publishAt;
+      } else if (j.status === "published") {
+        published += 1;
+      } else if (j.status === "draft") {
+        draft += 1;
+      } else if (j.status === "failed" || j.status === "needs_login" || j.status === "needs_human_action") {
+        attention += 1;
+        if (j.status === "failed") failed += 1;
+      }
+    }
+    return {
+      all: scopedBaseJobs.length,
+      queued,
+      published,
+      attention,
+      failed,
+      draft,
+      nextSlot,
+    };
+  }, [scopedBaseJobs]);
 
-  const failedCount = useMemo(
-    () =>
-      data.jobs.filter(
-        j => (activeChannelId === "all" || j.channelId === activeChannelId) && j.status === "failed",
-      ).length,
-    [data.jobs, activeChannelId],
-  );
+  const rows = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const urgencyRank = (s: PublishJob["status"]) => {
+      if (s === "failed" || s === "needs_login" || s === "needs_human_action") return 0;
+      if (s === "running") return 1;
+      if (s === "queued" || s === "scheduled") return 2;
+      if (s === "draft") return 3;
+      if (s === "published") return 4;
+      return 5;
+    };
+    return scopedBaseJobs
+      .filter(j => {
+        if (statusFilter === "attention") {
+          if (j.status !== "failed" && j.status !== "needs_login" && j.status !== "needs_human_action") return false;
+        } else if (statusFilter !== "all" && j.status !== statusFilter) {
+          return false;
+        }
+        if (q && !`${j.title} ${j.episode} ${j.platform} ${j.handle} ${channelById.get(j.channelId)?.name ?? j.channelId} ${j.lastError ?? ""}`.toLowerCase().includes(q)) return false;
+        return true;
+      })
+      .slice()
+      .sort((a, b) => {
+        const ra = urgencyRank(a.status);
+        const rb = urgencyRank(b.status);
+        if (ra !== rb) return ra - rb;
+        if (ra <= 3) return a.publishAt.localeCompare(b.publishAt);
+        return b.publishAt.localeCompare(a.publishAt);
+      });
+  }, [scopedBaseJobs, query, statusFilter, channelById]);
+
+  const attentionCount = queueCounts.attention;
+  const failedCount = queueCounts.failed;
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const allVisibleSelected = rows.length > 0 && rows.every(r => selectedSet.has(r.id));
@@ -319,11 +360,37 @@ export function QueueView({
         </div>
       </div>
 
-      {/* Quick status filter pills */}
+      {/* Compact Summary Strip */}
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+        <div className="vsp-card px-3.5 py-2.5">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Queued</div>
+          <div className="mt-0.5 font-mono-num text-lg font-semibold text-amber-400">{queueCounts.queued}</div>
+        </div>
+        <div className="vsp-card px-3.5 py-2.5">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Published</div>
+          <div className="mt-0.5 font-mono-num text-lg font-semibold text-emerald-400">{queueCounts.published}</div>
+        </div>
+        <div className="vsp-card px-3.5 py-2.5">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Needs Attention</div>
+          <div className={`mt-0.5 font-mono-num text-lg font-semibold ${queueCounts.attention > 0 ? "text-rose-400" : "text-[var(--text-secondary)]"}`}>
+            {queueCounts.attention}
+          </div>
+        </div>
+        <div className="vsp-card px-3.5 py-2.5">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Next Slot</div>
+          <div className="mt-0.5 truncate font-mono-num text-sm font-semibold text-[var(--text-primary)]">
+            {queueCounts.nextSlot
+              ? `${formatRelativeDateLabel(queueCounts.nextSlot.slice(0, 10), todayIso)} ${formatTime12h(queueCounts.nextSlot)}`
+              : "None scheduled"}
+          </div>
+        </div>
+      </div>
+
+      {/* Quick status filter pills with scoped counts */}
       <div className="flex flex-wrap items-center gap-1.5">
         {QUICK_FILTERS.map(pill => {
           const active = statusFilter === pill.id;
-          const badge = pill.id === "attention" ? attentionCount : undefined;
+          const count = queueCounts[pill.id];
           return (
             <button
               key={pill.id}
@@ -336,11 +403,15 @@ export function QueueView({
               }`}
             >
               <span>{pill.label}</span>
-              {badge !== undefined && badge > 0 && (
-                <span className="rounded-full bg-rose-500/20 px-1.5 font-mono-num text-[10px] font-semibold text-rose-400">
-                  {badge}
-                </span>
-              )}
+              <span
+                className={`rounded-full px-1.5 font-mono-num text-[10px] font-semibold ${
+                  pill.id === "attention" && count > 0
+                    ? "bg-rose-500/20 text-rose-400"
+                    : "bg-[var(--bg-elevated)] text-[var(--text-muted)]"
+                }`}
+              >
+                {count}
+              </span>
             </button>
           );
         })}
@@ -497,7 +568,9 @@ export function QueueView({
                         </div>
                       </div>
                     </td>
-                    <td className="px-3 py-2.5 text-[var(--text-secondary)]">{job.channelId}</td>
+                    <td className="px-3 py-2.5 font-medium text-[var(--text-secondary)]">
+                      {channelById.get(job.channelId)?.name ?? job.channelId}
+                    </td>
                     <td className="px-3 py-2.5">
                       <div className="flex items-center gap-1.5">
                         <PlatformBadge platformId={job.platform} platform={platformById.get(job.platform)} size="xs" />
@@ -505,7 +578,7 @@ export function QueueView({
                       </div>
                     </td>
                     <td className="px-3 py-2.5 font-mono-num text-[var(--text-secondary)]">
-                      <span>{job.targetDate} {formatTimeDisplay(job.publishAt)}</span>
+                      <span>{formatRelativeDateLabel(job.targetDate, todayIso)} · {formatTime12h(job.publishAt)}</span>
                       {job.status === "queued" && !hasRetryScheduled && Number.isFinite(Date.parse(job.publishAt)) && Date.parse(job.publishAt) < Date.now() - 60_000 && (
                         <span className="ml-2 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-amber-300">
                           Overdue

@@ -1,0 +1,231 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { EdgeStudioAdapter } from "../src/adapters/edge-studio.js";
+import { WebhookAdapter } from "../src/adapters/webhook.js";
+import { YouTubeApiAdapter } from "../src/adapters/youtube-api.js";
+import { buildCommentReplyPrompt } from "../src/comments/ai-replies.js";
+import { isAuthorMatchingChannelOwner, parseRedditPostCommentsJson } from "../src/comments/collector.js";
+import { resolveRuntimeConfig } from "../src/config.js";
+import { VesperaStore } from "../src/db.js";
+import { createVesperaServer } from "../src/server.js";
+import { PublishWorker } from "../src/worker.js";
+
+test("isAuthorMatchingChannelOwner distinguishes channel owner from community viewers", () => {
+  assert.equal(
+    isAuthorMatchingChannelOwner({
+      authorName: "HelpfulViewer",
+      authorHandle: "@HelpfulViewer",
+      expectedHandle: "@StewiesLab",
+      expectedChannelName: "Stewie's Lab",
+      hasCreatorBadge: false,
+    }),
+    false,
+  );
+  assert.equal(
+    isAuthorMatchingChannelOwner({
+      authorName: "StewiesLab",
+      authorHandle: "@StewiesLab",
+      expectedHandle: "@StewiesLab",
+      expectedChannelName: "Stewie's Lab",
+    }),
+    true,
+  );
+  assert.equal(
+    isAuthorMatchingChannelOwner({
+      authorName: "Stewie's Lab",
+      expectedHandle: "@StewiesLab",
+      expectedChannelName: "Stewie's Lab",
+    }),
+    true,
+  );
+  assert.equal(
+    isAuthorMatchingChannelOwner({
+      authorName: "AnyAlias",
+      expectedHandle: "@StewiesLab",
+      hasCreatorBadge: true,
+    }),
+    true,
+  );
+});
+
+test("parseRedditPostCommentsJson extracts threaded replies and avoids false repliedByOwner on community replies", () => {
+  const redditListing = [
+    {},
+    {
+      data: {
+        children: [
+          {
+            kind: "t1",
+            data: {
+              id: "r_q1",
+              author: "curious_viewer",
+              body: "Does AirTag use everyone's iPhone?",
+              ups: 4,
+              created_utc: 1733600000,
+              permalink: "/r/tech/comments/p1/airtags/r_q1/",
+              replies: {
+                data: {
+                  children: [
+                    {
+                      kind: "t1",
+                      data: {
+                        id: "r_comm_ans",
+                        author: "kind_stranger",
+                        body: "Yes, via encrypted anonymous BLE beacons in the Find My network.",
+                        ups: 7,
+                        created_utc: 1733600500,
+                        permalink: "/r/tech/comments/p1/airtags/r_comm_ans/",
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+  ];
+
+  const parsed = parseRedditPostCommentsJson(
+    { id: "p1", title: "How AirTags Work", url: "https://www.reddit.com/r/tech/comments/p1/airtags/" },
+    redditListing,
+    "u/stewies_lab",
+  );
+  const top = parsed.find(c => c.remoteCommentId === "r_q1");
+  assert.ok(top);
+  assert.equal(top.repliedByOwner, false);
+  assert.equal(top.authoritativeReplyState, true);
+  assert.equal(top.replies.length, 1);
+  assert.equal(top.replies[0]?.authorName, "u/kind_stranger");
+  assert.equal(top.replies[0]?.isOwnerReply, false);
+});
+
+test("VesperaStore & HTTP routes handle threaded replies, false-positive cleanup, handled state, and restore", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vsp-cmt18-"));
+  const config = resolveRuntimeConfig({ rootDir: dir, dataDir: dir, port: 0 });
+  const store = new VesperaStore(config.dbPath, config.profilesDir);
+  const edge = new EdgeStudioAdapter(config.evidenceDir, id => store.getPlatformDefinition(id));
+  const worker = new PublishWorker(store, edge, new YouTubeApiAdapter(), new WebhookAdapter());
+  const server = createVesperaServer({ config, store, edgeAdapter: edge, worker });
+
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    const ch = store.upsertChannel({ id: "stewies-lab", name: "Stewie's Lab" });
+
+    // Seed a comment that previously got marked repliedByOwner=true falsely (no ownerReplyText)
+    const seeded = store.upsertChannelComment({
+      channelId: ch.id,
+      platform: "youtube",
+      remoteCommentId: "UgxCommunityAnswered",
+      videoRemoteId: "vid_airtags",
+      videoTitle: "How AirTags Find Your Lost Keys",
+      authorName: "ImigrentfromMars",
+      authorHandle: "@ImigrentfromMars",
+      text: "So in other words it's taking and using everyone's personal phones around it without permission.",
+      repliedByOwner: true,
+    });
+    assert.equal(seeded.comment.repliedByOwner, true);
+
+    // Authoritative resync with community-only reply must clear false repliedByOwner and store the reply
+    const resynced = store.upsertChannelComment({
+      channelId: ch.id,
+      platform: "youtube",
+      remoteCommentId: "UgxCommunityAnswered",
+      videoRemoteId: "vid_airtags",
+      videoTitle: "How AirTags Find Your Lost Keys",
+      authorName: "ImigrentfromMars",
+      authorHandle: "@ImigrentfromMars",
+      text: "So in other words it's taking and using everyone's personal phones around it without permission.",
+      repliedByOwner: false,
+      authoritativeReplyState: true,
+      replies: [
+        {
+          id: "UgxCommunityAnswered.Reply1",
+          authorName: "HelpfulResponder",
+          authorHandle: "@HelpfulResponder",
+          authorAvatarUrl: "",
+          text: "It only relays an encrypted tiny ping anonymously, and you can opt out in Find My settings.",
+          publishedLabel: "2 hours ago",
+          likeCount: 3,
+          likedByOwner: false,
+          heartedByOwner: false,
+          isOwnerReply: false,
+        },
+      ],
+    });
+    assert.equal(resynced.comment.repliedByOwner, false);
+    assert.equal(resynced.comment.replies.length, 1);
+
+    // AI prompt must include the community reply context
+    const prompt = buildCommentReplyPrompt({
+      comment: resynced.comment,
+      channel: ch,
+    });
+    assert.match(prompt.user, /Existing replies in thread:/);
+    assert.match(prompt.user, /Community \(HelpfulResponder\): It only relays/);
+
+    // Reply reaction persistence on store
+    const heartedReply = store.recordCommentReplyReaction(
+      resynced.comment.id,
+      "UgxCommunityAnswered.Reply1",
+      { heartedByOwner: true, likedByOwner: true, likeCount: 4 },
+    );
+    assert.ok(heartedReply);
+    assert.equal(heartedReply.replies[0]?.heartedByOwner, true);
+    assert.equal(heartedReply.replies[0]?.likedByOwner, true);
+    assert.equal(heartedReply.replies[0]?.likeCount, 4);
+
+    // Invalid replyId on /react returns 404 before launching any browser
+    const badReplyReact = await fetch(`${base}/api/comments/${resynced.comment.id}/react`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "heart", replyId: "nonexistent-reply" }),
+    });
+    assert.equal(badReplyReact.status, 404);
+
+    // Handle / unhandle flow clears Needs Reply without writing a reply
+    const handleRes = await fetch(`${base}/api/comments/${resynced.comment.id}/handle`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ isHandled: true }),
+    }).then(r => r.json() as Promise<{ ok: boolean; comment: { isHandled: boolean }; summary: { needsReplyCount: number; handledCount: number } }>);
+    assert.equal(handleRes.ok, true);
+    assert.equal(handleRes.comment.isHandled, true);
+    assert.equal(handleRes.summary.needsReplyCount, 0);
+    assert.equal(handleRes.summary.handledCount, 1);
+
+    // Dismiss & restore flow
+    await fetch(`${base}/api/comments/${resynced.comment.id}/dismiss`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const dismissedList = await fetch(`${base}/api/comments?dismissedOnly=true`).then(
+      r => r.json() as Promise<{ ok: boolean; comments: Array<{ id: string }>; summary: { dismissedCount: number } }>,
+    );
+    assert.equal(dismissedList.comments.length, 1);
+    assert.equal(dismissedList.summary.dismissedCount, 1);
+
+    const restoreRes = await fetch(`${base}/api/comments/${resynced.comment.id}/restore`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    }).then(r => r.json() as Promise<{ ok: boolean; comment: { isDismissed: boolean }; summary: { dismissedCount: number; totalCount: number } }>);
+    assert.equal(restoreRes.ok, true);
+    assert.equal(restoreRes.comment.isDismissed, false);
+    assert.equal(restoreRes.summary.dismissedCount, 0);
+    assert.equal(restoreRes.summary.totalCount, 1);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

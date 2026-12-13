@@ -1,19 +1,29 @@
 import {
   Check,
   CheckCheck,
+  CheckCircle2,
   ExternalLink,
   Heart,
   MessageSquare,
   RefreshCw,
   Reply,
+  RotateCcw,
+  Search,
   Send,
   Sparkles,
   ThumbsUp,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import type { BootstrapPayload, ChannelComment, CommentReplySuggestion, PlatformDefinition } from "../types";
+import type {
+  BootstrapPayload,
+  ChannelComment,
+  CommentInboxSummary,
+  CommentReplyItem,
+  CommentReplySuggestion,
+  PlatformDefinition,
+} from "../types";
 import { PlatformIcon } from "./PlatformIcon";
 import { PlatformBadge } from "./PlatformPill";
 import type { NotifyFn } from "./ToastStack";
@@ -28,7 +38,7 @@ interface Props {
   onRefresh: () => Promise<void>;
 }
 
-type StatusFilter = "needs_reply" | "unread" | "replied" | "all";
+type StatusFilter = "needs_reply" | "unread" | "replied" | "handled" | "all" | "dismissed";
 
 function canCommentReply(platform: string): boolean {
   const p = platform.toLowerCase();
@@ -68,15 +78,19 @@ export function CommentsView({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>(() => {
     const items = data.comments?.items ?? [];
     const scopedNeedsReply = items.filter(
-      c => (activeChannelId === "all" || c.channelId === activeChannelId) && !c.repliedByOwner,
+      c => (activeChannelId === "all" || c.channelId === activeChannelId) && !c.repliedByOwner && !c.isHandled,
     ).length;
     const scopedTotal = items.filter(c => activeChannelId === "all" || c.channelId === activeChannelId).length;
     return scopedNeedsReply === 0 && scopedTotal > 0 ? "all" : "needs_reply";
   });
   const [userPickedFilter, setUserPickedFilter] = useState(false);
   const [platformFilter, setPlatformFilter] = useState<string>("all");
+  const [searchQuery, setSearchQuery] = useState("");
   const [syncing, setSyncing] = useState(false);
   const [reactingKey, setReactingKey] = useState<string | null>(null);
+  const [handlingId, setHandlingId] = useState<string | null>(null);
+  const [dismissedItems, setDismissedItems] = useState<ChannelComment[]>([]);
+  const [loadingDismissed, setLoadingDismissed] = useState(false);
   const [replyOpenId, setReplyOpenId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState("");
   const [sendingReply, setSendingReply] = useState(false);
@@ -88,11 +102,31 @@ export function CommentsView({
   const [aiError, setAiError] = useState<string | null>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
+  const fetchDismissed = useCallback(async () => {
+    setLoadingDismissed(true);
+    try {
+      const qs = new URLSearchParams({ dismissedOnly: "true", limit: "100" });
+      if (activeChannelId !== "all") qs.set("channelId", activeChannelId);
+      const res = await api.get<{ ok: boolean; comments: ChannelComment[] }>(`/api/comments?${qs.toString()}`);
+      setDismissedItems(res.comments ?? []);
+    } catch {
+      setDismissedItems([]);
+    } finally {
+      setLoadingDismissed(false);
+    }
+  }, [activeChannelId]);
+
+  useEffect(() => {
+    if (statusFilter === "dismissed") {
+      void fetchDismissed();
+    }
+  }, [statusFilter, fetchDismissed]);
+
   useEffect(() => {
     if (!focusedCommentId) return;
     const item = (data.comments?.items ?? []).find(c => c.id === focusedCommentId);
     if (item) {
-      if (item.repliedByOwner && statusFilter === "needs_reply") {
+      if ((item.repliedByOwner || item.isHandled) && statusFilter === "needs_reply") {
         setStatusFilter("all");
       }
       if (canCommentReply(item.platform)) {
@@ -102,17 +136,25 @@ export function CommentsView({
   }, [focusedCommentId, data.comments?.items, statusFilter]);
 
   const allItems = data.comments?.items ?? [];
-  const summary = data.comments?.summary ?? { unreadCount: 0, needsReplyCount: 0, totalCount: 0 };
+  const summary: CommentInboxSummary = data.comments?.summary ?? {
+    unreadCount: 0,
+    needsReplyCount: 0,
+    handledCount: 0,
+    dismissedCount: 0,
+    totalCount: 0,
+  };
 
   const scopedCounts = useMemo(() => {
     const scoped = allItems.filter(c => activeChannelId === "all" || c.channelId === activeChannelId);
     return {
       total: scoped.length,
-      needsReply: scoped.filter(c => !c.repliedByOwner).length,
+      needsReply: scoped.filter(c => !c.repliedByOwner && !c.isHandled).length,
       unread: scoped.filter(c => !c.isRead).length,
       replied: scoped.filter(c => c.repliedByOwner).length,
+      handled: scoped.filter(c => c.isHandled).length,
+      dismissed: activeChannelId === "all" ? summary.dismissedCount : dismissedItems.length,
     };
-  }, [allItems, activeChannelId]);
+  }, [allItems, activeChannelId, summary.dismissedCount, dismissedItems.length]);
 
   useEffect(() => {
     if (userPickedFilter) return;
@@ -129,24 +171,33 @@ export function CommentsView({
 
   const availablePlatforms = useMemo(() => {
     const set = new Set<string>();
-    for (const c of allItems) {
+    const source = statusFilter === "dismissed" ? dismissedItems : allItems;
+    for (const c of source) {
       if (activeChannelId === "all" || c.channelId === activeChannelId) {
         set.add(c.platform);
       }
     }
     return Array.from(set);
-  }, [allItems, activeChannelId]);
+  }, [allItems, dismissedItems, activeChannelId, statusFilter]);
 
   const visibleComments = useMemo<ChannelComment[]>(() => {
-    return allItems.filter(c => {
+    const source = statusFilter === "dismissed" ? dismissedItems : allItems;
+    const q = searchQuery.trim().toLowerCase();
+    return source.filter(c => {
       if (activeChannelId !== "all" && c.channelId !== activeChannelId) return false;
       if (platformFilter !== "all" && c.platform !== platformFilter) return false;
-      if (statusFilter === "needs_reply") return !c.repliedByOwner;
-      if (statusFilter === "unread") return !c.isRead;
-      if (statusFilter === "replied") return c.repliedByOwner;
+      if (statusFilter === "needs_reply" && (c.repliedByOwner || c.isHandled)) return false;
+      if (statusFilter === "unread" && c.isRead) return false;
+      if (statusFilter === "replied" && !c.repliedByOwner) return false;
+      if (statusFilter === "handled" && !c.isHandled) return false;
+      if (q) {
+        const replyBlob = (c.replies ?? []).map(r => `${r.authorName} ${r.text}`).join(" ");
+        const hay = `${c.authorName} ${c.authorHandle} ${c.text} ${c.videoTitle} ${c.ownerReplyText} ${replyBlob}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     });
-  }, [allItems, activeChannelId, platformFilter, statusFilter]);
+  }, [allItems, dismissedItems, activeChannelId, platformFilter, statusFilter, searchQuery]);
 
   const tabOptions = useMemo(
     () => [
@@ -217,6 +268,20 @@ export function CommentsView({
     }
   }
 
+  async function handleToggleHandled(c: ChannelComment) {
+    setHandlingId(c.id);
+    try {
+      const nextHandled = !c.isHandled;
+      await api.post(`/api/comments/${encodeURIComponent(c.id)}/handle`, { isHandled: nextHandled });
+      await onRefresh();
+      onNotify("success", nextHandled ? "Marked thread as handled." : "Moved thread back to active queue.");
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setHandlingId(null);
+    }
+  }
+
   async function handleDismiss(c: ChannelComment) {
     try {
       await api.post(`/api/comments/${encodeURIComponent(c.id)}/dismiss`, {});
@@ -227,13 +292,35 @@ export function CommentsView({
     }
   }
 
-  async function handleReact(c: ChannelComment, action: "like" | "heart") {
-    const key = `${c.id}:${action}`;
+  async function handleRestore(c: ChannelComment) {
+    setHandlingId(c.id);
+    try {
+      await api.post(`/api/comments/${encodeURIComponent(c.id)}/restore`, {});
+      await Promise.all([onRefresh(), fetchDismissed()]);
+      onNotify("success", "Restored comment to inbox.");
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setHandlingId(null);
+    }
+  }
+
+  async function handleReact(c: ChannelComment, action: "like" | "heart", reply?: CommentReplyItem) {
+    const key = reply ? `${c.id}:${reply.id}:${action}` : `${c.id}:${action}`;
     setReactingKey(key);
     try {
-      await api.post(`/api/comments/${encodeURIComponent(c.id)}/react`, { action });
+      await api.post(`/api/comments/${encodeURIComponent(c.id)}/react`, {
+        action,
+        replyId: reply?.id,
+      });
       await onRefresh();
-      onNotify("success", action === "heart" ? "Updated Creator Heart on YouTube." : `Updated Like on ${c.platform}.`);
+      const targetLabel = reply ? `${reply.authorName}'s reply` : "comment";
+      onNotify(
+        "success",
+        action === "heart"
+          ? `Updated Creator Heart on ${targetLabel}.`
+          : `Updated Like on ${targetLabel} (${c.platform}).`,
+      );
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -294,6 +381,29 @@ export function CommentsView({
     }
   }
 
+  function openComposerForReply(c: ChannelComment, mentionHandle?: string) {
+    setReplyOpenId(c.id);
+    if (mentionHandle) {
+      const clean = mentionHandle.startsWith("@") ? mentionHandle : `@${mentionHandle.replace(/^@+/, "")}`;
+      setReplyDraft(prev => (prev.trim().startsWith(clean) ? prev : `${clean} `));
+    } else {
+      setReplyDraft("");
+    }
+    setAiHint("");
+    setAiError(null);
+  }
+
+  const filterPills: Array<{ id: StatusFilter; label: string }> = [
+    { id: "needs_reply", label: `Needs Reply (${scopedCounts.needsReply})` },
+    { id: "unread", label: `Unread (${scopedCounts.unread})` },
+    { id: "replied", label: `Replied (${scopedCounts.replied})` },
+    { id: "handled", label: `Handled (${scopedCounts.handled})` },
+    { id: "all", label: `All (${scopedCounts.total})` },
+    ...(summary.dismissedCount > 0 || statusFilter === "dismissed"
+      ? [{ id: "dismissed" as const, label: `Dismissed (${summary.dismissedCount})` }]
+      : []),
+  ];
+
   return (
     <div className="space-y-5">
       {/* Top Bar: Single-row Channel Tabs + Inbox Controls */}
@@ -348,22 +458,15 @@ export function CommentsView({
         </div>
       </div>
 
-      {/* Filter Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      {/* Filter & Search Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <div
             role="group"
             aria-label="Filter comments by status"
-            className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5"
+            className="inline-flex flex-wrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5"
           >
-            {(
-              [
-                { id: "needs_reply", label: `Needs Reply (${scopedCounts.needsReply})` },
-                { id: "unread", label: `Unread (${scopedCounts.unread})` },
-                { id: "replied", label: `Replied (${scopedCounts.replied})` },
-                { id: "all", label: `All (${scopedCounts.total})` },
-              ] as const
-            ).map(opt => (
+            {filterPills.map(opt => (
               <button
                 key={opt.id}
                 type="button"
@@ -413,21 +516,42 @@ export function CommentsView({
           )}
         </div>
 
-        <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
-          Last synced {formatSyncTime(summary.lastSyncedAt)}
-        </span>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="relative min-w-[200px]">
+            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              placeholder="Search comments, replies, videos..."
+              aria-label="Search comments"
+              className="vsp-input w-full rounded-lg pl-8 pr-3 py-1 text-xs"
+            />
+          </div>
+          <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+            Last synced {formatSyncTime(summary.lastSyncedAt)}
+          </span>
+        </div>
       </div>
 
       {/* Comments Feed */}
-      {visibleComments.length === 0 ? (
+      {statusFilter === "dismissed" && loadingDismissed ? (
+        <div className="vsp-card px-5 py-10 text-center text-xs text-[var(--text-muted)]">
+          Loading dismissed comments...
+        </div>
+      ) : visibleComments.length === 0 ? (
         <div className="vsp-card px-5 py-12 text-center text-xs text-[var(--text-muted)]">
           <MessageSquare className="mx-auto mb-2 h-6 w-6 opacity-40" />
           <div className="font-medium text-[var(--text-secondary)]">
             {statusFilter === "needs_reply"
               ? "No unanswered comments in this view."
-              : "No comments match this filter."}
+              : statusFilter === "dismissed"
+                ? "No dismissed comments."
+                : "No comments match this filter."}
           </div>
-          <p className="mt-1">Click <span className="font-semibold text-[var(--text-primary)]">Sync Comments</span> to check YouTube Studio, TikTok Studio, and Reddit.</p>
+          <p className="mt-1">
+            Click <span className="font-semibold text-[var(--text-primary)]">Sync Comments</span> to check YouTube Studio, TikTok Studio, and Reddit.
+          </p>
           {statusFilter === "needs_reply" && scopedCounts.replied > 0 && (
             <button
               type="button"
@@ -450,6 +574,12 @@ export function CommentsView({
             const likeCapable = canCommentLike(c.platform);
             const heartCapable = canCommentHeart(c.platform);
             const replyCapable = canCommentReply(c.platform);
+            const replies = c.replies ?? [];
+            const communityReplies = replies.filter(r => !r.isOwnerReply);
+            const hasCommunityReply = communityReplies.length > 0;
+            const ownerReplyAlreadyInList =
+              Boolean(c.ownerReplyText) &&
+              replies.some(r => r.isOwnerReply && r.text.trim() === c.ownerReplyText.trim());
 
             return (
               <article
@@ -487,8 +617,18 @@ export function CommentsView({
                           {chName}
                         </span>
                         {c.repliedByOwner && (
-                          <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--status-green)]">
+                          <span className="whitespace-nowrap rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--status-green)]">
                             Replied
+                          </span>
+                        )}
+                        {!c.repliedByOwner && !c.isHandled && hasCommunityReply && (
+                          <span className="whitespace-nowrap rounded bg-sky-500/12 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-sky-400">
+                            Community Reply ({communityReplies.length})
+                          </span>
+                        )}
+                        {c.isHandled && (
+                          <span className="whitespace-nowrap rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-emerald-300">
+                            Handled
                           </span>
                         )}
                       </div>
@@ -504,24 +644,38 @@ export function CommentsView({
                   </div>
 
                   <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleRead(c)}
-                      title={c.isRead ? "Mark unread" : "Mark read"}
-                      className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      aria-label={c.isRead ? "Mark unread" : "Mark read"}
-                    >
-                      <Check className={`h-3.5 w-3.5 ${c.isRead ? "text-[var(--status-green)]" : ""}`} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDismiss(c)}
-                      title="Dismiss from inbox"
-                      className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-rose)]"
-                      aria-label="Dismiss comment"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
+                    {statusFilter === "dismissed" ? (
+                      <button
+                        type="button"
+                        disabled={handlingId === c.id}
+                        onClick={() => void handleRestore(c)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        Restore
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleRead(c)}
+                          title={c.isRead ? "Mark unread" : "Mark read"}
+                          className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          aria-label={c.isRead ? "Mark unread" : "Mark read"}
+                        >
+                          <Check className={`h-3.5 w-3.5 ${c.isRead ? "text-[var(--status-green)]" : ""}`} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDismiss(c)}
+                          title="Dismiss from inbox"
+                          className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-rose)]"
+                          aria-label="Dismiss comment"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
 
@@ -530,8 +684,101 @@ export function CommentsView({
                   {c.text}
                 </p>
 
-                {/* Stored Owner Reply Preview */}
-                {c.repliedByOwner && c.ownerReplyText && (
+                {/* Threaded Replies */}
+                {replies.length > 0 && (
+                  <div className="space-y-2 border-l-2 border-[var(--border-strong)] pl-3">
+                    {replies.map(rep => {
+                      const repLikeBusy = reactingKey === `${c.id}:${rep.id}:like`;
+                      const repHeartBusy = reactingKey === `${c.id}:${rep.id}:heart`;
+                      return (
+                        <div key={rep.id} className="vsp-subcard space-y-2 rounded-lg px-3 py-2.5 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2">
+                              {rep.authorAvatarUrl ? (
+                                <img
+                                  src={rep.authorAvatarUrl}
+                                  alt=""
+                                  className="h-5 w-5 shrink-0 rounded-full border border-[var(--border-subtle)] object-cover"
+                                />
+                              ) : (
+                                <PlatformIcon platformId={c.platform} platform={pDef} size="xs" />
+                              )}
+                              <span className="truncate font-semibold text-[var(--text-primary)]">
+                                {rep.authorName}
+                              </span>
+                              {rep.isOwnerReply ? (
+                                <span className="whitespace-nowrap rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold uppercase tracking-wider text-[var(--status-green)]">
+                                  You
+                                </span>
+                              ) : (
+                                <span className="whitespace-nowrap rounded bg-sky-500/12 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-sky-400">
+                                  Community Reply
+                                </span>
+                              )}
+                              {rep.publishedLabel && (
+                                <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                                  · {rep.publishedLabel}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <p className="whitespace-pre-wrap leading-relaxed text-[var(--text-secondary)]">
+                            {rep.text}
+                          </p>
+
+                          {!rep.isOwnerReply && statusFilter !== "dismissed" && (likeCapable || heartCapable || replyCapable) && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                              {likeCapable && (
+                                <button
+                                  type="button"
+                                  disabled={repLikeBusy}
+                                  onClick={() => void handleReact(c, "like", rep)}
+                                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono-num text-[10px] font-medium transition ${
+                                    rep.likedByOwner
+                                      ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                  }`}
+                                >
+                                  <ThumbsUp className="h-2.5 w-2.5" />
+                                  <span>{rep.likedByOwner ? "Liked" : "Like"}{rep.likeCount > 0 ? ` (${rep.likeCount})` : ""}</span>
+                                </button>
+                              )}
+                              {heartCapable && (
+                                <button
+                                  type="button"
+                                  disabled={repHeartBusy}
+                                  onClick={() => void handleReact(c, "heart", rep)}
+                                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-medium transition ${
+                                    rep.heartedByOwner
+                                      ? "border-rose-500/45 bg-rose-500/12 text-[var(--status-rose)]"
+                                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--status-rose)]"
+                                  }`}
+                                >
+                                  <Heart className={`h-2.5 w-2.5 ${rep.heartedByOwner ? "fill-current" : ""}`} />
+                                  <span>{rep.heartedByOwner ? "Hearted" : "Heart"}</span>
+                                </button>
+                              )}
+                              {replyCapable && (
+                                <button
+                                  type="button"
+                                  onClick={() => openComposerForReply(c, rep.authorHandle || rep.authorName)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                >
+                                  <Reply className="h-2.5 w-2.5" />
+                                  <span>Reply</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Legacy / Fallback Owner Reply Preview when not duplicated in replies[] */}
+                {c.repliedByOwner && c.ownerReplyText && !ownerReplyAlreadyInList && (
                   <div className="vsp-subcard flex items-start gap-2 rounded-lg px-3 py-2 text-xs">
                     <PlatformIcon platformId={c.platform} platform={pDef} size="sm" />
                     <div className="min-w-0 flex-1">
@@ -543,60 +790,90 @@ export function CommentsView({
                   </div>
                 )}
 
+                {c.replyCount > 0 && replies.length === 0 && !c.ownerReplyText && (
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    {c.replyCount} {c.replyCount === 1 ? "reply exists" : "replies exist"} on platform; click Sync Comments to load them.
+                  </div>
+                )}
+
                 {/* Actions Row */}
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {likeCapable && (
-                      <button
-                        type="button"
-                        disabled={reactingKey === `${c.id}:like`}
-                        onClick={() => void handleReact(c, "like")}
-                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-mono-num text-[11px] font-medium transition ${
-                          c.likedByOwner
-                            ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
-                            : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        <ThumbsUp className="h-3 w-3" />
-                        <span>{c.likedByOwner ? "Liked" : "Like"}{c.likeCount > 0 ? ` (${c.likeCount})` : ""}</span>
-                      </button>
-                    )}
+                    {statusFilter !== "dismissed" && (
+                      <>
+                        {likeCapable && (
+                          <button
+                            type="button"
+                            disabled={reactingKey === `${c.id}:like`}
+                            onClick={() => void handleReact(c, "like")}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-mono-num text-[11px] font-medium transition ${
+                              c.likedByOwner
+                                ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                            }`}
+                          >
+                            <ThumbsUp className="h-3 w-3" />
+                            <span>{c.likedByOwner ? "Liked" : "Like"}{c.likeCount > 0 ? ` (${c.likeCount})` : ""}</span>
+                          </button>
+                        )}
 
-                    {heartCapable && (
-                      <button
-                        type="button"
-                        disabled={reactingKey === `${c.id}:heart`}
-                        onClick={() => void handleReact(c, "heart")}
-                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
-                          c.heartedByOwner
-                            ? "border-rose-500/45 bg-rose-500/12 text-[var(--status-rose)]"
-                            : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--status-rose)]"
-                        }`}
-                      >
-                        <Heart className={`h-3 w-3 ${c.heartedByOwner ? "fill-current" : ""}`} />
-                        <span>{c.heartedByOwner ? "Hearted" : "Heart"}</span>
-                      </button>
-                    )}
+                        {heartCapable && (
+                          <button
+                            type="button"
+                            disabled={reactingKey === `${c.id}:heart`}
+                            onClick={() => void handleReact(c, "heart")}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                              c.heartedByOwner
+                                ? "border-rose-500/45 bg-rose-500/12 text-[var(--status-rose)]"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--status-rose)]"
+                            }`}
+                          >
+                            <Heart className={`h-3 w-3 ${c.heartedByOwner ? "fill-current" : ""}`} />
+                            <span>{c.heartedByOwner ? "Hearted" : "Heart"}</span>
+                          </button>
+                        )}
 
-                    {replyCapable && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const nextOpen = isReplying ? null : c.id;
-                          setReplyOpenId(nextOpen);
-                          setReplyDraft("");
-                          setAiHint("");
-                          setAiError(null);
-                        }}
-                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
-                          isReplying
-                            ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
-                            : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        <Reply className="h-3 w-3" />
-                        <span>{c.repliedByOwner ? "Reply Again" : "Reply"}</span>
-                      </button>
+                        {replyCapable && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isReplying) {
+                                setReplyOpenId(null);
+                                setReplyDraft("");
+                                setAiHint("");
+                                setAiError(null);
+                              } else {
+                                openComposerForReply(c);
+                              }
+                            }}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
+                              isReplying
+                                ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                            }`}
+                          >
+                            <Reply className="h-3 w-3" />
+                            <span>{c.repliedByOwner ? "Reply Again" : "Reply"}</span>
+                          </button>
+                        )}
+
+                        {!c.repliedByOwner && (
+                          <button
+                            type="button"
+                            disabled={handlingId === c.id}
+                            onClick={() => void handleToggleHandled(c)}
+                            title={c.isHandled ? "Move back to Needs Reply" : "Mark handled without writing a reply"}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                              c.isHandled
+                                ? "border-emerald-500/40 bg-emerald-500/12 text-[var(--status-green)]"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                            }`}
+                          >
+                            <CheckCircle2 className="h-3 w-3" />
+                            <span>{c.isHandled ? "Handled" : "Mark Handled"}</span>
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
 
@@ -614,7 +891,7 @@ export function CommentsView({
                 </div>
 
                 {/* Inline Live Reply Composer */}
-                {isReplying && (() => {
+                {isReplying && statusFilter !== "dismissed" && (() => {
                   const aiBundle = suggestionsByComment[c.id];
                   const isSuggesting = suggestingId === c.id;
                   const hasAiKey = data.aiSettings?.hasApiKey ?? false;
@@ -626,7 +903,7 @@ export function CommentsView({
                           type="text"
                           value={aiHint}
                           onChange={e => setAiHint(e.target.value)}
-                          placeholder="Optional angle (e.g. recommend Qwen2.5-Coder 32B Q4)..."
+                          placeholder="Optional angle (e.g. thank community responder, add detail)..."
                           className="vsp-input min-w-[200px] flex-1 rounded-lg px-2.5 py-1 text-[11px]"
                         />
                         <button

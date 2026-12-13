@@ -572,7 +572,7 @@ export function App() {
                 <span className="h-2 w-2 rounded-full bg-emerald-400" />
                 {data?.mode === "docker" ? "Docker Node" : "Local Node"}
               </span>
-              <span className="font-mono-num">v{data?.version ?? "1.2.1"}</span>
+              <span className="font-mono-num">v{data?.version ?? "1.8.0"}</span>
             </div>
           )}
         </div>
@@ -644,7 +644,12 @@ export function App() {
               <h1 className="text-base font-semibold tracking-tight text-[var(--text-primary)]">{navMeta.label}</h1>
               <p className="text-[11px] text-[var(--text-muted)]">
                 {data
-                  ? `${data.summary.channels} workspaces · ${data.summary.totalJobs} queue items${lastSyncedAt ? ` · Synced ${lastSyncedAt}` : ""}`
+                  ? (() => {
+                      const bs = data.summary.jobsByStatus ?? {};
+                      const qCount = (bs.queued ?? 0) + (bs.scheduled ?? 0) + (bs.running ?? 0);
+                      const pCount = bs.published ?? 0;
+                      return `${data.summary.channels} workspaces · ${qCount} queued · ${pCount} published${lastSyncedAt ? ` · Synced ${lastSyncedAt}` : ""}`;
+                    })()
                   : "Loading workspace..."}
               </p>
             </div>
@@ -874,6 +879,13 @@ export function App() {
               onOpenNewChannel={() => setNewChannelOpen(true)}
               onNavigateChannels={() => navigateView("channels")}
               onNavigateCalendar={() => navigateView("calendar")}
+              onNavigateAnalytics={() => navigateView("analytics")}
+              onNavigateQueue={() => navigateView("queue")}
+              onNavigateComments={(chId, focusId) => {
+                if (chId) selectWorkspace(chId);
+                setFocusedCommentId(focusId ?? null);
+                navigateView("comments");
+              }}
               onOpenLiveBrowser={setLiveSession}
               onNotify={pushToast}
               onRefresh={() => loadData(false)}
@@ -921,6 +933,7 @@ export function App() {
             <ChannelsView
               data={data}
               activeChannelId={activeChannelId}
+              onSelectChannel={selectWorkspace}
               onOpenLiveBrowser={setLiveSession}
               onNotify={pushToast}
               onRefresh={() => loadData(false)}

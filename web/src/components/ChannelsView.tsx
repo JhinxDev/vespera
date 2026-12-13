@@ -1,6 +1,6 @@
 import { Check, ExternalLink, Eye, FolderPlus, Globe, Link2, Monitor, Pencil, Plus, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, formatRelativeTime, normalizeUrlInput, statusColorClasses } from "../api";
+import { api, formatRelativeTime, formatTime12h, normalizeUrlInput, statusColorClasses } from "../api";
 import type { BootstrapPayload, ChannelConfig, ChannelConnection, LiveBrowserSession, PlatformDefinition } from "../types";
 import { NewChannelModal } from "./NewChannelModal";
 import { PlatformIcon } from "./PlatformIcon";
@@ -9,6 +9,7 @@ import type { NotifyFn } from "./ToastStack";
 interface Props {
   data: BootstrapPayload;
   activeChannelId?: string;
+  onSelectChannel?: (channelId: string) => void;
   onOpenLiveBrowser: (session: LiveBrowserSession) => void;
   onNotify: NotifyFn;
   onRefresh: () => Promise<void>;
@@ -16,7 +17,7 @@ interface Props {
 
 const PRIORITY_IDS = new Set(["facebook", "tiktok", "reddit", "instagram", "youtube", "x", "threads"]);
 
-export function ChannelsView({ data, activeChannelId = "all", onOpenLiveBrowser, onNotify, onRefresh }: Props) {
+export function ChannelsView({ data, activeChannelId = "all", onSelectChannel, onOpenLiveBrowser, onNotify, onRefresh }: Props) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const pollTimersRef = useRef<number[]>([]);
 
@@ -68,6 +69,14 @@ export function ChannelsView({ data, activeChannelId = "all", onOpenLiveBrowser,
       return data.channels.find(c => c.id === activeChannelId) ?? data.channels[0];
     }
     return data.channels[0];
+  }, [data.channels, activeChannelId]);
+
+  const visibleChannels = useMemo(() => {
+    if (activeChannelId !== "all") {
+      const filtered = data.channels.filter(c => c.id === activeChannelId);
+      if (filtered.length > 0) return filtered;
+    }
+    return data.channels;
   }, [data.channels, activeChannelId]);
 
   async function handleConnectSingle(channelId: string, platform?: string, customUrl?: string) {
@@ -369,10 +378,28 @@ export function ChannelsView({ data, activeChannelId = "all", onOpenLiveBrowser,
         )}
       </div>
 
+      {activeChannelId !== "all" && visibleChannels.length === 1 && (
+        <div className="vsp-card flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs">
+          <span className="text-[var(--text-secondary)]">
+            Showing workspace <strong className="text-[var(--text-primary)]">{visibleChannels[0].name}</strong>
+          </span>
+          {onSelectChannel && (
+            <button
+              type="button"
+              onClick={() => onSelectChannel("all")}
+              className="rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-white"
+            >
+              Show All Channels ({data.channels.length})
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Workspace Cards: Stack clean rows with wrapped action bars so nothing clips at 1024/1280/1440px */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-        {data.channels.map(channel => {
+        {visibleChannels.map(channel => {
           const customUrl = customLaunchUrls[channel.id] ?? "";
+          const channelGroup = data.analytics.intelligence.channelBreakdown?.find(g => g.channelId === channel.id);
           return (
             <div key={channel.id} className="vsp-card flex flex-col p-5">
               <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--border-subtle)] pb-3.5">
@@ -386,7 +413,7 @@ export function ChannelsView({ data, activeChannelId = "all", onOpenLiveBrowser,
                     )}
                   </div>
                   <p className="mt-0.5 font-mono-num text-[11px] text-[var(--text-muted)]">
-                    id: {channel.id} · slot {channel.defaultPostTime} ({channel.timezone})
+                    Daily slot {formatTime12h(channel.defaultPostTime)} · {channel.timezone}
                   </p>
                 </div>
 
@@ -446,6 +473,7 @@ export function ChannelsView({ data, activeChannelId = "all", onOpenLiveBrowser,
                 {channel.connections.map(conn => {
                   const pDef = platformById.get(conn.platform);
                   const isEditingHandle = editingConnId === conn.id;
+                  const platMetrics = channelGroup?.platforms.find(p => p.platform === conn.platform);
                   return (
                     <div
                       key={conn.id}
@@ -526,6 +554,11 @@ export function ChannelsView({ data, activeChannelId = "all", onOpenLiveBrowser,
                           )}
                           <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[10px] text-[var(--text-muted)] font-mono-num">
                             <span>Verified {formatRelativeTime(conn.lastCheckedAt)}</span>
+                            {platMetrics && (
+                              <span className="text-[var(--text-secondary)]">
+                                · {platMetrics.followers !== undefined ? `${platMetrics.followers.toLocaleString()} followers` : "0 followers"} · {platMetrics.views.toLocaleString()} views
+                              </span>
+                            )}
                             {typeof conn.metadata?.youtubeChannelId === "string" && conn.metadata.youtubeChannelId && (
                               <span
                                 className="rounded px-1.5 py-0.2 border border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
@@ -716,6 +749,9 @@ export function ChannelsView({ data, activeChannelId = "all", onOpenLiveBrowser,
         onClose={() => setShowNewChannelModal(false)}
         onCreated={async newId => {
           await onRefresh();
+          if (activeChannelId !== "all" && activeChannelId !== newId && onSelectChannel) {
+            onSelectChannel(newId);
+          }
           onNotify("success", `Created workspace '${newId}' with starter platforms.`);
         }}
       />

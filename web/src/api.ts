@@ -92,6 +92,35 @@ export function formatTimeDisplay(isoOrDatetime: string): string {
   return m ? m[1] : isoOrDatetime.slice(0, 10);
 }
 
+export function formatTime12h(isoOrTime: string): string {
+  const m = /(?:T|^)(\d{2}):(\d{2})/.exec(isoOrTime.trim());
+  if (!m) return formatTimeDisplay(isoOrTime);
+  const hh = Number(m[1]);
+  const mm = m[2];
+  if (!Number.isFinite(hh)) return formatTimeDisplay(isoOrTime);
+  const period = hh >= 12 ? "PM" : "AM";
+  const hr12 = hh % 12 === 0 ? 12 : hh % 12;
+  return `${hr12}:${mm} ${period}`;
+}
+
+export function formatRelativeDateLabel(isoDate: string, todayIso = new Date().toLocaleDateString("en-CA")): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return isoDate;
+  const [ty, tm, td] = todayIso.split("-").map(Number);
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const todayMs = Date.UTC(ty, (tm || 1) - 1, td || 1);
+  const targetMs = Date.UTC(y, (m || 1) - 1, d || 1);
+  const diffDays = Math.round((targetMs - todayMs) / 86_400_000);
+  if (diffDays === 0) return "Today";
+  if (diffDays === 1) return "Tomorrow";
+  if (diffDays === -1) return "Yesterday";
+  return new Date(targetMs).toLocaleDateString("en-US", {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  });
+}
+
 export function formatBytesCompact(bytes?: number): string {
   if (!bytes || bytes <= 0) return "No file";
   const mb = bytes / (1024 * 1024);

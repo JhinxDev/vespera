@@ -45,6 +45,14 @@ export function buildCommentReplyPrompt(input: {
     `Viewer (${comment.authorName}): ${comment.text}`,
   ].filter(Boolean);
 
+  if (Array.isArray(comment.replies) && comment.replies.length > 0) {
+    userLines.push("Existing replies in thread:");
+    for (const rep of comment.replies.slice(0, 4)) {
+      const roleTag = rep.isOwnerReply ? "Creator" : `Community (${rep.authorName})`;
+      userLines.push(`- ${roleTag}: ${rep.text}`);
+    }
+  }
+
   if (playbook) {
     if (playbook.hookFormula) {
       userLines.push(`Channel voice / hook note: ${playbook.hookFormula}`);

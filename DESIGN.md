@@ -1,6 +1,6 @@
 # Vespera Design System (`DESIGN.md`)
 
-Updated: 2026-12-07
+Updated: 2026-12-13
 
 ## 1. Visual Direction & Brand Identity
 
@@ -60,12 +60,12 @@ Updated: 2026-12-07
   - `SYSTEM`: Automations, API & MCP
   - Top bar includes working `⌘K` / `Ctrl+K` Command Search Modal, workspace scope switcher, theme switch, Notification Center bell popover (`[popover="auto"]` tethered via CSS anchor positioning with `@supports` fixed fallback), and refresh control.
 - **Overview (Default Home):**
-  - Overview includes scoped KPI reach & follower chips, channel-first active platform tiles with live Followers/Views metrics, tightened `Channel Release Readiness` (zero vertical void, accurate queued-episode vs published counts), and `Publishing Overview` 7-day cadence bars (excluding cancelled jobs).
+  - Overview includes a `7D`/`30D`/`90D`/`All` timeframe selector, compact `Needs Attention` strip, explicit-unit KPI reach & follower chips (`+X views`, `views/day`, lifetime total), independent `Active Platforms` tabs, a dual-mode `Views Growth` / `7-Day Schedule` bento with stacked episode bars and clicked-day episodes, `Channel Release Readiness` 14-day queue runway bars with per-channel growth and unread comment links, and `Upcoming Releases` with friendly channel names and `Today`/`Tomorrow` relative dates.
   - Analytics uses a clean 3-tab structure (`Overview`, `Niche Benchmarks`, `Playbook & Learnings`) with channel `tablist` + `7D`/`30D`/`90D`/`All` timeframe filters, Daily/Weekly/Monthly views-pace & gains SVG charts, a 3-item Channel Pulse card, collapsible native `<details>` channel platform & learnings disclosures, Niche Peer outlier benchmark cards with one-click learning promotion, and a container-responsive content table.
 - **Channels & Connect + Dedicated `/connect` App Route:**
-  - Quick platform icon bar, `Verify All Workspaces` + Watchdog status chip, auth-method provenance badges (`Live Browser`, `OAuth2`, `Cookie Sync`), verification freshness (`Verified X ago`), wrapped workspace cards (zero horizontal clipping at `1024px`, `1280px`, `1440px`), and a standalone frameless `/connect` web view.
+  - Quick platform icon bar, `Verify All Workspaces` + Watchdog status chip, auth-method provenance badges (`Live Browser`, `OAuth2`, `Cookie Sync`), verification freshness (`Verified X ago`), live followers/views per platform, workspace-scoped filtering, wrapped workspace cards (zero horizontal clipping at `1024px`, `1280px`, `1440px`), and a standalone frameless `/connect` web view.
 - **Comments Inbox (`/comments`) & Automations (`/automations`):**
-  - Scoped `Needs Reply`, `Unread`, `Replied`, and `All` filter bar with counts and smart default to `All` when no unanswered comments remain; inline live reply composer with optional angle hint and 3 editable AI Reply Suggestion draft cards; and an `AI Reply Assistant` settings card alongside `Comments Auto-Sync` under `Watchdog & Sync`.
+  - Scoped `Needs Reply`, `Unread`, `Replied`, `Handled`, `All`, and `Dismissed` filter bar with counts, inline search, smart default to `All` when no unanswered comments remain, full indented threaded replies with per-reply `Like`, YouTube `Heart`, and `@mention` `Reply` actions, 1-click `Mark Handled` and `Restore`, inline live reply composer with optional angle hint and 3 editable AI Reply Suggestion draft cards; and an `AI Reply Assistant` settings card alongside `Comments Auto-Sync` under `Watchdog & Sync`.
 
 ## 5. Motion, Accessibility & Verification Checklist
 

@@ -1443,11 +1443,23 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         const platform = url.searchParams.get("platform") ?? undefined;
         const unreadOnly = url.searchParams.get("unreadOnly") === "true";
         const needsReplyOnly = url.searchParams.get("needsReplyOnly") === "true";
+        const handledOnly = url.searchParams.get("handledOnly") === "true";
+        const dismissedOnly = url.searchParams.get("dismissedOnly") === "true";
+        const includeDismissed = url.searchParams.get("includeDismissed") === "true";
         const rawLimit = Number(url.searchParams.get("limit"));
         const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 100;
         sendJson(res, 200, {
           ok: true,
-          comments: store.listChannelComments({ channelId, platform, unreadOnly, needsReplyOnly, limit }),
+          comments: store.listChannelComments({
+            channelId,
+            platform,
+            unreadOnly,
+            needsReplyOnly,
+            handledOnly,
+            dismissedOnly,
+            includeDismissed,
+            limit,
+          }),
           summary: store.commentSummary(channelId),
         });
         return;
@@ -1506,6 +1518,29 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         return;
       }
 
+      const commentRestoreMatch = /^\/api\/comments\/([a-zA-Z0-9_-]+)\/restore$/.exec(pathname);
+      if (commentRestoreMatch && method === "POST") {
+        const comment = store.restoreComment(commentRestoreMatch[1]);
+        if (!comment) {
+          sendJson(res, 404, { ok: false, error: `Unknown comment '${commentRestoreMatch[1]}'.` });
+          return;
+        }
+        sendJson(res, 200, { ok: true, comment, summary: store.commentSummary() });
+        return;
+      }
+
+      const commentHandleMatch = /^\/api\/comments\/([a-zA-Z0-9_-]+)\/handle$/.exec(pathname);
+      if (commentHandleMatch && method === "POST") {
+        const body = await readBodyJson<{ isHandled?: boolean }>(req).catch(() => ({} as { isHandled?: boolean }));
+        const comment = store.markCommentHandled(commentHandleMatch[1], body.isHandled !== false);
+        if (!comment) {
+          sendJson(res, 404, { ok: false, error: `Unknown comment '${commentHandleMatch[1]}'.` });
+          return;
+        }
+        sendJson(res, 200, { ok: true, comment, summary: store.commentSummary() });
+        return;
+      }
+
       const commentReplyMatch = /^\/api\/comments\/([a-zA-Z0-9_-]+)\/reply$/.exec(pathname);
       if (commentReplyMatch && method === "POST") {
         const existing = store.getChannelComment(commentReplyMatch[1]);
@@ -1532,13 +1567,18 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 404, { ok: false, error: `Unknown comment '${commentReactMatch[1]}'.` });
           return;
         }
-        const body = await readBodyJson<{ action?: string }>(req);
+        const body = await readBodyJson<{ action?: string; replyId?: string }>(req);
         if (body.action !== "like" && body.action !== "heart") {
           sendJson(res, 400, { ok: false, error: "action must be 'like' or 'heart'." });
           return;
         }
+        const replyId = typeof body.replyId === "string" && body.replyId.trim() ? body.replyId.trim() : undefined;
+        if (replyId && !existing.replies.some(r => r.id === replyId)) {
+          sendJson(res, 404, { ok: false, error: `Unknown reply '${replyId}' on comment '${existing.id}'.` });
+          return;
+        }
         assertNoLiveBrowserCollision(existing.channelId);
-        const comment = await reactToChannelComment(store, existing.id, body.action);
+        const comment = await reactToChannelComment(store, existing.id, body.action, replyId);
         sendJson(res, 200, { ok: true, comment, summary: store.commentSummary() });
         return;
       }
