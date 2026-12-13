@@ -4,6 +4,13 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.8.0 - 2026-12-13
+
+- **Threaded Comment Replies & Per-Reply Reactions**: scrape and store nested child replies (`replies_json`, `CommentReplyItem`) across YouTube Studio and Reddit, distinguish channel-owner replies (`isAuthorMatchingChannelOwner`) from community replies so viewer replies no longer falsely clear `Needs Reply`, include thread context in AI reply prompts, and support live per-reply `Like`, YouTube `Creator Heart`, and `@mention` reply actions (`POST /api/comments/:id/react` with `replyId`, MCP `vespera_react_comment`).
+- **Comments Inbox Handled, Search & Dismissed Recovery**: add 1-click `Mark Handled` (`POST /api/comments/:id/handle`, `Handled` tab), live search across comments, replies, and videos, and a `Dismissed` recovery tab with 1-click `Restore` (`POST /api/comments/:id/restore`).
+- **Overview Timeframe, Dual-Mode Bento & Queue Runway**: add `7D` / `30D` / `90D` / `All` timeframe controls on Overview, explicit units (`views`, `followers`, `views/day`) everywhere, independent `Active Platforms` channel tabs, a compact `Needs Attention` strip, a dual-mode `Views Growth` / `7-Day Schedule` card showing stacked episode bars and the exact clicked day's episodes, and 14-day `Queue Runway` bars in `Channel Release Readiness` alongside friendly channel names and `Today`/`Tomorrow` labels in `Upcoming Releases`.
+- **Full-App UX & Readability Polish**: show accurate `queued · published` counts in the top header, anchor `Calendar` to Monday with clickable day pills, `Today` jump, and Monday-first Month grid headers, add a `Queue` summary strip with scoped filter counts and urgency sorting, keep `Analytics` timeframe deltas explicit, and filter `Channels & Connect` by the active workspace selector with live follower/view metrics.
+
 ## 1.7.1 - 2026-12-07
 
 - **YouTube Studio Post-Submit Attestation Settle Window**: wait `4000ms` after `create_comment_reply` confirmation (and `1500ms` after reaction confirmations) before closing the browser context so YouTube Studio's post-reply attestation calls (`att/get`, `att/esr`, `ars/grst`) complete reliably.

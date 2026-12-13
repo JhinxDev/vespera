@@ -421,10 +421,12 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                 Views ({range.toUpperCase()})
               </div>
               <div className={`mt-1 text-2xl font-semibold tabular-nums ${timeSeries.viewsGained > 0 ? "text-[var(--status-green)]" : ""}`}>
-                {timeSeries.viewsGained > 0 ? `+${timeSeries.viewsGained.toLocaleString()}` : report.summary.totalViews.toLocaleString()}
+                {range === "all"
+                  ? `${report.summary.totalViews.toLocaleString()} views`
+                  : `+${timeSeries.viewsGained.toLocaleString()} views`}
               </div>
               <div className="mt-0.5 font-mono-num text-[11px] text-[var(--text-muted)]">
-                {report.summary.totalViews.toLocaleString()} lifetime total
+                {report.summary.totalViews.toLocaleString()} lifetime views
               </div>
             </div>
 
@@ -707,7 +709,7 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                       <div className="mt-0.5 flex items-baseline justify-between gap-2">
                         <span className="truncate font-medium text-[var(--text-primary)]">{report.topVideos[0].title}</span>
                         <span className="shrink-0 font-mono-num font-semibold text-[var(--status-green)]">
-                          {report.topVideos[0].views.toLocaleString()}
+                          {report.topVideos[0].views.toLocaleString()} views
                         </span>
                       </div>
                     ) : (
@@ -723,7 +725,7 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                       <div className="mt-0.5 flex items-baseline justify-between gap-2">
                         <span className="truncate text-[var(--text-secondary)]">{report.titleInsights[0].bucket}</span>
                         <span className="shrink-0 font-mono-num font-semibold text-[var(--text-primary)]">
-                          {report.titleInsights[0].avgViews.toLocaleString()} avg
+                          {report.titleInsights[0].avgViews.toLocaleString()} avg views
                         </span>
                       </div>
                     ) : (
@@ -797,18 +799,20 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                             {range.toUpperCase()} Views
                           </div>
                           <div className={`font-semibold ${delta && delta.viewsGained > 0 ? "text-[var(--status-green)]" : ""}`}>
-                            {delta && delta.viewsGained > 0 ? `+${delta.viewsGained.toLocaleString()}` : ch.totalViews.toLocaleString()}
+                            {range === "all"
+                              ? `${ch.totalViews.toLocaleString()} views`
+                              : `+${(delta?.viewsGained ?? 0).toLocaleString()} views`}
                           </div>
                         </div>
                         <div>
                           <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Views/Day</div>
                           <div className="font-semibold text-[var(--accent-primary)]">
-                            {(delta?.viewsPerDay ?? 0).toLocaleString()}
+                            {(delta?.viewsPerDay ?? 0).toLocaleString()} / day
                           </div>
                         </div>
                         <div>
                           <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Total</div>
-                          <div className="font-semibold">{ch.totalViews.toLocaleString()}</div>
+                          <div className="font-semibold">{ch.totalViews.toLocaleString()} views</div>
                         </div>
                         <div>
                           <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Followers</div>
@@ -911,9 +915,9 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                                   </div>
                                 </div>
                                 <div className="shrink-0 text-right font-mono-num">
-                                  <div className="font-semibold">{plat.views.toLocaleString()}</div>
+                                  <div className="font-semibold">{plat.views.toLocaleString()} views</div>
                                   <div className="text-[10px] text-[var(--status-sky)]">
-                                    {plat.followers !== undefined ? `${plat.followers.toLocaleString()} fol` : "—"}
+                                    {plat.followers !== undefined ? `${plat.followers.toLocaleString()} followers` : "—"}
                                   </div>
                                 </div>
                               </div>

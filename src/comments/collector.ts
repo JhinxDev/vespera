@@ -15,7 +15,7 @@ import {
 import { parseCompactMetric, parseRedditAboutJson } from "../analytics/collector.js";
 import { dispatchWebhookEvent } from "../automations/engine.js";
 import type { VesperaStore } from "../db.js";
-import type { ChannelComment, ChannelConfig, ChannelConnection } from "../types.js";
+import type { ChannelComment, ChannelConfig, ChannelConnection, CommentReplyItem } from "../types.js";
 
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -37,6 +37,37 @@ export interface ExtractedCommentDraft {
   likedByOwner: boolean;
   heartedByOwner: boolean;
   repliedByOwner: boolean;
+  replies: CommentReplyItem[];
+  authoritativeReplyState?: boolean;
+}
+
+function normalizeOwnerToken(raw?: string): string {
+  return (raw ?? "").trim().replace(/^@+|^u\//i, "").toLowerCase().replace(/\s+/g, " ");
+}
+
+function slugOwnerToken(raw?: string): string {
+  return normalizeOwnerToken(raw).replace(/[^a-z0-9]/g, "");
+}
+
+export function isAuthorMatchingChannelOwner(input: {
+  authorName: string;
+  authorHandle?: string;
+  expectedHandle?: string;
+  expectedChannelName?: string;
+  hasCreatorBadge?: boolean;
+}): boolean {
+  if (input.hasCreatorBadge) return true;
+  const authorCandidates = [normalizeOwnerToken(input.authorHandle), normalizeOwnerToken(input.authorName)].filter(Boolean);
+  const expectedCandidates = [normalizeOwnerToken(input.expectedHandle), normalizeOwnerToken(input.expectedChannelName)].filter(Boolean);
+  for (const a of authorCandidates) {
+    for (const e of expectedCandidates) {
+      if (a === e) return true;
+      const aSlug = slugOwnerToken(a);
+      const eSlug = slugOwnerToken(e);
+      if (aSlug.length >= 4 && aSlug === eSlug) return true;
+    }
+  }
+  return false;
 }
 
 export function buildStableCommentId(videoId: string, author: string, text: string): string {
@@ -94,15 +125,35 @@ export function parseRedditPostCommentsJson(
       if (!id || !body || body === "[deleted]" || body === "[removed]") continue;
 
       const isOwner = ownerClean && author.toLowerCase() === ownerClean;
-      let ownerReplied = false;
       const repliesObj = d.replies as Record<string, unknown> | undefined;
       const replyChildren = ((repliesObj?.data as Record<string, unknown> | undefined)?.children ?? []) as unknown[];
+      const replies: CommentReplyItem[] = [];
       for (const rc of replyChildren) {
+        if (!rc || typeof rc !== "object" || (rc as Record<string, unknown>).kind !== "t1") continue;
         const rd = ((rc as Record<string, unknown>)?.data ?? {}) as Record<string, unknown>;
-        if (ownerClean && String(rd.author ?? "").trim().toLowerCase() === ownerClean) {
-          ownerReplied = true;
-        }
+        const rId = String(rd.id ?? "").trim();
+        const rAuthor = String(rd.author ?? "").trim();
+        const rBody = String(rd.body ?? "").trim();
+        if (!rId || !rBody || rBody === "[deleted]" || rBody === "[removed]") continue;
+        const rIsOwner = Boolean(ownerClean && rAuthor.toLowerCase() === ownerClean);
+        const rCreatedUtc = typeof rd.created_utc === "number" ? new Date(rd.created_utc * 1000).toISOString() : undefined;
+        const rPermalink = rd.permalink ? `https://www.reddit.com${String(rd.permalink)}` : post.url;
+        replies.push({
+          id: rId,
+          authorName: `u/${rAuthor}`,
+          authorHandle: `u/${rAuthor}`,
+          authorAvatarUrl: "",
+          text: rBody.slice(0, 1200),
+          publishedLabel: rCreatedUtc ? rCreatedUtc.slice(0, 10) : "",
+          publishedAt: rCreatedUtc,
+          likeCount: typeof rd.ups === "number" ? rd.ups : 0,
+          likedByOwner: false,
+          heartedByOwner: false,
+          isOwnerReply: rIsOwner,
+          commentUrl: rPermalink,
+        });
       }
+      const ownerReplied = replies.some(r => r.isOwnerReply);
 
       if (!isOwner) {
         const permalink = d.permalink ? `https://www.reddit.com${String(d.permalink)}` : post.url;
@@ -120,10 +171,12 @@ export function parseRedditPostCommentsJson(
           publishedLabel: createdUtc ? createdUtc.slice(0, 10) : "",
           publishedAt: createdUtc,
           likeCount: typeof d.ups === "number" ? d.ups : 0,
-          replyCount: replyChildren.length,
+          replyCount: Math.max(replyChildren.length, replies.length),
           likedByOwner: false,
           heartedByOwner: false,
           repliedByOwner: ownerReplied,
+          replies,
+          authoritativeReplyState: true,
         });
       }
 
@@ -265,11 +318,64 @@ async function openVerifiedYouTubeStudio(
   return { ok: true, channelId: activeId };
 }
 
+async function expandYouTubeReplyThreads(page: Page, maxThreads = 25, maxClicks = 15): Promise<void> {
+  const clicked = await page
+    .evaluate(({ limitThreads, limitClicks }) => {
+      const qAll = (root: Element, sel: string): Element[] => {
+        const found: Element[] = [];
+        const seen = new Set<Element>();
+        const walk = (node: Element | ShadowRoot) => {
+          for (const el of Array.from(node.querySelectorAll(sel))) {
+            if (!seen.has(el)) {
+              seen.add(el);
+              found.push(el);
+            }
+          }
+          for (const ch of Array.from(node.querySelectorAll("*"))) {
+            const sr = (ch as unknown as { shadowRoot?: ShadowRoot | null }).shadowRoot;
+            if (sr) walk(sr);
+          }
+        };
+        walk(root);
+        return found;
+      };
+
+      const threads = Array.from(document.querySelectorAll("ytcp-comment-thread")).slice(0, limitThreads);
+      let clicks = 0;
+      for (const thread of threads) {
+        if (clicks >= limitClicks) break;
+        const hasExpandedReplies = qAll(thread, "#replies ytcp-comment, ytcp-comment-replies-section ytcp-comment").length > 0;
+        if (hasExpandedReplies) continue;
+        const candidates = qAll(thread, "#more-replies button, #more-replies, ytcp-comment-replies-section #more-replies button, ytcp-button#more-replies");
+        for (const btn of candidates) {
+          const rect = btn.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          const label = `${btn.textContent ?? ""} ${btn.getAttribute("aria-label") ?? ""}`.replace(/\s+/g, " ").trim();
+          if (/hide|less/i.test(label)) continue;
+          if (/repl|view|show|\d+/i.test(label)) {
+            (btn as HTMLElement).click();
+            clicks += 1;
+            break;
+          }
+        }
+      }
+      return clicks;
+    }, { limitThreads: maxThreads, limitClicks: maxClicks })
+    .catch(() => 0);
+
+  if (clicked > 0) {
+    await page.waitForTimeout(1000);
+  }
+}
+
 async function scrapeYouTubeCommentsFromPage(
   page: Page,
   channelId: string,
   fallbackVideo?: { id: string; title: string; url?: string },
+  ownerIdentity?: { handle?: string; channelName?: string },
 ): Promise<ExtractedCommentDraft[]> {
+  await expandYouTubeReplyThreads(page);
+
   const rawRows = await page
     .evaluate((fb) => {
       const threads = Array.from(document.querySelectorAll("ytcp-comment-thread"));
@@ -288,7 +394,19 @@ async function scrapeYouTubeCommentsFromPage(
         replyTextCount: string;
         likedByOwner: boolean;
         heartedByOwner: boolean;
-        repliedByOwner: boolean;
+        replies: Array<{
+          lcId?: string;
+          authorName: string;
+          authorHandle: string;
+          authorAvatarUrl: string;
+          text: string;
+          publishedLabel: string;
+          likeText: string;
+          likedByOwner: boolean;
+          heartedByOwner: boolean;
+          hasCreatorBadge: boolean;
+          commentUrl: string;
+        }>;
       }> = [];
 
       const q = (root: Element, sel: string): Element | null => {
@@ -308,13 +426,70 @@ async function scrapeYouTubeCommentsFromPage(
         return null;
       };
 
+      const qAll = (root: Element, sel: string): Element[] => {
+        const found: Element[] = [];
+        const seen = new Set<Element>();
+        const walk = (node: Element | ShadowRoot) => {
+          for (const el of Array.from(node.querySelectorAll(sel))) {
+            if (!seen.has(el)) {
+              seen.add(el);
+              found.push(el);
+            }
+          }
+          for (const ch of Array.from(node.querySelectorAll("*"))) {
+            const sr = (ch as unknown as { shadowRoot?: ShadowRoot | null }).shadowRoot;
+            if (sr) walk(sr);
+          }
+        };
+        walk(root);
+        return found;
+      };
+
+      const extractCommentNode = (node: Element) => {
+        const authorEl = q(node, "#author-text, a#author-text, .author-text");
+        const contentEl = q(node, "#content-text, yt-formatted-string#content-text, .comment-text");
+        const timeEl = q(node, ".published-time-text a, .published-time-text, #published-time-text");
+        const timeHref = (timeEl?.closest("a") ?? q(node, 'a[href*="lc="]'))?.getAttribute("href") ?? "";
+        const lcMatch = /[?&]lc=([A-Za-z0-9_.-]+)/.exec(timeHref);
+        const authorName = (authorEl?.textContent ?? "").replace(/\s+/g, " ").trim();
+        const text = (contentEl?.textContent ?? "").replace(/\s+/g, " ").trim();
+        const avatarEl = q(node, "img#img, img.yt-img-shadow, img") as HTMLImageElement | null;
+        const likeBtn = q(node, "#like-button button, #like-button");
+        const heartBtn = q(node, "#creator-heart-button button, #creator-heart-button, ytcp-creator-heart button");
+        const voteEl = q(node, "#vote-count-middle, #vote-count-left");
+        const likePressed = likeBtn?.getAttribute("aria-pressed") === "true" ||
+          /remove like|unlike/i.test(likeBtn?.getAttribute("aria-label") ?? "");
+        const heartPressed = heartBtn?.getAttribute("aria-pressed") === "true" ||
+          /remove heart|unheart|hearted/i.test(heartBtn?.getAttribute("aria-label") ?? "");
+        const hasCreatorBadge = Boolean(
+          q(node, "#author-comment-badge, ytcp-comment-creator-badge, [is-creator], [is-owner], .creator-badge") ||
+          authorEl?.closest("[is-creator], [is-owner]") ||
+          authorEl?.classList.contains("creator"),
+        );
+        return {
+          lcId: lcMatch?.[1],
+          timeHref,
+          authorName,
+          text,
+          avatarSrc: avatarEl?.src ?? "",
+          publishedLabel: (timeEl?.textContent ?? "").replace(/\s+/g, " ").trim(),
+          likeText: (voteEl?.textContent ?? "").trim(),
+          likedByOwner: likePressed,
+          heartedByOwner: heartPressed,
+          hasCreatorBadge,
+        };
+      };
+
       for (const thread of threads.slice(0, 35)) {
-        const rootComment = q(thread, "ytcp-comment") ?? thread;
-        const authorEl = q(rootComment, "#author-text, a#author-text, .author-text");
-        const contentEl = q(rootComment, "#content-text, yt-formatted-string#content-text, .comment-text");
-        const timeEl = q(rootComment, ".published-time-text a, .published-time-text, #published-time-text");
-        const timeHref = (timeEl?.closest("a") ?? q(rootComment, 'a[href*="lc="]'))?.getAttribute("href") ?? "";
-        const lcMatch = /[?&]lc=([A-Za-z0-9_-]+)/.exec(timeHref);
+        const repliesContainer = q(thread, "ytcp-comment-replies-section, #replies");
+        const allCommentEls = qAll(thread, "ytcp-comment");
+        const rootComment =
+          allCommentEls.find(el => !repliesContainer || !repliesContainer.contains(el)) ??
+          q(thread, "ytcp-comment") ??
+          thread;
+
+        const rootData = extractCommentNode(rootComment);
+        if (!rootData.text || !rootData.authorName) continue;
 
         const vidLink = (q(thread, 'a[href*="/video/"], a[href*="watch?v="], a[href*="/shorts/"]') as HTMLAnchorElement | null);
         const vidHref = vidLink?.getAttribute("href") ?? "";
@@ -322,66 +497,118 @@ async function scrapeYouTubeCommentsFromPage(
         const videoId = vidMatch?.[1] || vidMatch?.[2] || fb?.id || "";
         const videoTitleEl = q(thread, "#video-title, .video-title, a[href*='/video/'] #video-name, .entity-title");
         const videoTitle = (videoTitleEl?.textContent || vidLink?.textContent || fb?.title || "").replace(/\s+/g, " ").trim();
-
-        const authorName = (authorEl?.textContent ?? "").replace(/\s+/g, " ").trim();
-        const text = (contentEl?.textContent ?? "").replace(/\s+/g, " ").trim();
-        if (!text || !authorName) continue;
-
-        const avatarEl = q(rootComment, "img#img, img.yt-img-shadow, img") as HTMLImageElement | null;
-        const likeBtn = q(rootComment, "#like-button button, #like-button");
-        const heartBtn = q(rootComment, "#creator-heart-button button, #creator-heart-button, ytcp-creator-heart button");
-        const voteEl = q(rootComment, "#vote-count-middle, #vote-count-left");
         const replyToggleEl = q(thread, "#more-replies, #less-replies, .more-replies-text");
 
-        const likePressed = likeBtn?.getAttribute("aria-pressed") === "true" ||
-          /remove like|unlike/i.test(likeBtn?.getAttribute("aria-label") ?? "");
-        const heartPressed = heartBtn?.getAttribute("aria-pressed") === "true" ||
-          /remove heart|unheart|hearted/i.test(heartBtn?.getAttribute("aria-label") ?? "");
-        const hasCreatorReply = Boolean(q(thread, "#replies ytcp-comment, .replies ytcp-comment"));
+        const childEls = (repliesContainer
+          ? qAll(repliesContainer, "ytcp-comment")
+          : qAll(thread, "#replies ytcp-comment, ytcp-comment-replies-section ytcp-comment")
+        ).filter(el => el !== rootComment);
+
+        const replies: Array<{
+          lcId?: string;
+          authorName: string;
+          authorHandle: string;
+          authorAvatarUrl: string;
+          text: string;
+          publishedLabel: string;
+          likeText: string;
+          likedByOwner: boolean;
+          heartedByOwner: boolean;
+          hasCreatorBadge: boolean;
+          commentUrl: string;
+        }> = [];
+
+        for (const childEl of childEls.slice(0, 25)) {
+          const rData = extractCommentNode(childEl);
+          if (!rData.text || !rData.authorName) continue;
+          const rCommentUrl = rData.timeHref.startsWith("http")
+            ? rData.timeHref
+            : rData.timeHref
+              ? `https://www.youtube.com${rData.timeHref}`
+              : fb?.url || (videoId ? `https://www.youtube.com/watch?v=${videoId}` : "");
+          replies.push({
+            lcId: rData.lcId,
+            authorName: rData.authorName.replace(/^@/, "") || rData.authorName,
+            authorHandle: rData.authorName.startsWith("@") ? rData.authorName : `@${rData.authorName.replace(/^@/, "")}`,
+            authorAvatarUrl: rData.avatarSrc,
+            text: rData.text.slice(0, 1200),
+            publishedLabel: rData.publishedLabel,
+            likeText: rData.likeText,
+            likedByOwner: rData.likedByOwner,
+            heartedByOwner: rData.heartedByOwner,
+            hasCreatorBadge: rData.hasCreatorBadge,
+            commentUrl: rCommentUrl,
+          });
+        }
 
         out.push({
-          lcId: lcMatch?.[1],
+          lcId: rootData.lcId,
           videoId,
           videoTitle,
           videoUrl: fb?.url || (videoId ? `https://www.youtube.com/watch?v=${videoId}` : ""),
-          commentUrl: timeHref.startsWith("http")
-            ? timeHref
-            : timeHref
-              ? `https://www.youtube.com${timeHref}`
+          commentUrl: rootData.timeHref.startsWith("http")
+            ? rootData.timeHref
+            : rootData.timeHref
+              ? `https://www.youtube.com${rootData.timeHref}`
               : fb?.url || (videoId ? `https://www.youtube.com/watch?v=${videoId}` : ""),
-          authorName: authorName.replace(/^@/, "") || authorName,
-          authorHandle: authorName.startsWith("@") ? authorName : `@${authorName.replace(/^@/, "")}`,
-          authorAvatarUrl: avatarEl?.src ?? "",
-          text: text.slice(0, 1200),
-          publishedLabel: (timeEl?.textContent ?? "").replace(/\s+/g, " ").trim(),
-          likeText: (voteEl?.textContent ?? "").trim(),
+          authorName: rootData.authorName.replace(/^@/, "") || rootData.authorName,
+          authorHandle: rootData.authorName.startsWith("@") ? rootData.authorName : `@${rootData.authorName.replace(/^@/, "")}`,
+          authorAvatarUrl: rootData.avatarSrc,
+          text: rootData.text.slice(0, 1200),
+          publishedLabel: rootData.publishedLabel,
+          likeText: rootData.likeText,
           replyTextCount: (replyToggleEl?.textContent ?? "").trim(),
-          likedByOwner: likePressed,
-          heartedByOwner: heartPressed,
-          repliedByOwner: hasCreatorReply,
+          likedByOwner: rootData.likedByOwner,
+          heartedByOwner: rootData.heartedByOwner,
+          replies,
         });
       }
       return out;
     }, fallbackVideo ?? null)
     .catch(() => []);
 
-  return rawRows.map(r => ({
-    remoteCommentId: r.lcId || buildStableCommentId(channelId, r.authorName, r.text),
-    videoRemoteId: r.videoId,
-    videoTitle: r.videoTitle || fallbackVideo?.title || "YouTube Video",
-    videoUrl: r.videoUrl,
-    commentUrl: r.commentUrl,
-    authorName: r.authorName,
-    authorHandle: r.authorHandle,
-    authorAvatarUrl: r.authorAvatarUrl,
-    text: r.text,
-    publishedLabel: r.publishedLabel,
-    likeCount: parseCompactMetric(r.likeText) ?? 0,
-    replyCount: parseCompactMetric(r.replyTextCount) ?? (r.repliedByOwner ? 1 : 0),
-    likedByOwner: r.likedByOwner,
-    heartedByOwner: r.heartedByOwner,
-    repliedByOwner: r.repliedByOwner,
-  }));
+  return rawRows.map(r => {
+    const remoteCommentId = r.lcId || buildStableCommentId(channelId, r.authorName, r.text);
+    const replies: CommentReplyItem[] = r.replies.map(rep => ({
+      id: rep.lcId || buildStableCommentId(`${channelId}:${remoteCommentId}`, rep.authorName, rep.text),
+      authorName: rep.authorName,
+      authorHandle: rep.authorHandle,
+      authorAvatarUrl: rep.authorAvatarUrl,
+      text: rep.text,
+      publishedLabel: rep.publishedLabel,
+      likeCount: parseCompactMetric(rep.likeText) ?? 0,
+      likedByOwner: rep.likedByOwner,
+      heartedByOwner: rep.heartedByOwner,
+      isOwnerReply: isAuthorMatchingChannelOwner({
+        authorName: rep.authorName,
+        authorHandle: rep.authorHandle,
+        expectedHandle: ownerIdentity?.handle,
+        expectedChannelName: ownerIdentity?.channelName,
+        hasCreatorBadge: rep.hasCreatorBadge,
+      }),
+      commentUrl: rep.commentUrl,
+    }));
+    const repliedByOwner = replies.some(rep => rep.isOwnerReply);
+    return {
+      remoteCommentId,
+      videoRemoteId: r.videoId,
+      videoTitle: r.videoTitle || fallbackVideo?.title || "YouTube Video",
+      videoUrl: r.videoUrl,
+      commentUrl: r.commentUrl,
+      authorName: r.authorName,
+      authorHandle: r.authorHandle,
+      authorAvatarUrl: r.authorAvatarUrl,
+      text: r.text,
+      publishedLabel: r.publishedLabel,
+      likeCount: parseCompactMetric(r.likeText) ?? 0,
+      replyCount: Math.max(parseCompactMetric(r.replyTextCount) ?? 0, replies.length),
+      likedByOwner: r.likedByOwner,
+      heartedByOwner: r.heartedByOwner,
+      repliedByOwner,
+      replies,
+      authoritativeReplyState: true,
+    };
+  });
 }
 
 async function syncYouTubeComments(
@@ -395,6 +622,7 @@ async function syncYouTubeComments(
     return { comments: [], error: verified.reason };
   }
 
+  const ownerIdentity = { handle: conn.handle, channelName: channel.name };
   const collected = new Map<string, ExtractedCommentDraft>();
   await page.goto(`https://studio.youtube.com/channel/${verified.channelId}/comments/inbox`, {
     waitUntil: "domcontentloaded",
@@ -403,15 +631,15 @@ async function syncYouTubeComments(
   await page.locator("ytcp-comment-thread, #empty-state-message, ytcp-comments-section").first().waitFor({ state: "attached", timeout: 10_000 }).catch(() => {});
   await page.waitForTimeout(1600);
 
-  for (const c of await scrapeYouTubeCommentsFromPage(page, channel.id)) {
+  for (const c of await scrapeYouTubeCommentsFromPage(page, channel.id, undefined, ownerIdentity)) {
     collected.set(c.remoteCommentId, c);
   }
 
-  // Also check top 4 videos with recorded comment counts in case "I haven't responded" filter hid replied threads.
+  // Also check top 6 videos with recorded comment counts in case "I haven't responded" filter hid threads.
   const videosWithComments = store
     .listVideoMetrics({ channelId: channel.id, platform: "youtube" })
     .filter(v => v.comments > 0 && /^[A-Za-z0-9_-]{8,}$/.test(v.remoteId))
-    .slice(0, 4);
+    .slice(0, 6);
 
   for (const vid of videosWithComments) {
     await page.goto(`https://studio.youtube.com/video/${vid.remoteId}/comments/inbox`, {
@@ -420,10 +648,27 @@ async function syncYouTubeComments(
     }).catch(() => {});
     await page.locator("ytcp-comment-thread, #empty-state-message").first().waitFor({ state: "attached", timeout: 8_000 }).catch(() => {});
     await page.waitForTimeout(1100);
-    for (const c of await scrapeYouTubeCommentsFromPage(page, channel.id, { id: vid.remoteId, title: vid.title, url: vid.url })) {
+    for (const c of await scrapeYouTubeCommentsFromPage(
+      page,
+      channel.id,
+      { id: vid.remoteId, title: vid.title, url: vid.url },
+      ownerIdentity,
+    )) {
       const prev = collected.get(c.remoteCommentId);
-      if (!prev || (!prev.videoRemoteId && c.videoRemoteId)) {
+      if (!prev) {
         collected.set(c.remoteCommentId, c);
+      } else {
+        const mergedReplies = c.replies.length >= prev.replies.length ? c.replies : prev.replies;
+        collected.set(c.remoteCommentId, {
+          ...prev,
+          videoRemoteId: prev.videoRemoteId || c.videoRemoteId,
+          videoTitle: prev.videoTitle || c.videoTitle,
+          videoUrl: prev.videoUrl || c.videoUrl,
+          replies: mergedReplies,
+          replyCount: Math.max(prev.replyCount, c.replyCount, mergedReplies.length),
+          repliedByOwner: mergedReplies.some(r => r.isOwnerReply) || prev.repliedByOwner || c.repliedByOwner,
+          authoritativeReplyState: true,
+        });
       }
     }
   }
@@ -508,6 +753,7 @@ async function syncTikTokComments(
       likedByOwner: r.liked,
       heartedByOwner: false,
       repliedByOwner: false,
+      replies: [],
     };
   });
   return { comments };
@@ -722,7 +968,7 @@ export async function replyToChannelComment(
     if (!resp.ok) {
       throw new Error(`Reddit API reply failed (HTTP ${resp.status}).`);
     }
-    return store.recordCommentReply(comment.id, cleanReply)!;
+    return store.recordCommentReply(comment.id, cleanReply, { name: channel.name, handle: conn.handle })!;
   }
 
   if (comment.platform !== "youtube" && comment.platform !== "tiktok") {
@@ -882,13 +1128,65 @@ export async function replyToChannelComment(
     }
   });
 
-  return store.recordCommentReply(comment.id, cleanReply)!;
+  return store.recordCommentReply(comment.id, cleanReply, { name: channel.name, handle: conn.handle })!;
+}
+
+async function locateYouTubeReplyIndex(
+  page: Page,
+  threadIndex: number,
+  reply: CommentReplyItem,
+): Promise<number> {
+  const snippet = reply.text.slice(0, 50).toLowerCase();
+  const authorLower = reply.authorName.replace(/^@/, "").toLowerCase();
+  return page.evaluate(
+    ({ tIdx, replyId, snippetLow, authorLow }) => {
+      const thread = document.querySelectorAll("ytcp-comment-thread")[tIdx];
+      if (!thread) return -1;
+      const qAll = (root: Element, sel: string): Element[] => {
+        const found: Element[] = [];
+        const seen = new Set<Element>();
+        const walk = (node: Element | ShadowRoot) => {
+          for (const el of Array.from(node.querySelectorAll(sel))) {
+            if (!seen.has(el)) {
+              seen.add(el);
+              found.push(el);
+            }
+          }
+          for (const ch of Array.from(node.querySelectorAll("*"))) {
+            const sr = (ch as unknown as { shadowRoot?: ShadowRoot | null }).shadowRoot;
+            if (sr) walk(sr);
+          }
+        };
+        walk(root);
+        return found;
+      };
+      const repliesContainer = qAll(thread, "ytcp-comment-replies-section, #replies")[0];
+      const childEls = repliesContainer
+        ? qAll(repliesContainer, "ytcp-comment")
+        : qAll(thread, "#replies ytcp-comment, ytcp-comment-replies-section ytcp-comment");
+      for (let i = 0; i < childEls.length; i += 1) {
+        const html = childEls[i].innerHTML;
+        if (replyId && !replyId.startsWith("cmt_") && !replyId.startsWith("r_") && html.includes(`lc=${replyId}`)) {
+          return i;
+        }
+      }
+      for (let i = 0; i < childEls.length; i += 1) {
+        const txt = (childEls[i].textContent ?? "").replace(/\s+/g, " ").toLowerCase();
+        if (txt.includes(snippetLow) && (!authorLow || txt.includes(authorLow))) {
+          return i;
+        }
+      }
+      return -1;
+    },
+    { tIdx: threadIndex, replyId: reply.id, snippetLow: snippet, authorLow: authorLower },
+  );
 }
 
 export async function reactToChannelComment(
   store: VesperaStore,
   commentId: string,
   action: "like" | "heart",
+  replyId?: string,
 ): Promise<ChannelComment> {
   const comment = store.getChannelComment(commentId);
   if (!comment) throw new Error(`Unknown comment '${commentId}'.`);
@@ -897,6 +1195,11 @@ export async function reactToChannelComment(
   const conn = channel.connections.find(c => c.platform === comment.platform && c.enabled);
   if (!conn) throw new Error(`Platform '${comment.platform}' is not enabled on '${channel.id}'.`);
 
+  const targetReply = replyId ? comment.replies.find(r => r.id === replyId) : undefined;
+  if (replyId && !targetReply) {
+    throw new Error(`Unknown reply '${replyId}' on comment '${commentId}'.`);
+  }
+
   const caps = supportsDirectCommentActions(comment.platform);
   if (action === "like" && !caps.canLike) {
     throw new Error(`Like is not supported on ${comment.platform} via Vespera.`);
@@ -904,9 +1207,12 @@ export async function reactToChannelComment(
   if (action === "heart" && !caps.canHeart) {
     throw new Error(`Creator Heart is only supported on YouTube comments (got '${comment.platform}').`);
   }
+  if (targetReply && comment.platform !== "youtube") {
+    throw new Error(`Per-reply reactions are currently supported on YouTube comments (got '${comment.platform}').`);
+  }
 
-  let likedByOwner = comment.likedByOwner;
-  let heartedByOwner = comment.heartedByOwner;
+  let likedByOwner = targetReply ? targetReply.likedByOwner : comment.likedByOwner;
+  let heartedByOwner = targetReply ? targetReply.heartedByOwner : comment.heartedByOwner;
 
   await withChannelProfileLock(channel.profileDir, async () => {
     const ctx = await launchChannelEdge(channel.profileDir, false);
@@ -927,14 +1233,35 @@ export async function reactToChannelComment(
           throw new Error("Could not find this comment in YouTube Studio inbox.");
         }
         const thread = page.locator("ytcp-comment-thread").nth(idx);
+        let actionScope: Locator = thread.locator("ytcp-comment").first();
+
+        if (targetReply) {
+          const childLocator = thread.locator("#replies ytcp-comment, ytcp-comment-replies-section ytcp-comment");
+          if ((await childLocator.count().catch(() => 0)) === 0) {
+            const expandBtn = await resolveInnerActionLocator(thread, [
+              "#more-replies button",
+              "ytcp-comment-replies-section #more-replies button",
+              "#more-replies",
+            ]);
+            await expandBtn.click({ timeout: 6000 }).catch(() => {});
+            await childLocator.first().waitFor({ state: "attached", timeout: 5000 }).catch(() => {});
+            await page.waitForTimeout(600);
+          }
+          const replyIdx = await locateYouTubeReplyIndex(page, idx, targetReply);
+          if (replyIdx < 0) {
+            throw new Error("Could not find the target reply inside this YouTube comment thread.");
+          }
+          actionScope = childLocator.nth(replyIdx);
+        }
+
         const btn =
           action === "like"
-            ? await resolveInnerActionLocator(thread, [
+            ? await resolveInnerActionLocator(actionScope, [
                 "#like-button button",
                 "#like-button ytcp-icon-button",
                 "#like-button",
               ])
-            : await resolveInnerActionLocator(thread, [
+            : await resolveInnerActionLocator(actionScope, [
                 "#creator-heart-button button",
                 "ytcp-creator-heart button",
                 "#creator-heart-button",
@@ -994,9 +1321,9 @@ export async function reactToChannelComment(
         }
 
         if (action === "like") {
-          likedByOwner = !comment.likedByOwner;
+          likedByOwner = !likedByOwner;
         } else {
-          heartedByOwner = !comment.heartedByOwner;
+          heartedByOwner = !heartedByOwner;
         }
       } else {
         await page.goto("https://www.tiktok.com/tiktokstudio/comment", { waitUntil: "domcontentloaded", timeout: 35_000 });
@@ -1013,6 +1340,15 @@ export async function reactToChannelComment(
       clearProfileSessionRestore(channel.profileDir);
     }
   });
+
+  if (targetReply) {
+    const likeDelta = action === "like" ? (likedByOwner ? 1 : -1) : 0;
+    return store.recordCommentReplyReaction(comment.id, targetReply.id, {
+      likedByOwner,
+      heartedByOwner,
+      likeCount: Math.max(0, targetReply.likeCount + likeDelta),
+    })!;
+  }
 
   const likeDelta = action === "like" ? (likedByOwner ? 1 : -1) : 0;
   return store.recordCommentReaction(comment.id, {

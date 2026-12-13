@@ -1,6 +1,6 @@
 import { CalendarDays, ChevronLeft, ChevronRight, Film, Plus } from "lucide-react";
 import { useMemo, useState } from "react";
-import { formatTimeDisplay, statusColorClasses } from "../api";
+import { formatTime12h, statusColorClasses } from "../api";
 import type { BootstrapPayload, PlatformDefinition, PublishJob } from "../types";
 import { PlatformIcon } from "./PlatformIcon";
 
@@ -30,6 +30,15 @@ function addDaysIso(startIso: string, days: number): string {
   return dt.toISOString().slice(0, 10);
 }
 
+function getMondayIso(isoDate: string): string {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+  const dow = dt.getUTCDay(); // 0=Sun..6=Sat
+  const offset = dow === 0 ? -6 : 1 - dow;
+  dt.setUTCDate(dt.getUTCDate() + offset);
+  return dt.toISOString().slice(0, 10);
+}
+
 function formatDayHeading(isoDate: string): { dow: string; label: string } {
   const [y, m, d] = isoDate.split("-").map(Number);
   const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
@@ -39,24 +48,29 @@ function formatDayHeading(isoDate: string): { dow: string; label: string } {
   };
 }
 
+function formatWeekRangeLabel(startIso: string, endIso: string): string {
+  const start = formatDayHeading(startIso);
+  const end = formatDayHeading(endIso);
+  const year = endIso.slice(0, 4);
+  return `${start.label} - ${end.label}, ${year}`;
+}
+
+const WEEKDAY_HEADERS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
 export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJob, onOpenNewPost }: Props) {
   const [platformFilter, setPlatformFilter] = useState<string>("all");
   const [viewMode, setViewMode] = useState<"agenda" | "month">("agenda");
-
-  const earliestDate = useMemo(() => {
-    const dates = data.jobs.map(j => j.targetDate).filter(Boolean).sort();
-    return dates[0] ?? new Date().toISOString().slice(0, 10);
-  }, [data.jobs]);
+  const [showCancelled, setShowCancelled] = useState(false);
 
   const todayIso = new Date().toLocaleDateString("en-CA");
-  const todayWeekOffset = useMemo(() => {
-    const diffDays = Math.floor((Date.parse(todayIso) - Date.parse(earliestDate)) / 86_400_000);
-    return Number.isFinite(diffDays) ? Math.max(0, Math.floor(diffDays / 7)) : 0;
-  }, [todayIso, earliestDate]);
+  const currentMondayIso = useMemo(() => getMondayIso(todayIso), [todayIso]);
 
-  const [weekOffset, setWeekOffset] = useState(() => todayWeekOffset);
-  const weekStart = addDaysIso(earliestDate, weekOffset * 7);
+  const [weekOffset, setWeekOffset] = useState(0);
+  const [monthOffset, setMonthOffset] = useState(0);
+
+  const weekStart = addDaysIso(currentMondayIso, weekOffset * 7);
   const weekDates = useMemo(() => Array.from({ length: 7 }, (_, i) => addDaysIso(weekStart, i)), [weekStart]);
+  const weekEnd = weekDates[6] ?? weekStart;
 
   const platformById = useMemo(() => {
     const map = new Map<string, PlatformDefinition>();
@@ -70,13 +84,25 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
     return map;
   }, [data.channels]);
 
+  const cancelledCount = useMemo(
+    () =>
+      data.jobs.filter(job => {
+        if (job.status !== "cancelled") return false;
+        if (activeChannelId !== "all" && job.channelId !== activeChannelId) return false;
+        if (platformFilter !== "all" && job.platform !== platformFilter) return false;
+        return true;
+      }).length,
+    [data.jobs, activeChannelId, platformFilter],
+  );
+
   const filteredJobs = useMemo(() => {
     return data.jobs.filter(job => {
+      if (!showCancelled && job.status === "cancelled") return false;
       if (activeChannelId !== "all" && job.channelId !== activeChannelId) return false;
       if (platformFilter !== "all" && job.platform !== platformFilter) return false;
       return true;
     });
-  }, [data.jobs, activeChannelId, platformFilter]);
+  }, [data.jobs, activeChannelId, platformFilter, showCancelled]);
 
   const episodesByDate = useMemo(() => {
     const dateMap = new Map<string, EpisodeGroup[]>();
@@ -118,19 +144,28 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
     return map;
   }, [filteredJobs]);
 
-  const monthDates = useMemo(() => {
-    const anchor = weekStart.slice(0, 7);
-    const [y, m] = anchor.split("-").map(Number);
+  const monthMeta = useMemo(() => {
+    const [ty, tm] = todayIso.split("-").map(Number);
+    const firstOfMonth = new Date(Date.UTC(ty, (tm || 1) - 1 + monthOffset, 1));
+    const y = firstOfMonth.getUTCFullYear();
+    const m = firstOfMonth.getUTCMonth() + 1;
+    const anchor = `${y}-${String(m).padStart(2, "0")}`;
     const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
-    return Array.from({ length: daysInMonth }, (_, i) => `${anchor}-${String(i + 1).padStart(2, "0")}`);
-  }, [weekStart]);
+    const jsDow = firstOfMonth.getUTCDay(); // 0=Sun..6=Sat
+    const leadingBlanks = jsDow === 0 ? 6 : jsDow - 1;
+    const dates = Array.from({ length: daysInMonth }, (_, i) => `${anchor}-${String(i + 1).padStart(2, "0")}`);
+    const title = firstOfMonth.toLocaleDateString("en-US", { month: "long", year: "numeric", timeZone: "UTC" });
+    return { anchor, title, leadingBlanks, dates };
+  }, [todayIso, monthOffset]);
+
+  const isCurrentPeriod = viewMode === "agenda" ? weekOffset === 0 : monthOffset === 0;
 
   return (
     <div className="space-y-4">
       {/* Compact filter + view toolbar */}
       <div className="vsp-card flex flex-wrap items-center justify-between gap-3 p-3.5">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-xs">
+          <div className="flex flex-wrap items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-xs">
             <button
               type="button"
               onClick={() => onSelectChannel("all")}
@@ -173,35 +208,52 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                 </option>
               ))}
           </select>
+
+          {cancelledCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowCancelled(v => !v)}
+              className={`rounded-xl border px-2.5 py-1.5 text-[11px] font-medium ${
+                showCancelled
+                  ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {showCancelled ? `Hide Cancelled (${cancelledCount})` : `Show Cancelled (${cancelledCount})`}
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-xs">
             <button
               type="button"
-              onClick={() => setWeekOffset(w => w - 1)}
-              aria-label="Previous week"
+              onClick={() => (viewMode === "agenda" ? setWeekOffset(w => w - 1) : setMonthOffset(m => m - 1))}
+              aria-label={viewMode === "agenda" ? "Previous week" : "Previous month"}
               className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
             </button>
             <span className="whitespace-nowrap px-2.5 font-mono-num text-[11px] text-[var(--text-secondary)]">
-              {weekStart}
+              {viewMode === "agenda" ? formatWeekRangeLabel(weekStart, weekEnd) : monthMeta.title}
             </span>
             <button
               type="button"
-              onClick={() => setWeekOffset(w => w + 1)}
-              aria-label="Next week"
+              onClick={() => (viewMode === "agenda" ? setWeekOffset(w => w + 1) : setMonthOffset(m => m + 1))}
+              aria-label={viewMode === "agenda" ? "Next week" : "Next month"}
               className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
               <ChevronRight className="h-3.5 w-3.5" />
             </button>
           </div>
 
-          {weekOffset !== todayWeekOffset && (
+          {!isCurrentPeriod && (
             <button
               type="button"
-              onClick={() => setWeekOffset(todayWeekOffset)}
+              onClick={() => {
+                setWeekOffset(0);
+                setMonthOffset(0);
+              }}
               className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--bg-hover)]"
             >
               Today
@@ -231,32 +283,49 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
         </div>
       </div>
 
-      {/* Week overview pills */}
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
-        {weekDates.map(date => {
-          const { dow, label } = formatDayHeading(date);
-          const count = (episodesByDate.get(date) ?? []).length;
-          const isToday = date === todayIso;
-          return (
-            <div
-              key={date}
-              className={`vsp-card flex items-center justify-between px-3.5 py-2.5 text-xs ${
-                isToday ? "border-[var(--accent-primary)] bg-[var(--accent-soft)]" : ""
-              }`}
-            >
-              <div>
-                <div className={`text-[10px] font-semibold uppercase tracking-wider ${isToday ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"}`}>
-                  {dow}{isToday ? " · TODAY" : ""}
+      {/* Week overview pills (clickable to jump to day section in Week Agenda) */}
+      {viewMode === "agenda" && (
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+          {weekDates.map(date => {
+            const { dow, label } = formatDayHeading(date);
+            const eps = episodesByDate.get(date) ?? [];
+            const liveCount = eps.filter(ep => ep.jobs.every(j => j.status === "published")).length;
+            const queuedCount = eps.length - liveCount;
+            const isToday = date === todayIso;
+            return (
+              <button
+                key={date}
+                type="button"
+                onClick={() => {
+                  const target = document.getElementById(`cal-day-${date}`);
+                  target?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                }}
+                className={`vsp-card vsp-transition flex items-center justify-between px-3.5 py-2.5 text-left text-xs hover:border-[var(--border-strong)] ${
+                  isToday ? "border-[var(--accent-primary)] bg-[var(--accent-soft)]" : ""
+                }`}
+              >
+                <div>
+                  <div className={`text-[10px] font-semibold uppercase tracking-wider ${isToday ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"}`}>
+                    {dow}{isToday ? " · TODAY" : ""}
+                  </div>
+                  <div className="font-semibold text-[var(--text-primary)] tabular-nums">{label}</div>
                 </div>
-                <div className="font-semibold text-[var(--text-primary)] tabular-nums">{label}</div>
-              </div>
-              <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono-num text-[11px] font-semibold text-[var(--text-secondary)]">
-                {count} ep
-              </span>
-            </div>
-          );
-        })}
-      </div>
+                <div className="text-right font-mono-num">
+                  <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-semibold text-[var(--text-secondary)]">
+                    {eps.length} ep
+                  </span>
+                  {eps.length > 0 && (
+                    <div className="mt-1 flex items-center justify-end gap-1 text-[9px] text-[var(--text-muted)]">
+                      {liveCount > 0 && <span className="text-emerald-400">{liveCount} live</span>}
+                      {queuedCount > 0 && <span className="text-sky-400">{queuedCount} q</span>}
+                    </div>
+                  )}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {viewMode === "agenda" ? (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 2xl:grid-cols-3">
@@ -268,7 +337,11 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
             ).length;
             const isToday = date === todayIso;
             return (
-              <section key={date} className={`vsp-card flex flex-col p-4 ${isToday ? "border-[var(--accent-primary)]/50" : ""}`}>
+              <section
+                key={date}
+                id={`cal-day-${date}`}
+                className={`vsp-card scroll-mt-24 flex flex-col p-4 ${isToday ? "border-[var(--accent-primary)]/50" : ""}`}
+              >
                 <div className="mb-3 flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5">
                   <div className="flex items-center gap-2">
                     <span className={`rounded-lg px-2 py-1 font-mono-num text-[11px] font-semibold uppercase ${
@@ -327,7 +400,7 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                                 {channelNameById.get(ep.channelId) ?? ep.channelId}
                               </span>
                               <span className="shrink-0 font-mono-num text-[var(--text-muted)]">
-                                {ep.episode} · {formatTimeDisplay(ep.publishAt)}
+                                {ep.episode ? `${ep.episode} · ` : ""}{formatTime12h(ep.publishAt)}
                               </span>
                             </div>
                             <div className="mt-1 line-clamp-2 text-xs font-semibold leading-snug text-[var(--text-primary)] group-hover:text-[var(--accent-hover)]">
@@ -374,20 +447,57 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
         </div>
       ) : (
         <div className="vsp-card p-4">
-          <div className="mb-3 flex items-center gap-2 text-xs font-semibold text-[var(--text-secondary)]">
-            <CalendarDays className="h-4 w-4 text-[var(--accent-primary)]" />
-            <span>{weekStart.slice(0, 7)} Monthly Schedule</span>
+          <div className="mb-3 flex items-center justify-between gap-2 text-xs font-semibold text-[var(--text-secondary)]">
+            <div className="flex items-center gap-2">
+              <CalendarDays className="h-4 w-4 text-[var(--accent-primary)]" />
+              <span>{monthMeta.title}</span>
+            </div>
+            <span className="font-mono-num text-[11px] font-normal text-[var(--text-muted)]">
+              Monday-first grid
+            </span>
           </div>
+
+          <div className="mb-2 hidden lg:grid grid-cols-7 gap-2.5 px-1 text-center font-mono-num text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            {WEEKDAY_HEADERS.map(d => (
+              <div key={d}>{d}</div>
+            ))}
+          </div>
+
           <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-7">
-            {monthDates.map(date => {
+            {Array.from({ length: monthMeta.leadingBlanks }).map((_, i) => (
+              <div key={`blank-${i}`} className="hidden lg:block min-h-[108px] rounded-xl border border-dashed border-[var(--border-subtle)]/50 bg-[var(--bg-elevated)]/20" />
+            ))}
+            {monthMeta.dates.map(date => {
               const items = jobsByDate.get(date) ?? [];
+              const eps = episodesByDate.get(date) ?? [];
+              const isToday = date === todayIso;
               return (
-                <div key={date} className="vsp-subcard min-h-[104px] p-2.5">
+                <div
+                  key={date}
+                  className={`vsp-subcard min-h-[108px] p-2.5 ${
+                    isToday ? "border-[var(--accent-primary)] bg-[var(--accent-soft)]/40" : ""
+                  }`}
+                >
                   <div className="mb-1.5 flex items-center justify-between">
-                    <span className="font-mono-num text-xs font-semibold">{date.slice(8)}</span>
-                    <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
-                      {items.length > 0 ? `${items.length}` : ""}
+                    <span className={`font-mono-num text-xs font-semibold ${isToday ? "text-[var(--accent-primary)]" : ""}`}>
+                      {Number(date.slice(8))}
+                      {isToday ? " · Today" : ""}
                     </span>
+                    <div className="flex items-center gap-1">
+                      {eps.length > 0 && (
+                        <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                          {eps.length} ep
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onOpenNewPost(date)}
+                        aria-label={`Schedule post on ${date}`}
+                        className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <Plus className="h-3 w-3" />
+                      </button>
+                    </div>
                   </div>
                   <div className="space-y-1">
                     {items.slice(0, 3).map(j => (
@@ -398,7 +508,7 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                         className="flex w-full items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-[10px] hover:bg-[var(--bg-hover)]"
                       >
                         <PlatformIcon platformId={j.platform} platform={platformById.get(j.platform)} size="xs" />
-                        <span className="truncate">{j.episode}</span>
+                        <span className="truncate">{j.title || j.episode}</span>
                       </button>
                     ))}
                     {items.length > 3 && (

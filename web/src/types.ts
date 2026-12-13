@@ -419,6 +419,21 @@ export interface ChannelBenchmark {
   updatedAt: string;
 }
 
+export interface CommentReplyItem {
+  id: string;
+  authorName: string;
+  authorHandle: string;
+  authorAvatarUrl: string;
+  text: string;
+  publishedLabel: string;
+  publishedAt?: string;
+  likeCount: number;
+  likedByOwner: boolean;
+  heartedByOwner: boolean;
+  isOwnerReply: boolean;
+  commentUrl?: string;
+}
+
 export interface ChannelComment {
   id: string;
   channelId: string;
@@ -443,6 +458,8 @@ export interface ChannelComment {
   ownerRepliedAt?: string;
   isRead: boolean;
   isDismissed: boolean;
+  isHandled: boolean;
+  replies: CommentReplyItem[];
   firstSeenAt: string;
   lastSyncedAt: string;
 }
@@ -450,6 +467,8 @@ export interface ChannelComment {
 export interface CommentInboxSummary {
   unreadCount: number;
   needsReplyCount: number;
+  handledCount: number;
+  dismissedCount: number;
   totalCount: number;
   lastSyncedAt?: string;
 }

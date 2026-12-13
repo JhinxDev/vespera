@@ -44,7 +44,13 @@ export function NotificationCenter({
   const [busyId, setBusyId] = useState<string | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
-  const summary = data.comments?.summary ?? { unreadCount: 0, needsReplyCount: 0, totalCount: 0 };
+  const summary = data.comments?.summary ?? {
+    unreadCount: 0,
+    needsReplyCount: 0,
+    handledCount: 0,
+    dismissedCount: 0,
+    totalCount: 0,
+  };
   const items = data.comments?.items ?? [];
 
   const platformById = useMemo(() => {
@@ -55,7 +61,7 @@ export function NotificationCenter({
 
   const previewComments = useMemo<ChannelComment[]>(() => {
     const unread = items.filter(c => !c.isRead);
-    return (unread.length > 0 ? unread : items.filter(c => !c.repliedByOwner)).slice(0, 6);
+    return (unread.length > 0 ? unread : items.filter(c => !c.repliedByOwner && !c.isHandled)).slice(0, 6);
   }, [items]);
 
   const alertCount = attentionJobsCount + brokenConnectionsCount;
@@ -231,8 +237,19 @@ export function NotificationCenter({
                     <p className="mt-0.5 line-clamp-2 text-xs text-[var(--text-secondary)]">
                       {c.text}
                     </p>
-                    <div className="mt-1 truncate font-mono-num text-[10px] text-[var(--text-muted)]">
-                      {chName}{c.videoTitle ? ` · ${c.videoTitle}` : ""}
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 truncate font-mono-num text-[10px] text-[var(--text-muted)]">
+                      <span>{chName}{c.videoTitle ? ` · ${c.videoTitle}` : ""}</span>
+                      {!c.repliedByOwner && !c.isHandled && (
+                        <span
+                          className={`rounded px-1 py-0.2 text-[9px] font-semibold ${
+                            (c.replies ?? []).some(r => !r.isOwnerReply)
+                              ? "bg-sky-500/12 text-sky-400"
+                              : "bg-amber-500/12 text-amber-400"
+                          }`}
+                        >
+                          {(c.replies ?? []).some(r => !r.isOwnerReply) ? "Community Reply" : "Needs Reply"}
+                        </span>
+                      )}
                     </div>
                   </button>
                   {!c.isRead && (

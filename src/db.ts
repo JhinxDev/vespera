@@ -21,6 +21,7 @@ import type {
   ChannelPlaybook,
   ChannelsFileDocument,
   CommentInboxSummary,
+  CommentReplyItem,
   ExistingReceipt,
   FollowUpComment,
   GroupConfig,
@@ -485,6 +486,8 @@ export class VesperaStore {
         owner_replied_at TEXT,
         is_read INTEGER NOT NULL DEFAULT 0,
         is_dismissed INTEGER NOT NULL DEFAULT 0,
+        is_handled INTEGER NOT NULL DEFAULT 0,
+        replies_json TEXT NOT NULL DEFAULT '[]',
         first_seen_at TEXT NOT NULL,
         last_synced_at TEXT NOT NULL,
         UNIQUE(channel_id, platform, remote_comment_id),
@@ -502,6 +505,14 @@ export class VesperaStore {
     const metricColumns = this.db.prepare("PRAGMA table_info(analytics_video_metrics)").all() as Array<{ name?: string }>;
     if (!metricColumns.some(col => col.name === "viewed_vs_swiped_pct")) {
       this.db.exec("ALTER TABLE analytics_video_metrics ADD COLUMN viewed_vs_swiped_pct REAL;");
+    }
+
+    const commentColumns = this.db.prepare("PRAGMA table_info(channel_comments)").all() as Array<{ name?: string }>;
+    if (!commentColumns.some(col => col.name === "is_handled")) {
+      this.db.exec("ALTER TABLE channel_comments ADD COLUMN is_handled INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!commentColumns.some(col => col.name === "replies_json")) {
+      this.db.exec("ALTER TABLE channel_comments ADD COLUMN replies_json TEXT NOT NULL DEFAULT '[]';");
     }
   }
 
@@ -2643,6 +2654,8 @@ export class VesperaStore {
       ownerRepliedAt: r.owner_replied_at ? String(r.owner_replied_at) : undefined,
       isRead: Number(r.is_read ?? 0) === 1,
       isDismissed: Number(r.is_dismissed ?? 0) === 1,
+      isHandled: Number(r.is_handled ?? 0) === 1,
+      replies: safeJsonParse<CommentReplyItem[]>(String(r.replies_json ?? "[]"), []),
       firstSeenAt: String(r.first_seen_at),
       lastSyncedAt: String(r.last_synced_at),
     };
@@ -2660,12 +2673,16 @@ export class VesperaStore {
     platform?: string;
     unreadOnly?: boolean;
     needsReplyOnly?: boolean;
+    handledOnly?: boolean;
+    dismissedOnly?: boolean;
     includeDismissed?: boolean;
     limit?: number;
   }): ChannelComment[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
-    if (!filters?.includeDismissed) {
+    if (filters?.dismissedOnly) {
+      clauses.push("is_dismissed = 1");
+    } else if (!filters?.includeDismissed) {
       clauses.push("is_dismissed = 0");
     }
     if (filters?.channelId && filters.channelId !== "all") {
@@ -2679,14 +2696,17 @@ export class VesperaStore {
     if (filters?.unreadOnly) {
       clauses.push("is_read = 0");
     }
+    if (filters?.handledOnly) {
+      clauses.push("is_handled = 1");
+    }
     if (filters?.needsReplyOnly) {
-      clauses.push("replied_by_owner = 0");
+      clauses.push("replied_by_owner = 0 AND is_handled = 0");
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.min(250, Math.max(1, filters?.limit ?? 100));
     const rows = this.db
       .prepare(
-        `SELECT * FROM channel_comments ${where} ORDER BY is_read ASC, replied_by_owner ASC, first_seen_at DESC LIMIT ?`,
+        `SELECT * FROM channel_comments ${where} ORDER BY is_read ASC, is_handled ASC, replied_by_owner ASC, first_seen_at DESC LIMIT ?`,
       )
       .all(...params, limit) as Record<string, unknown>[];
     return rows.map(r => this.mapCommentRow(r));
@@ -2713,6 +2733,8 @@ export class VesperaStore {
     repliedByOwner?: boolean;
     ownerReplyText?: string;
     ownerRepliedAt?: string;
+    replies?: CommentReplyItem[];
+    authoritativeReplyState?: boolean;
     syncedAt?: string;
   }): { comment: ChannelComment; created: boolean } {
     const platform = input.platform.trim().toLowerCase();
@@ -2722,6 +2744,64 @@ export class VesperaStore {
       .get(input.channelId, platform, remoteCommentId) as Record<string, unknown> | undefined;
     const existing = existingRow ? this.mapCommentRow(existingRow) : undefined;
     const now = input.syncedAt ?? new Date().toISOString();
+
+    const existingReplies = existing?.replies ?? [];
+    let mergedReplies: CommentReplyItem[] = existingReplies;
+    if (Array.isArray(input.replies)) {
+      const byId = new Map<string, CommentReplyItem>();
+      const bySig = new Map<string, CommentReplyItem>();
+      for (const er of existingReplies) {
+        if (er.id) byId.set(er.id, er);
+        const sig = `${er.authorName.trim().toLowerCase()}|${er.text.trim().slice(0, 80).toLowerCase()}`;
+        bySig.set(sig, er);
+      }
+      const nextList: CommentReplyItem[] = [];
+      const seenKeys = new Set<string>();
+      for (const ir of input.replies) {
+        const cleanText = ir.text.trim();
+        if (!cleanText) continue;
+        const sig = `${ir.authorName.trim().toLowerCase()}|${cleanText.slice(0, 80).toLowerCase()}`;
+        const prev = (ir.id ? byId.get(ir.id) : undefined) ?? bySig.get(sig);
+        const id = ir.id || prev?.id || `r_${createHash("sha256").update(sig).digest("hex").slice(0, 12)}`;
+        if (seenKeys.has(id) || seenKeys.has(sig)) continue;
+        seenKeys.add(id);
+        seenKeys.add(sig);
+        nextList.push({
+          id,
+          authorName: ir.authorName.trim() || prev?.authorName || "Viewer",
+          authorHandle: (ir.authorHandle || prev?.authorHandle || "").trim(),
+          authorAvatarUrl: (ir.authorAvatarUrl || prev?.authorAvatarUrl || "").trim(),
+          text: cleanText,
+          publishedLabel: (ir.publishedLabel || prev?.publishedLabel || "").trim(),
+          publishedAt: ir.publishedAt ?? prev?.publishedAt,
+          likeCount: Math.max(0, ir.likeCount ?? prev?.likeCount ?? 0),
+          likedByOwner: Boolean(prev?.likedByOwner || ir.likedByOwner),
+          heartedByOwner: Boolean(prev?.heartedByOwner || ir.heartedByOwner),
+          isOwnerReply: Boolean(ir.isOwnerReply),
+          commentUrl: ir.commentUrl || prev?.commentUrl,
+        });
+      }
+      // Preserve locally posted owner replies not yet returned in scraped list
+      for (const er of existingReplies) {
+        if (!er.isOwnerReply) continue;
+        const sig = `${er.authorName.trim().toLowerCase()}|${er.text.trim().slice(0, 80).toLowerCase()}`;
+        if (!seenKeys.has(er.id) && !seenKeys.has(sig)) {
+          const textMatches = nextList.some(n => n.isOwnerReply && n.text.trim() === er.text.trim());
+          if (!textMatches) {
+            nextList.push(er);
+            seenKeys.add(er.id);
+          }
+        }
+      }
+      mergedReplies = nextList;
+    }
+
+    const latestOwnerReply = [...mergedReplies].reverse().find(r => r.isOwnerReply);
+    const ownerReplyText = existing?.ownerReplyText || input.ownerReplyText || latestOwnerReply?.text || "";
+    const ownerRepliedAt = existing?.ownerRepliedAt ?? input.ownerRepliedAt ?? latestOwnerReply?.publishedAt;
+    const repliedByOwner = input.authoritativeReplyState
+      ? Boolean(input.repliedByOwner || ownerReplyText || mergedReplies.some(r => r.isOwnerReply))
+      : Boolean(existing?.repliedByOwner || input.repliedByOwner || mergedReplies.some(r => r.isOwnerReply));
 
     const record: ChannelComment = {
       id: existing?.id ?? randomUUID(),
@@ -2739,14 +2819,16 @@ export class VesperaStore {
       publishedLabel: (input.publishedLabel || existing?.publishedLabel || "").trim(),
       publishedAt: input.publishedAt ?? existing?.publishedAt,
       likeCount: input.likeCount ?? existing?.likeCount ?? 0,
-      replyCount: input.replyCount ?? existing?.replyCount ?? 0,
+      replyCount: Math.max(input.replyCount ?? existing?.replyCount ?? 0, mergedReplies.length),
       likedByOwner: Boolean(existing?.likedByOwner || input.likedByOwner),
       heartedByOwner: Boolean(existing?.heartedByOwner || input.heartedByOwner),
-      repliedByOwner: Boolean(existing?.repliedByOwner || input.repliedByOwner),
-      ownerReplyText: existing?.ownerReplyText || input.ownerReplyText || "",
-      ownerRepliedAt: existing?.ownerRepliedAt ?? input.ownerRepliedAt,
+      repliedByOwner,
+      ownerReplyText,
+      ownerRepliedAt,
       isRead: existing?.isRead ?? false,
       isDismissed: existing?.isDismissed ?? false,
+      isHandled: existing?.isHandled ?? false,
+      replies: mergedReplies,
       firstSeenAt: existing?.firstSeenAt ?? now,
       lastSyncedAt: now,
     };
@@ -2757,8 +2839,8 @@ export class VesperaStore {
           id, channel_id, platform, remote_comment_id, video_remote_id, video_title, video_url, comment_url,
           author_name, author_handle, author_avatar_url, text, published_label, published_at,
           like_count, reply_count, liked_by_owner, hearted_by_owner, replied_by_owner,
-          owner_reply_text, owner_replied_at, is_read, is_dismissed, first_seen_at, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          owner_reply_text, owner_replied_at, is_read, is_dismissed, is_handled, replies_json, first_seen_at, last_synced_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(channel_id, platform, remote_comment_id) DO UPDATE SET
           video_remote_id = CASE WHEN excluded.video_remote_id != '' THEN excluded.video_remote_id ELSE channel_comments.video_remote_id END,
           video_title = CASE WHEN excluded.video_title != '' THEN excluded.video_title ELSE channel_comments.video_title END,
@@ -2775,6 +2857,9 @@ export class VesperaStore {
           liked_by_owner = excluded.liked_by_owner,
           hearted_by_owner = excluded.hearted_by_owner,
           replied_by_owner = excluded.replied_by_owner,
+          owner_reply_text = CASE WHEN channel_comments.owner_reply_text != '' THEN channel_comments.owner_reply_text ELSE excluded.owner_reply_text END,
+          owner_replied_at = COALESCE(channel_comments.owner_replied_at, excluded.owner_replied_at),
+          replies_json = excluded.replies_json,
           last_synced_at = excluded.last_synced_at
       `)
       .run(
@@ -2801,6 +2886,8 @@ export class VesperaStore {
         record.ownerRepliedAt ?? null,
         record.isRead ? 1 : 0,
         record.isDismissed ? 1 : 0,
+        record.isHandled ? 1 : 0,
+        JSON.stringify(record.replies),
         record.firstSeenAt,
         record.lastSyncedAt,
       );
@@ -2822,8 +2909,26 @@ export class VesperaStore {
     return Number(res.changes ?? 0);
   }
 
+  markCommentHandled(id: string, isHandled = true): ChannelComment | undefined {
+    const existing = this.getChannelComment(id);
+    if (!existing) return undefined;
+    if (isHandled) {
+      this.db.prepare("UPDATE channel_comments SET is_handled = 1, is_read = 1 WHERE id = ?").run(id);
+      return { ...existing, isHandled: true, isRead: true };
+    }
+    this.db.prepare("UPDATE channel_comments SET is_handled = 0 WHERE id = ?").run(id);
+    return { ...existing, isHandled: false };
+  }
+
   dismissComment(id: string): boolean {
     return Number(this.db.prepare("UPDATE channel_comments SET is_dismissed = 1, is_read = 1 WHERE id = ?").run(id).changes ?? 0) > 0;
+  }
+
+  restoreComment(id: string): ChannelComment | undefined {
+    const existing = this.getChannelComment(id);
+    if (!existing) return undefined;
+    this.db.prepare("UPDATE channel_comments SET is_dismissed = 0 WHERE id = ?").run(id);
+    return { ...existing, isDismissed: false };
   }
 
   recordCommentReaction(
@@ -2841,44 +2946,98 @@ export class VesperaStore {
     return { ...existing, likedByOwner, heartedByOwner, likeCount, isRead: true };
   }
 
-  recordCommentReply(id: string, replyText: string): ChannelComment | undefined {
+  recordCommentReplyReaction(
+    commentId: string,
+    replyId: string,
+    patch: { likedByOwner?: boolean; heartedByOwner?: boolean; likeCount?: number },
+  ): ChannelComment | undefined {
+    const existing = this.getChannelComment(commentId);
+    if (!existing) return undefined;
+    const idx = existing.replies.findIndex(r => r.id === replyId);
+    if (idx < 0) return undefined;
+    const target = existing.replies[idx];
+    const updatedReply: CommentReplyItem = {
+      ...target,
+      likedByOwner: patch.likedByOwner !== undefined ? patch.likedByOwner : target.likedByOwner,
+      heartedByOwner: patch.heartedByOwner !== undefined ? patch.heartedByOwner : target.heartedByOwner,
+      likeCount: patch.likeCount !== undefined ? Math.max(0, patch.likeCount) : target.likeCount,
+    };
+    const nextReplies = [...existing.replies];
+    nextReplies[idx] = updatedReply;
+    this.db
+      .prepare("UPDATE channel_comments SET replies_json = ?, is_read = 1 WHERE id = ?")
+      .run(JSON.stringify(nextReplies), commentId);
+    return { ...existing, replies: nextReplies, isRead: true };
+  }
+
+  recordCommentReply(
+    id: string,
+    replyText: string,
+    ownerAuthor?: { name?: string; handle?: string },
+  ): ChannelComment | undefined {
     const existing = this.getChannelComment(id);
     if (!existing) return undefined;
     const now = new Date().toISOString();
     const cleanReply = replyText.trim();
+    const nextReplies = [...existing.replies];
+    const alreadyPresent = nextReplies.some(r => r.isOwnerReply && r.text.trim() === cleanReply);
+    if (!alreadyPresent) {
+      nextReplies.push({
+        id: `local_${randomUUID().slice(0, 12)}`,
+        authorName: ownerAuthor?.name?.trim() || "You",
+        authorHandle: ownerAuthor?.handle?.trim() || "",
+        authorAvatarUrl: "",
+        text: cleanReply,
+        publishedLabel: "just now",
+        publishedAt: now,
+        likeCount: 0,
+        likedByOwner: false,
+        heartedByOwner: false,
+        isOwnerReply: true,
+        commentUrl: existing.commentUrl || existing.videoUrl,
+      });
+    }
+    const nextReplyCount = Math.max(existing.replyCount + (alreadyPresent ? 0 : 1), nextReplies.length);
     this.db
       .prepare(
-        "UPDATE channel_comments SET replied_by_owner = 1, owner_reply_text = ?, owner_replied_at = ?, reply_count = reply_count + 1, is_read = 1 WHERE id = ?",
+        "UPDATE channel_comments SET replied_by_owner = 1, owner_reply_text = ?, owner_replied_at = ?, reply_count = ?, replies_json = ?, is_read = 1 WHERE id = ?",
       )
-      .run(cleanReply, now, id);
+      .run(cleanReply, now, nextReplyCount, JSON.stringify(nextReplies), id);
     return {
       ...existing,
       repliedByOwner: true,
       ownerReplyText: cleanReply,
       ownerRepliedAt: now,
-      replyCount: existing.replyCount + 1,
+      replyCount: nextReplyCount,
+      replies: nextReplies,
       isRead: true,
     };
   }
 
   commentSummary(channelId?: string): CommentInboxSummary {
     const scoped = channelId && channelId !== "all";
-    const where = scoped ? "WHERE is_dismissed = 0 AND channel_id = ?" : "WHERE is_dismissed = 0";
+    const whereActive = scoped ? "WHERE is_dismissed = 0 AND channel_id = ?" : "WHERE is_dismissed = 0";
+    const whereDismissed = scoped ? "WHERE is_dismissed = 1 AND channel_id = ?" : "WHERE is_dismissed = 1";
     const row = (scoped
       ? this.db
           .prepare(
-            `SELECT COUNT(*) AS totalCount, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unreadCount, SUM(CASE WHEN replied_by_owner = 0 THEN 1 ELSE 0 END) AS needsReplyCount, MAX(last_synced_at) AS lastSyncedAt FROM channel_comments ${where}`,
+            `SELECT COUNT(*) AS totalCount, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unreadCount, SUM(CASE WHEN replied_by_owner = 0 AND is_handled = 0 THEN 1 ELSE 0 END) AS needsReplyCount, SUM(CASE WHEN is_handled = 1 THEN 1 ELSE 0 END) AS handledCount, MAX(last_synced_at) AS lastSyncedAt FROM channel_comments ${whereActive}`,
           )
           .get(channelId)
       : this.db
           .prepare(
-            `SELECT COUNT(*) AS totalCount, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unreadCount, SUM(CASE WHEN replied_by_owner = 0 THEN 1 ELSE 0 END) AS needsReplyCount, MAX(last_synced_at) AS lastSyncedAt FROM channel_comments ${where}`,
+            `SELECT COUNT(*) AS totalCount, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unreadCount, SUM(CASE WHEN replied_by_owner = 0 AND is_handled = 0 THEN 1 ELSE 0 END) AS needsReplyCount, SUM(CASE WHEN is_handled = 1 THEN 1 ELSE 0 END) AS handledCount, MAX(last_synced_at) AS lastSyncedAt FROM channel_comments ${whereActive}`,
           )
           .get()) as Record<string, unknown>;
+    const disRow = (scoped
+      ? this.db.prepare(`SELECT COUNT(*) AS dismissedCount FROM channel_comments ${whereDismissed}`).get(channelId)
+      : this.db.prepare(`SELECT COUNT(*) AS dismissedCount FROM channel_comments ${whereDismissed}`).get()) as Record<string, unknown>;
     return {
       totalCount: Number(row?.totalCount ?? 0),
       unreadCount: Number(row?.unreadCount ?? 0),
       needsReplyCount: Number(row?.needsReplyCount ?? 0),
+      handledCount: Number(row?.handledCount ?? 0),
+      dismissedCount: Number(disRow?.dismissedCount ?? 0),
       lastSyncedAt: row?.lastSyncedAt ? String(row.lastSyncedAt) : this.getSetting("comments_auto_sync_last_at"),
     };
   }

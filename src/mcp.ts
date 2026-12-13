@@ -253,11 +253,12 @@ const TOOLS = [
   },
   {
     name: "vespera_react_comment",
-    description: "Like or Creator-Heart a synced viewer comment live on the source platform.",
+    description: "Like or Creator-Heart a synced viewer comment or child reply live on the source platform.",
     inputSchema: {
       type: "object",
       properties: {
         commentId: { type: "string" },
+        replyId: { type: "string" },
         action: { type: "string", enum: ["like", "heart"] },
       },
       required: ["commentId", "action"],
@@ -453,7 +454,8 @@ export async function handleMcpRequest(
         data = await replyToChannelComment(store, String(args.commentId), String(args.text));
       } else if (name === "vespera_react_comment") {
         const action = args.action === "heart" ? "heart" : "like";
-        data = await reactToChannelComment(store, String(args.commentId), action);
+        const replyId = args.replyId ? String(args.replyId) : undefined;
+        data = await reactToChannelComment(store, String(args.commentId), action, replyId);
       } else if (name === "vespera_suggest_comment_replies") {
         data = await generateCommentReplySuggestions(store, String(args.commentId), {
           hint: args.hint ? String(args.hint) : undefined,

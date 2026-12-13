@@ -23,7 +23,7 @@ async function run() {
   assert.ok(initialChannelCount >= 1, "At least one workspace required");
   const targetChannel = initialBoot.channels[0];
 
-  const browser = await chromium.launch({ channel: "msedge", headless: true });
+  const browser = await chromium.launch({ headless: true });
   const errors = [];
   const apiErrors = [];
 
@@ -45,12 +45,21 @@ async function run() {
       }
     });
 
-    // 1. Navigate all 7 sidebar routes and verify real URL path updates
+    // 1. Navigate all 8 sidebar routes and verify real URL path updates
     await page.goto(BASE_URL, { waitUntil: "networkidle", timeout: 25_000 });
+
+    // Verify Overview timeframe & dual-mode toggles work cleanly
+    await page.locator('div[aria-label="Overview timeframe"] button:has-text("30D")').click();
+    await page.locator('div[aria-label="Overview chart mode"] button:has-text("7-Day Schedule")').click();
+    await page.locator('button:has-text("View Calendar")').waitFor({ state: "visible", timeout: 3000 });
+    await page.locator('div[aria-label="Overview chart mode"] button:has-text("Views Growth")').click();
+    await page.locator('div[aria-label="Overview timeframe"] button:has-text("7D")').click();
+
     const routeChecks = [
       ["Calendar", "/calendar"],
       ["Queue", "/queue"],
       ["Analytics", "/analytics"],
+      ["Comments", "/comments"],
       ["Channels & Connect", "/channels"],
       ["Automations", "/automations"],
       ["API & MCP", "/api-mcp"],
@@ -152,7 +161,16 @@ async function run() {
     assert.equal(await page.locator('select[aria-label="Workspace filter"]').inputValue(), targetChannel.id);
 
     await page.locator('aside nav button:has-text("Analytics")').click();
-    assert.equal(await page.locator('select[aria-label="Filter analytics by workspace"]').inputValue(), targetChannel.id);
+    const analyticsTab = page.locator(`div[aria-label="Filter analytics by channel"] button:has-text("${targetChannel.name}")`);
+    await analyticsTab.waitFor({ state: "visible", timeout: 4000 });
+    assert.equal(await analyticsTab.getAttribute("aria-selected"), "true");
+
+    // Verify Comments Inbox filter pills & search input
+    await page.locator('aside nav button:has-text("Comments")').click();
+    await page.locator('div[aria-label="Filter comments by status"] button:has-text("Handled")').waitFor({ state: "visible", timeout: 4000 });
+    await page.locator('input[aria-label="Search comments"]').fill("test");
+    await page.locator('input[aria-label="Search comments"]').fill("");
+    await page.locator('select[aria-label="Active workspace scope"]').selectOption("all");
 
     // Verify Automations tabs + API & MCP Copy JSON fallback
     await page.locator('aside nav button:has-text("Automations")').click();
@@ -163,12 +181,17 @@ async function run() {
     await page.locator('button:has-text("Copy JSON")').click();
     await page.locator('button:has-text("Copied")').waitFor({ state: "visible", timeout: 3000 });
 
-    // Check overflow at 1440 & 1024 desktop & 390 mobile
-    for (const [w, h] of [[1440, 900], [1024, 768], [390, 844]]) {
-      await page.setViewportSize({ width: w, height: h });
+    // Check overflow at 1440, 1280, 1024 desktop & 390 mobile across Overview & Comments
+    for (const viewLabel of ["Overview", "Comments"]) {
+      await page.locator(`aside nav button:has-text("${viewLabel}")`).click();
       await page.waitForTimeout(150);
-      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
-      assert.equal(overflow, false, `Horizontal overflow detected on desktop/mobile at ${w}x${h}`);
+      for (const [w, h] of [[1440, 900], [1280, 800], [1024, 768], [390, 844]]) {
+        await page.setViewportSize({ width: w, height: h });
+        await page.waitForTimeout(150);
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+        assert.equal(overflow, false, `Horizontal overflow detected on ${viewLabel} at ${w}x${h}`);
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
     }
     await context.close();
 
