@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Locator, Page, Response } from "playwright";
+import type { Locator, Page, Request, Response } from "playwright";
 import {
   clearProfileSessionRestore,
   detectAuthOrChallengeSnapshot,
@@ -107,6 +107,60 @@ export function interpretYouTubeLikeState(input: {
   const label = (input.ariaLabel ?? "").trim();
   if (!label) return false;
   return /remove\s*like|unlike|^liked\b/i.test(label);
+}
+
+export function isYouTubeAttestationUrl(url: string): boolean {
+  return /\/youtubei\/v1\/(?:att\/|ars\/|security\/get_web_reauth_url)/i.test(url);
+}
+
+export function isYouTubeCommentMutationUrl(url: string, kind: "react" | "reply"): boolean {
+  if (kind === "react") {
+    return /\/youtubei\/v1\/comment\/perform_comment_action|comment_action/i.test(url);
+  }
+  return /\/youtubei\/v1\/comment\/create_comment_reply|comment\/create_comment/i.test(url);
+}
+
+export interface YouTubeSettleState {
+  nowMs: number;
+  startedAtMs: number;
+  lastActivityAtMs: number;
+  inFlightCount: number;
+  mutationSuccessCount: number;
+  attestationSeen: boolean;
+  lastMutationAtMs: number | null;
+  minInitialWaitMs?: number;
+  quietWindowMs?: number;
+  postAttestationQuietMs?: number;
+  maxWaitMs?: number;
+}
+
+export function shouldContinueWaitingForYouTubeSettle(state: YouTubeSettleState): boolean {
+  const minInitialWaitMs = state.minInitialWaitMs ?? 4500;
+  const quietWindowMs = state.quietWindowMs ?? 2000;
+  const postAttestationQuietMs = state.postAttestationQuietMs ?? 1500;
+  const maxWaitMs = state.maxWaitMs ?? 16_000;
+
+  const elapsed = state.nowMs - state.startedAtMs;
+  const quietFor = state.nowMs - state.lastActivityAtMs;
+  if (elapsed >= maxWaitMs) return false;
+  if (state.inFlightCount > 0) return true;
+
+  if (state.attestationSeen) {
+    if (
+      state.mutationSuccessCount >= 2 &&
+      state.lastMutationAtMs !== null &&
+      state.nowMs - state.lastMutationAtMs >= postAttestationQuietMs &&
+      quietFor >= postAttestationQuietMs
+    ) {
+      return false;
+    }
+    if (state.mutationSuccessCount < 2 && quietFor >= 4500) {
+      return false;
+    }
+    return true;
+  }
+
+  return elapsed < minInitialWaitMs || quietFor < quietWindowMs;
 }
 
 export function supportsDirectCommentActions(platform: string): {
@@ -378,6 +432,8 @@ async function expandYouTubeReplyThreads(page: Page, maxThreads = 25, maxClicks 
         for (const btn of candidates) {
           const rect = btn.getBoundingClientRect();
           if (rect.width <= 0 || rect.height <= 0) continue;
+          const hostBtn = btn.closest("ytcp-button") ?? btn;
+          if ((hostBtn.getAttribute("icon") ?? "").toUpperCase() === "COLLAPSE") continue;
           const label = `${btn.textContent ?? ""} ${btn.getAttribute("aria-label") ?? ""}`.replace(/\s+/g, " ").trim();
           if (/hide|less/i.test(label)) continue;
           if (/repl|view|show|\d+/i.test(label)) {
@@ -998,6 +1054,177 @@ async function hasVisibleErrorToast(page: Page): Promise<string | null> {
   }).catch(() => null);
 }
 
+interface YouTubeMutationTrackerState {
+  inFlightCount: number;
+  mutationSuccessCount: number;
+  attestationSeen: boolean;
+  lastMutationAtMs: number | null;
+  lastActivityAtMs: number;
+  lastStatus: number | null;
+  errorText: string | null;
+}
+
+/**
+ * Tracks both YouTube Studio's initial optimistic comment RPC and the asynchronous
+ * post-action risk/reauth attestation chain (att/get -> att/esr -> ars/grst -> retry RPC).
+ */
+function attachYouTubeMutationTracker(page: Page, kind: "react" | "reply") {
+  const inFlight = new Set<Request>();
+  const pendingBodyChecks = new Set<Promise<void>>();
+  const state: YouTubeMutationTrackerState = {
+    inFlightCount: 0,
+    mutationSuccessCount: 0,
+    attestationSeen: false,
+    lastMutationAtMs: null,
+    lastActivityAtMs: Date.now(),
+    lastStatus: null,
+    errorText: null,
+  };
+
+  const isTrackedUrl = (url: string) =>
+    isYouTubeCommentMutationUrl(url, kind) || isYouTubeAttestationUrl(url);
+
+  const onRequest = (req: Request) => {
+    try {
+      const url = req.url();
+      if (req.method() !== "POST" || !isTrackedUrl(url)) return;
+      inFlight.add(req);
+      state.inFlightCount = inFlight.size;
+      state.lastActivityAtMs = Date.now();
+      if (isYouTubeAttestationUrl(url)) {
+        state.attestationSeen = true;
+      }
+    } catch {
+      // ignore listener inspection errors
+    }
+  };
+
+  const onRequestDone = (req: Request) => {
+    if (inFlight.delete(req)) {
+      state.inFlightCount = inFlight.size;
+      state.lastActivityAtMs = Date.now();
+    }
+  };
+
+  const onResponse = (resp: Response) => {
+    try {
+      const req = resp.request();
+      const url = resp.url();
+      if (req.method() !== "POST") return;
+      if (isYouTubeAttestationUrl(url)) {
+        state.attestationSeen = true;
+        state.lastActivityAtMs = Date.now();
+        return;
+      }
+      if (!isYouTubeCommentMutationUrl(url, kind)) return;
+      state.lastActivityAtMs = Date.now();
+      const status = resp.status();
+      state.lastStatus = status;
+      if (status < 200 || status >= 300) {
+        state.errorText = `HTTP ${status}`;
+        return;
+      }
+      const task = (async () => {
+        const bodyText = await resp.text().catch(() => "");
+        if (kind === "reply") {
+          try {
+            const parsed = JSON.parse(bodyText) as { error?: unknown };
+            if (parsed && parsed.error) {
+              state.errorText =
+                typeof parsed.error === "string" ? parsed.error : JSON.stringify(parsed.error);
+              return;
+            }
+          } catch {
+            // non-JSON or empty 2xx is fine
+          }
+        } else if (/STATUS_FAILED|"error"/i.test(bodyText)) {
+          state.errorText = bodyText.slice(0, 180);
+          return;
+        }
+        state.mutationSuccessCount += 1;
+        state.lastMutationAtMs = Date.now();
+        state.lastActivityAtMs = Date.now();
+      })();
+      pendingBodyChecks.add(task);
+      void task.finally(() => {
+        pendingBodyChecks.delete(task);
+      });
+    } catch {
+      // ignore listener inspection errors
+    }
+  };
+
+  page.on("request", onRequest);
+  page.on("requestfinished", onRequestDone);
+  page.on("requestfailed", onRequestDone);
+  page.on("response", onResponse);
+
+  const assertHealthy = async () => {
+    if (state.errorText || (state.lastStatus !== null && state.lastStatus >= 400)) {
+      const label = kind === "reply" ? "comment reply" : "comment reaction";
+      throw new Error(
+        `YouTube Studio rejected ${label} (${state.errorText ?? `HTTP ${state.lastStatus}`}).`,
+      );
+    }
+    const toastErr = await hasVisibleErrorToast(page);
+    if (toastErr) {
+      throw new Error(`YouTube Studio error toast: ${toastErr}`);
+    }
+  };
+
+  const waitUntilSettled = async (startedAtMs: number) => {
+    while (true) {
+      await assertHealthy();
+      if (pendingBodyChecks.size > 0) {
+        await Promise.allSettled(Array.from(pendingBodyChecks));
+        await assertHealthy();
+      }
+      const keepWaiting = shouldContinueWaitingForYouTubeSettle({
+        nowMs: Date.now(),
+        startedAtMs,
+        lastActivityAtMs: state.lastActivityAtMs,
+        inFlightCount: state.inFlightCount + pendingBodyChecks.size,
+        mutationSuccessCount: state.mutationSuccessCount,
+        attestationSeen: state.attestationSeen,
+        lastMutationAtMs: state.lastMutationAtMs,
+      });
+      if (!keepWaiting) break;
+      await page.waitForTimeout(250);
+    }
+  };
+
+  const detach = () => {
+    page.off("request", onRequest);
+    page.off("requestfinished", onRequestDone);
+    page.off("requestfailed", onRequestDone);
+    page.off("response", onResponse);
+  };
+
+  return { state, assertHealthy, waitUntilSettled, detach };
+}
+
+async function ensureYouTubeRepliesExpanded(page: Page, thread: Locator): Promise<Locator> {
+  const childLocator = thread.locator("#replies ytcp-comment, ytcp-comment-replies-section ytcp-comment");
+  if ((await childLocator.count().catch(() => 0)) === 0) {
+    const expandBtn = await resolveInnerActionLocator(thread, [
+      "#show-replies-button button",
+      "#show-replies-button",
+      "#more-replies button",
+      "ytcp-comment-replies-section #more-replies button",
+      "#more-replies",
+    ]);
+    const alreadyExpanded = await expandBtn
+      .evaluate(el => ((el.closest("ytcp-button") ?? el).getAttribute("icon") ?? "").toUpperCase() === "COLLAPSE")
+      .catch(() => false);
+    if (!alreadyExpanded) {
+      await expandBtn.click({ timeout: 6000 }).catch(() => {});
+      await childLocator.first().waitFor({ state: "attached", timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(700);
+    }
+  }
+  return childLocator;
+}
+
 export async function replyToChannelComment(
   store: VesperaStore,
   commentId: string,
@@ -1118,55 +1345,16 @@ export async function replyToChannelComment(
           throw new Error("YouTube Studio reply submit button remained disabled after entering reply text.");
         }
 
-        let networkStatus: number | null = null;
-        let networkErrorText: string | null = null;
-        let networkConfirmed = false;
-        const onResponse = async (resp: Response) => {
-          try {
-            const url = resp.url();
-            if (
-              resp.request().method() === "POST" &&
-              (url.includes("create_comment_reply") || url.includes("comment/create_comment"))
-            ) {
-              networkStatus = resp.status();
-              if (networkStatus >= 200 && networkStatus < 300) {
-                const bodyText = await resp.text().catch(() => "");
-                try {
-                  const parsed = JSON.parse(bodyText) as { error?: unknown };
-                  if (parsed && parsed.error) {
-                    networkErrorText =
-                      typeof parsed.error === "string" ? parsed.error : JSON.stringify(parsed.error);
-                    return;
-                  }
-                } catch {
-                  // non-JSON or empty 2xx is fine
-                }
-                networkConfirmed = true;
-              } else {
-                networkErrorText = `HTTP ${networkStatus}`;
-              }
-            }
-          } catch {
-            // ignore listener inspection errors
-          }
-        };
-        page.on("response", onResponse);
+        const tracker = attachYouTubeMutationTracker(page, "reply");
+        const clickStartedAt = Date.now();
         try {
           await submitBtn.click({ timeout: 8000 });
           const deadline = Date.now() + 12_000;
           let confirmed = false;
           while (Date.now() < deadline) {
-            if (networkErrorText || (networkStatus !== null && networkStatus >= 400)) {
-              throw new Error(
-                `YouTube Studio rejected the comment reply (${networkErrorText ?? `HTTP ${networkStatus}`}).`,
-              );
-            }
-            const toastErr = await hasVisibleErrorToast(page);
-            if (toastErr) {
-              throw new Error(`YouTube Studio error toast: ${toastErr}`);
-            }
+            await tracker.assertHealthy();
             const dialogVisible = await dialog.isVisible().catch(() => false);
-            if (networkConfirmed || !dialogVisible) {
+            if (tracker.state.mutationSuccessCount > 0 || !dialogVisible) {
               confirmed = true;
               break;
             }
@@ -1177,10 +1365,10 @@ export async function replyToChannelComment(
               "YouTube Studio did not confirm the reply submission (composer remained open). Please retry or open the comment directly on YouTube.",
             );
           }
-          // Allow YouTube Studio post-reply attestation calls (att/get, att/esr, ars/grst) to finish before closing.
-          await page.waitForTimeout(4000);
+          // Wait until YouTube Studio's post-reply attestation chain and attested retry RPC complete.
+          await tracker.waitUntilSettled(clickStartedAt);
         } finally {
-          page.off("response", onResponse);
+          tracker.detach();
         }
       } else {
         await page.goto("https://www.tiktok.com/tiktokstudio/comment", { waitUntil: "domcontentloaded", timeout: 35_000 });
@@ -1379,19 +1567,7 @@ export async function reactToChannelComment(
         let actionScope: Locator = thread.locator("ytcp-comment").first();
 
         if (targetReply) {
-          const childLocator = thread.locator("#replies ytcp-comment, ytcp-comment-replies-section ytcp-comment");
-          if ((await childLocator.count().catch(() => 0)) === 0) {
-            const expandBtn = await resolveInnerActionLocator(thread, [
-              "#show-replies-button button",
-              "#show-replies-button",
-              "#more-replies button",
-              "ytcp-comment-replies-section #more-replies button",
-              "#more-replies",
-            ]);
-            await expandBtn.click({ timeout: 6000 }).catch(() => {});
-            await childLocator.first().waitFor({ state: "attached", timeout: 5000 }).catch(() => {});
-            await page.waitForTimeout(700);
-          }
+          const childLocator = await ensureYouTubeRepliesExpanded(page, thread);
           const replyIdx = await locateYouTubeReplyIndex(page, idx, targetReply);
           if (replyIdx < 0) {
             throw new Error("Could not find the target reply inside this YouTube comment thread.");
@@ -1417,49 +1593,17 @@ export async function reactToChannelComment(
 
         await btn.waitFor({ state: "visible", timeout: 6000 });
         const prevState = await readYouTubeReactionState(actionScope, action);
+        const expectedActive = !prevState.active;
 
-        let actionStatus: number | null = null;
-        let actionErrorText: string | null = null;
-        let actionConfirmed = false;
-        const onActionResp = async (resp: Response) => {
-          try {
-            const url = resp.url();
-            if (
-              resp.request().method() === "POST" &&
-              (url.includes("perform_comment_action") || url.includes("comment_action"))
-            ) {
-              actionStatus = resp.status();
-              if (actionStatus >= 200 && actionStatus < 300) {
-                const bodyText = await resp.text().catch(() => "");
-                if (/STATUS_FAILED|"error"/i.test(bodyText)) {
-                  actionErrorText = bodyText.slice(0, 180);
-                  return;
-                }
-                actionConfirmed = true;
-              } else {
-                actionErrorText = `HTTP ${actionStatus}`;
-              }
-            }
-          } catch {
-            // ignore response inspection issues
-          }
-        };
-        page.on("response", onActionResp);
+        const tracker = attachYouTubeMutationTracker(page, "react");
+        const clickStartedAt = Date.now();
         let domChanged = false;
         let finalState = prevState;
         try {
           await btn.click({ timeout: 6000 });
           const deadline = Date.now() + 10_000;
           while (Date.now() < deadline) {
-            if (actionErrorText || (actionStatus !== null && actionStatus >= 400)) {
-              throw new Error(
-                `YouTube Studio rejected comment ${action} (${actionErrorText ?? `HTTP ${actionStatus}`}).`,
-              );
-            }
-            const toastErr = await hasVisibleErrorToast(page);
-            if (toastErr) {
-              throw new Error(`YouTube Studio error toast: ${toastErr}`);
-            }
+            await tracker.assertHealthy();
             finalState = await readYouTubeReactionState(actionScope, action);
             if (
               finalState.active !== prevState.active ||
@@ -1468,29 +1612,79 @@ export async function reactToChannelComment(
             ) {
               domChanged = true;
             }
-            if (actionConfirmed && domChanged) {
+            if (tracker.state.mutationSuccessCount > 0 && domChanged) {
               break;
             }
-            if ((actionConfirmed || domChanged) && Date.now() + 3000 > deadline) {
+            if ((tracker.state.mutationSuccessCount > 0 || domChanged) && Date.now() + 3000 > deadline) {
               break;
             }
             await page.waitForTimeout(250);
           }
 
-          if (!actionConfirmed && !domChanged) {
+          if (tracker.state.mutationSuccessCount === 0 && !domChanged) {
             throw new Error(
               `YouTube Studio did not confirm comment ${action} (button state did not change).`,
             );
           }
-          // Allow YouTube Studio attestation & background RPCs to finish cleanly before closing browser context.
-          await page.waitForTimeout(3500);
+
+          // Wait through YouTube Studio's async risk/reauth attestation chain and second perform_comment_action RPC.
+          await tracker.waitUntilSettled(clickStartedAt);
           finalState = await readYouTubeReactionState(actionScope, action);
         } finally {
-          page.off("response", onActionResp);
+          tracker.detach();
         }
 
-        const resolvedActive =
-          finalState.active !== prevState.active ? finalState.active : !prevState.active;
+        let resolvedActive =
+          finalState.active !== prevState.active ? finalState.active : expectedActive;
+
+        // Authoritative post-reload readback inside the same Studio session before updating local SQLite.
+        await page.reload({ waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => {});
+        await page
+          .locator("ytcp-comment-thread, #empty-state-message")
+          .first()
+          .waitFor({ state: "attached", timeout: 10_000 })
+          .catch(() => {});
+        await page.waitForTimeout(1500);
+
+        let reloadedIdx = await locateYouTubeThreadIndex(page, comment);
+        if (reloadedIdx < 0) {
+          if (await clearYouTubeUnengagedFilterIfNeeded(page)) {
+            reloadedIdx = await locateYouTubeThreadIndex(page, comment);
+          }
+        }
+
+        let verifiedAfterReload = false;
+        if (reloadedIdx >= 0) {
+          const reloadedThread = page.locator("ytcp-comment-thread").nth(reloadedIdx);
+          let reloadedScope: Locator | null = reloadedThread.locator("ytcp-comment").first();
+          if (targetReply) {
+            const reloadedChildren = await ensureYouTubeRepliesExpanded(page, reloadedThread);
+            const reloadedReplyIdx = await locateYouTubeReplyIndex(page, reloadedIdx, targetReply);
+            reloadedScope = reloadedReplyIdx >= 0 ? reloadedChildren.nth(reloadedReplyIdx) : null;
+          }
+          if (reloadedScope) {
+            const reloadedState = await readYouTubeReactionState(reloadedScope, action);
+            verifiedAfterReload = true;
+            if (reloadedState.active !== expectedActive) {
+              throw new Error(
+                `YouTube Studio did not persist the comment ${action} after reload. Please retry or open the comment directly on YouTube.`,
+              );
+            }
+            resolvedActive = reloadedState.active;
+          }
+        }
+
+        if (!verifiedAfterReload) {
+          const strongNetworkProof =
+            tracker.state.mutationSuccessCount >= 2 ||
+            (!tracker.state.attestationSeen && tracker.state.mutationSuccessCount >= 1);
+          if (!strongNetworkProof) {
+            throw new Error(
+              `YouTube Studio did not confirm persisted comment ${action} after attestation and reload.`,
+            );
+          }
+        }
+
         if (action === "like") {
           likedByOwner = resolvedActive;
         } else {

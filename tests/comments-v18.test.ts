@@ -12,7 +12,10 @@ import {
   interpretYouTubeHeartState,
   interpretYouTubeLikeState,
   isAuthorMatchingChannelOwner,
+  isYouTubeAttestationUrl,
+  isYouTubeCommentMutationUrl,
   parseRedditPostCommentsJson,
+  shouldContinueWaitingForYouTubeSettle,
 } from "../src/comments/collector.js";
 import { resolveRuntimeConfig } from "../src/config.js";
 import { VesperaStore } from "../src/db.js";
@@ -278,4 +281,136 @@ test("interpretYouTubeHeartState and interpretYouTubeLikeState detect active and
   assert.equal(interpretYouTubeLikeState({ ariaLabel: "Unlike", ariaPressed: null }), true);
   assert.equal(interpretYouTubeLikeState({ ariaLabel: "Like", hasLikedAttr: true }), true);
   assert.equal(interpretYouTubeLikeState({ ariaPressed: "true" }), true);
+});
+
+test("isYouTubeAttestationUrl and isYouTubeCommentMutationUrl classify Studio RPCs", () => {
+  assert.equal(isYouTubeAttestationUrl("https://studio.youtube.com/youtubei/v1/att/get?alt=json"), true);
+  assert.equal(isYouTubeAttestationUrl("https://studio.youtube.com/youtubei/v1/att/esr"), true);
+  assert.equal(isYouTubeAttestationUrl("https://studio.youtube.com/youtubei/v1/security/get_web_reauth_url"), true);
+  assert.equal(isYouTubeAttestationUrl("https://studio.youtube.com/youtubei/v1/ars/grst"), true);
+  assert.equal(isYouTubeAttestationUrl("https://studio.youtube.com/youtubei/v1/log_event"), false);
+  assert.equal(isYouTubeAttestationUrl("https://studio.youtube.com/youtubei/v1/comment/get_comments"), false);
+
+  assert.equal(
+    isYouTubeCommentMutationUrl("https://studio.youtube.com/youtubei/v1/comment/perform_comment_action?alt=json", "react"),
+    true,
+  );
+  assert.equal(
+    isYouTubeCommentMutationUrl("https://studio.youtube.com/youtubei/v1/comment/get_comments", "react"),
+    false,
+  );
+  assert.equal(
+    isYouTubeCommentMutationUrl("https://studio.youtube.com/youtubei/v1/comment/create_comment_reply", "reply"),
+    true,
+  );
+  assert.equal(
+    isYouTubeCommentMutationUrl("https://studio.youtube.com/youtubei/v1/comment/create_comment", "reply"),
+    true,
+  );
+  assert.equal(
+    isYouTubeCommentMutationUrl("https://studio.youtube.com/youtubei/v1/comment/perform_comment_action", "reply"),
+    false,
+  );
+});
+
+test("shouldContinueWaitingForYouTubeSettle waits for attestation and second attested RPC", () => {
+  const t0 = 1_000_000;
+
+  // At +3500ms after first perform_comment_action with no attestation seen yet, keep waiting (prevents v1.8.1 premature close).
+  assert.equal(
+    shouldContinueWaitingForYouTubeSettle({
+      nowMs: t0 + 3500,
+      startedAtMs: t0,
+      lastActivityAtMs: t0 + 500,
+      inFlightCount: 0,
+      mutationSuccessCount: 1,
+      attestationSeen: false,
+      lastMutationAtMs: t0 + 500,
+    }),
+    true,
+  );
+
+  // When attestation started and completed but 2nd mutation POST has not arrived yet, keep waiting until 4500ms quiet.
+  assert.equal(
+    shouldContinueWaitingForYouTubeSettle({
+      nowMs: t0 + 4800,
+      startedAtMs: t0,
+      lastActivityAtMs: t0 + 4200,
+      inFlightCount: 0,
+      mutationSuccessCount: 1,
+      attestationSeen: true,
+      lastMutationAtMs: t0 + 400,
+    }),
+    true,
+  );
+
+  // Keep waiting while in-flight requests remain below maxWaitMs.
+  assert.equal(
+    shouldContinueWaitingForYouTubeSettle({
+      nowMs: t0 + 8000,
+      startedAtMs: t0,
+      lastActivityAtMs: t0 + 8000,
+      inFlightCount: 1,
+      mutationSuccessCount: 1,
+      attestationSeen: true,
+      lastMutationAtMs: t0 + 400,
+    }),
+    true,
+  );
+
+  // Settle cleanly once attestation ran, 2nd attested mutation succeeded, and 1500ms quiet elapsed.
+  assert.equal(
+    shouldContinueWaitingForYouTubeSettle({
+      nowMs: t0 + 6700,
+      startedAtMs: t0,
+      lastActivityAtMs: t0 + 5100,
+      inFlightCount: 0,
+      mutationSuccessCount: 2,
+      attestationSeen: true,
+      lastMutationAtMs: t0 + 5100,
+    }),
+    false,
+  );
+
+  // Settle cleanly if no attestation fired once elapsed >= 4500ms and quietFor >= 2000ms.
+  assert.equal(
+    shouldContinueWaitingForYouTubeSettle({
+      nowMs: t0 + 4600,
+      startedAtMs: t0,
+      lastActivityAtMs: t0 + 2500,
+      inFlightCount: 0,
+      mutationSuccessCount: 1,
+      attestationSeen: false,
+      lastMutationAtMs: t0 + 400,
+    }),
+    false,
+  );
+
+  // Fallback settle if attestation ran without a 2nd RPC after 4500ms quiet.
+  assert.equal(
+    shouldContinueWaitingForYouTubeSettle({
+      nowMs: t0 + 9000,
+      startedAtMs: t0,
+      lastActivityAtMs: t0 + 4200,
+      inFlightCount: 0,
+      mutationSuccessCount: 1,
+      attestationSeen: true,
+      lastMutationAtMs: t0 + 400,
+    }),
+    false,
+  );
+
+  // Hard cap at maxWaitMs even if activity is still in flight.
+  assert.equal(
+    shouldContinueWaitingForYouTubeSettle({
+      nowMs: t0 + 16_000,
+      startedAtMs: t0,
+      lastActivityAtMs: t0 + 16_000,
+      inFlightCount: 1,
+      mutationSuccessCount: 1,
+      attestationSeen: true,
+      lastMutationAtMs: t0 + 400,
+    }),
+    false,
+  );
 });
