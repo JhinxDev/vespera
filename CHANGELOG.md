@@ -4,6 +4,10 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.8.3 - 2026-12-13
+
+- **YouTube Studio Unheart Click Target**: prioritize `#creator-heart-button` ahead of the inner `ytcp-icon-button` when toggling Creator Heart so removing an existing heart is not intercepted by the `#hearted-thumbnail` avatar overlay.
+
 ## 1.8.2 - 2026-12-13
 
 - **YouTube Studio Attestation Settle & Reload Readback Proof**: track YouTube Studio's post-click risk/reauth attestation chain (`att/get`, `att/esr`, `security/get_web_reauth_url`, `ars/grst`) and wait for the second attested `perform_comment_action` or `create_comment_reply` RPC to finish before closing the browser context; add authoritative reload readback verification on YouTube Studio reactions before mutating SQLite, and skip `#show-replies-button` clicks when `icon="COLLAPSE"` indicates replies are already expanded.
