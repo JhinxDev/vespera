@@ -51,6 +51,7 @@ export function QueueView({
   const [rescheduleDate, setRescheduleDate] = useState(() => new Date().toLocaleDateString("en-CA"));
   const [rescheduleTime, setRescheduleTime] = useState("10:00");
   const [rowBusyId, setRowBusyId] = useState<string | null>(null);
+  const [showAllPublishedSplit, setShowAllPublishedSplit] = useState(false);
 
   const scheduler = data.scheduler;
 
@@ -97,11 +98,6 @@ export function QueueView({
 
   const groupedVideos = useMemo(() => groupJobsByVideo(scopedBaseJobs), [scopedBaseJobs]);
 
-  const visibleGroupsForCounts = useMemo(
-    () => groupedVideos.filter(g => g.activeJobs.some(j => j.status !== "cancelled")),
-    [groupedVideos],
-  );
-
   const queueCounts = useMemo(() => {
     let queued = 0;
     let published = 0;
@@ -128,7 +124,7 @@ export function QueueView({
     }
 
     return {
-      all: visibleGroupsForCounts.length,
+      all: queued + published + draft + attention,
       queued,
       published,
       attention,
@@ -137,7 +133,7 @@ export function QueueView({
       cancelled,
       nextSlot,
     };
-  }, [groupedVideos, visibleGroupsForCounts]);
+  }, [groupedVideos]);
 
   const rows = useMemo<VideoGroup[]>(() => {
     const q = query.trim().toLowerCase();
@@ -174,6 +170,16 @@ export function QueueView({
       });
   }, [groupedVideos, query, statusFilter, channelById]);
 
+  const upcomingRows = useMemo(
+    () => rows.filter(g => g.status !== "published" && g.status !== "cancelled"),
+    [rows],
+  );
+  const publishedRows = useMemo(
+    () => rows.filter(g => g.status === "published" && !g.hasQueued && !g.hasAttention),
+    [rows],
+  );
+  const visiblePublishedSplit = showAllPublishedSplit ? publishedRows : publishedRows.slice(0, 14);
+
   const selectedSet = useMemo(() => new Set(selectedGroupKeys), [selectedGroupKeys]);
   const allVisibleSelected = rows.length > 0 && rows.every(r => selectedSet.has(r.key));
 
@@ -193,12 +199,13 @@ export function QueueView({
     setSelectedGroupKeys(prev => (prev.includes(key) ? prev.filter(x => x !== key) : [...prev, key]));
   }
 
-  function toggleSelectAllVisible() {
-    if (allVisibleSelected) {
-      const visibleSet = new Set(rows.map(r => r.key));
-      setSelectedGroupKeys(prev => prev.filter(k => !visibleSet.has(k)));
+  function toggleKeysBatch(targetKeys: string[]) {
+    const allChecked = targetKeys.length > 0 && targetKeys.every(k => selectedSet.has(k));
+    if (allChecked) {
+      const rem = new Set(targetKeys);
+      setSelectedGroupKeys(prev => prev.filter(k => !rem.has(k)));
     } else {
-      setSelectedGroupKeys(Array.from(new Set([...selectedGroupKeys, ...rows.map(r => r.key)])));
+      setSelectedGroupKeys(Array.from(new Set([...selectedGroupKeys, ...targetKeys])));
     }
   }
 
@@ -264,6 +271,147 @@ export function QueueView({
     }
   }
 
+  function renderVideoRow(group: VideoGroup) {
+    const isSelected = selectedSet.has(group.key);
+    const visiblePlatforms = statusFilter === "cancelled" ? group.jobs : group.activeJobs;
+    const issueJob = group.issueJobs[0];
+    const isAuthIssue =
+      issueJob && (issueJob.status === "needs_login" || issueJob.status === "needs_human_action");
+    const isFailed = issueJob?.status === "failed";
+    const friendlyErr = group.firstError ? formatFriendlyError(group.firstError) : "";
+    const perf = resolveGroupPerformance(group, metricIndex);
+    const perfTooltip = perf
+      ? perf.breakdown
+          .map(
+            b =>
+              `${platformById.get(b.platform)?.name ?? b.platform}: ${b.views.toLocaleString()} views${b.retentionPct !== undefined ? ` (${b.retentionPct}% avg)` : ""}`,
+          )
+          .join(" · ")
+      : "";
+    const badgePrefix =
+      group.issueJobs.length > 0 && visiblePlatforms.length > 1
+        ? `${group.issueJobs.map(j => platformById.get(j.platform)?.shortCode ?? j.platform.toUpperCase()).join("/")} · `
+        : "";
+    const chName = channelById.get(group.channelId)?.name ?? group.channelId;
+
+    return (
+      <div
+        key={group.key}
+        onClick={() => onSelectJob(group.primaryJob)}
+        className={`vsp-transition flex cursor-pointer items-center justify-between gap-2.5 px-3 py-2 hover:bg-[var(--bg-hover)] ${
+          isSelected ? "bg-[var(--accent-soft)]/45" : ""
+        }`}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <input
+            type="checkbox"
+            aria-label={`Select ${group.title}`}
+            checked={isSelected}
+            onClick={e => e.stopPropagation()}
+            onChange={() => toggleRow(group.key)}
+            className="h-3.5 w-3.5 shrink-0 rounded accent-[var(--accent-primary)]"
+          />
+          <div className="flex h-8 w-5 shrink-0 items-center justify-center overflow-hidden rounded border border-[var(--border-subtle)] bg-black/40">
+            {group.primaryJob.coverPath ? (
+              <img src={`/api/media/thumb/${group.primaryJob.id}`} alt="" className="h-full w-full object-cover" />
+            ) : (
+              <Film className="h-3 w-3 text-[var(--text-muted)]" />
+            )}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-xs font-medium text-[var(--text-primary)]">{group.title}</div>
+            <div className="flex items-center gap-1 font-mono-num text-[10px] text-[var(--text-muted)] truncate">
+              <span className="font-sans font-medium text-[var(--accent-hover)]">{chName}</span>
+              {group.episode && <span>· {group.episode}</span>}
+              <span>· {formatRelativeDateLabel(group.targetDate, todayIso)} {formatTime12h(group.publishAt)}</span>
+              {group.isOverdue && (
+                <span className="rounded bg-amber-500/15 px-1 text-[9px] font-semibold uppercase text-amber-300">
+                  Overdue
+                </span>
+              )}
+              {friendlyErr && (
+                <span className="truncate text-rose-400" title={friendlyErr}>
+                  · {friendlyErr}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5" onClick={e => e.stopPropagation()}>
+          {perf && (perf.views > 0 || group.status === "published") && (
+            <span
+              title={perfTooltip}
+              className="inline-flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-emerald-300"
+            >
+              <Eye className="h-2.5 w-2.5" />
+              <span>{formatCompactMetric(perf.views)}</span>
+              {perf.retentionPct !== undefined && (
+                <span className="hidden sm:inline text-[var(--text-muted)] font-normal">· {Math.round(perf.retentionPct)}%</span>
+              )}
+            </span>
+          )}
+
+          <div className="flex items-center gap-0.5">
+            {visiblePlatforms.map(j => {
+              const pDef = platformById.get(j.platform);
+              return (
+                <button
+                  key={j.id}
+                  type="button"
+                  onClick={() => onSelectJob(j)}
+                  title={`${pDef?.name ?? j.platform} (${j.handle}) · ${j.status.replace(/_/g, " ")}`}
+                  className="vsp-transition relative rounded p-0.5 hover:bg-[var(--bg-elevated)]"
+                >
+                  <PlatformIcon platformId={j.platform} platform={pDef} size="xs" />
+                  <span
+                    className={`absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full ring-1 ring-[var(--bg-surface)] ${statusDotClass(j.status)}`}
+                  />
+                </button>
+              );
+            })}
+          </div>
+
+          {group.nextRetryAt && (
+            <span className="hidden sm:inline rounded-full border border-indigo-500/35 bg-indigo-500/12 px-1.5 py-0.5 text-[9px] font-medium text-indigo-300 font-mono-num">
+              Retry {formatRelativeTime(group.nextRetryAt)}
+            </span>
+          )}
+          {isAuthIssue && issueJob && onOpenLiveBrowser && (
+            <button
+              type="button"
+              disabled={rowBusyId === issueJob.id}
+              onClick={() => void handleGroupFixLogin(issueJob)}
+              className="inline-flex items-center gap-1 rounded bg-rose-500 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-400 disabled:opacity-50"
+            >
+              <Monitor className="h-2.5 w-2.5" />
+              Fix
+            </button>
+          )}
+          {(isFailed || Boolean(group.nextRetryAt)) && (
+            <button
+              type="button"
+              disabled={rowBusyId === group.key}
+              onClick={() => void handleGroupRetry(group)}
+              className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-2.5 w-2.5 ${rowBusyId === group.key ? "animate-spin" : ""}`} />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onSelectJob(group.primaryJob)}
+            className={`rounded-full border px-1.5 py-0.5 text-[9px] font-semibold uppercase ${statusColorClasses(group.status)}`}
+          >
+            {badgePrefix}
+            {group.status === "published" ? "Live" : group.status.replace(/_/g, " ")}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   const filterTabs: Array<{ id: QueueStatusFilter; label: string; count: number }> = [
     { id: "all", label: "All", count: queueCounts.all },
     { id: "queued", label: "Queued", count: queueCounts.queued },
@@ -285,7 +433,7 @@ export function QueueView({
   return (
     <div className="space-y-3">
       {/* Unified Compact Toolbar */}
-      <div className="vsp-card flex flex-wrap items-center justify-between gap-2.5 p-2.5">
+      <div className="vsp-card flex flex-wrap items-center justify-between gap-2 p-2.5">
         <div className="flex flex-wrap items-center gap-1.5">
           {filterTabs.map(pill => {
             const active = statusFilter === pill.id;
@@ -297,7 +445,7 @@ export function QueueView({
                   setStatusFilter(pill.id);
                   setSelectedGroupKeys([]);
                 }}
-                className={`vsp-transition inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
+                className={`vsp-transition vsp-press inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
                   active
                     ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-hover)] font-semibold"
                     : "border-transparent bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -325,7 +473,7 @@ export function QueueView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-[180px] sm:w-52">
+          <div className="relative min-w-[170px] sm:w-48">
             <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-muted)]" />
             <input
               type="text"
@@ -365,7 +513,7 @@ export function QueueView({
               type="button"
               disabled={schedulerBusy}
               onClick={() => void handleRunDueNow()}
-              className="vsp-transition inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
+              className="vsp-transition vsp-press inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
             >
               <Play className="h-3 w-3" />
               <span>Run Due</span>
@@ -456,188 +604,121 @@ export function QueueView({
         </div>
       )}
 
-      {/* Clean Grouped Video Table */}
-      <div className="vsp-card overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-xs">
-            <thead>
-              <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                <th className="w-8 px-3 py-2">
-                  <input
-                    type="checkbox"
-                    aria-label="Select all visible videos"
-                    checked={allVisibleSelected}
-                    onChange={toggleSelectAllVisible}
-                    className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
-                  />
-                </th>
-                <th className="px-3 py-2">Video</th>
-                <th className="px-3 py-2">Channel</th>
-                <th className="px-3 py-2">Platforms</th>
-                <th className="px-3 py-2">Slot / Date</th>
-                <th className="px-3 py-2 text-right">Performance / Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-subtle)]">
-              {rows.map(group => {
-                const isSelected = selectedSet.has(group.key);
-                const visiblePlatforms = statusFilter === "cancelled" ? group.jobs : group.activeJobs;
-                const issueJob = group.issueJobs[0];
-                const isAuthIssue =
-                  issueJob && (issueJob.status === "needs_login" || issueJob.status === "needs_human_action");
-                const isFailed = issueJob?.status === "failed";
-                const friendlyErr = group.firstError ? formatFriendlyError(group.firstError) : "";
-                const perf = resolveGroupPerformance(group, metricIndex);
-                const perfTooltip = perf
-                  ? perf.breakdown
-                      .map(
-                        b =>
-                          `${platformById.get(b.platform)?.name ?? b.platform}: ${b.views.toLocaleString()} views${b.retentionPct !== undefined ? ` (${b.retentionPct}% avg)` : ""}`,
-                      )
-                      .join(" · ")
-                  : "";
-                const badgePrefix =
-                  group.issueJobs.length > 0 && visiblePlatforms.length > 1
-                    ? `${group.issueJobs.map(j => platformById.get(j.platform)?.shortCode ?? j.platform.toUpperCase()).join("/")} · `
-                    : "";
-
-                return (
-                  <tr
-                    key={group.key}
-                    onClick={() => onSelectJob(group.primaryJob)}
-                    className={`vsp-transition cursor-pointer hover:bg-[var(--bg-hover)] ${
-                      isSelected ? "bg-[var(--accent-soft)]/45" : ""
-                    }`}
-                  >
-                    <td className="px-3 py-2" onClick={e => e.stopPropagation()}>
-                      <input
-                        type="checkbox"
-                        aria-label={`Select ${group.title}`}
-                        checked={isSelected}
-                        onChange={() => toggleRow(group.key)}
-                        className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
-                      />
-                    </td>
-                    <td className="px-3 py-2">
-                      <div className="flex items-center gap-2.5">
-                        <div className="flex h-9 w-6 shrink-0 items-center justify-center overflow-hidden rounded border border-[var(--border-subtle)] bg-black/40">
-                          {group.primaryJob.coverPath ? (
-                            <img src={`/api/media/thumb/${group.primaryJob.id}`} alt="" className="h-full w-full object-cover" />
-                          ) : (
-                            <Film className="h-3 w-3 text-[var(--text-muted)]" />
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="truncate font-medium max-w-[360px] text-[var(--text-primary)]">{group.title}</div>
-                          <div className="flex items-center gap-2 font-mono-num text-[10px] text-[var(--text-muted)]">
-                            {group.episode && <span>{group.episode}</span>}
-                            {group.maxAttempts > 1 && <span>· {group.maxAttempts} attempts</span>}
-                            {friendlyErr && (
-                              <span className="truncate max-w-[260px] text-rose-400" title={friendlyErr}>
-                                · {friendlyErr}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="px-3 py-2 whitespace-nowrap font-medium text-[var(--text-secondary)]">
-                      {channelById.get(group.channelId)?.name ?? group.channelId}
-                    </td>
-                    <td className="px-3 py-2" onClick={e => e.stopPropagation()}>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {visiblePlatforms.map(j => {
-                          const pDef = platformById.get(j.platform);
-                          return (
-                            <button
-                              key={j.id}
-                              type="button"
-                              onClick={() => onSelectJob(j)}
-                              title={`${pDef?.name ?? j.platform} (${j.handle}) · ${j.status.replace(/_/g, " ")}`}
-                              className="vsp-transition relative rounded-md p-0.5 hover:bg-[var(--bg-elevated)]"
-                            >
-                              <PlatformIcon platformId={j.platform} platform={pDef} size="xs" />
-                              <span
-                                className={`absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-1 ring-[var(--bg-surface)] ${statusDotClass(j.status)}`}
-                              />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </td>
-                    <td className="px-3 py-2 whitespace-nowrap font-mono-num text-[11px] text-[var(--text-secondary)]">
-                      <span>{formatRelativeDateLabel(group.targetDate, todayIso)} · {formatTime12h(group.publishAt)}</span>
-                      {group.isOverdue && (
-                        <span className="ml-1.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-amber-300">
-                          Overdue
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-3 py-2 text-right" onClick={e => e.stopPropagation()}>
-                      <div className="flex flex-wrap items-center justify-end gap-1.5">
-                        {perf && (perf.views > 0 || group.status === "published") && (
-                          <span
-                            title={perfTooltip}
-                            className="inline-flex items-center gap-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-emerald-300"
-                          >
-                            <Eye className="h-2.5 w-2.5" />
-                            <span>{formatCompactMetric(perf.views)}</span>
-                            {perf.retentionPct !== undefined && (
-                              <span className="text-[var(--text-muted)] font-normal">· {perf.retentionPct}%</span>
-                            )}
-                          </span>
-                        )}
-                        {group.nextRetryAt && (
-                          <span className="rounded-full border border-indigo-500/35 bg-indigo-500/12 px-2 py-0.5 text-[10px] font-medium text-indigo-300 font-mono-num">
-                            Retry {formatRelativeTime(group.nextRetryAt)}
-                          </span>
-                        )}
-                        {isAuthIssue && issueJob && onOpenLiveBrowser && (
-                          <button
-                            type="button"
-                            disabled={rowBusyId === issueJob.id}
-                            onClick={() => void handleGroupFixLogin(issueJob)}
-                            className="inline-flex items-center gap-1 rounded-md bg-rose-500 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-400 disabled:opacity-50"
-                          >
-                            <Monitor className="h-2.5 w-2.5" />
-                            Fix Login
-                          </button>
-                        )}
-                        {(isFailed || Boolean(group.nextRetryAt)) && (
-                          <button
-                            type="button"
-                            disabled={rowBusyId === group.key}
-                            onClick={() => void handleGroupRetry(group)}
-                            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                          >
-                            <RefreshCw className={`h-2.5 w-2.5 ${rowBusyId === group.key ? "animate-spin" : ""}`} />
-                            Retry
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onSelectJob(group.primaryJob)}
-                          className={`inline-block rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusColorClasses(group.status)}`}
-                        >
-                          {badgePrefix}
-                          {group.status === "published" ? "Live" : group.status.replace(/_/g, " ")}
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-              {rows.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-[var(--text-muted)]">
-                    No matching videos.
-                  </td>
-                </tr>
+      {statusFilter === "all" ? (
+        <div className="grid grid-cols-1 gap-3 xl:grid-cols-2 items-start">
+          {/* Left Panel: Up Next / Queued */}
+          <section className="vsp-card overflow-hidden">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-2">
+              <div className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  aria-label="Select all upcoming queued videos"
+                  checked={upcomingRows.length > 0 && upcomingRows.every(r => selectedSet.has(r.key))}
+                  onChange={() => toggleKeysBatch(upcomingRows.map(r => r.key))}
+                  className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
+                />
+                <h2 className="text-xs font-semibold text-[var(--text-primary)]">Up Next · Queued</h2>
+                <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--accent-hover)]">
+                  {upcomingRows.length}
+                </span>
+              </div>
+              {queueCounts.nextSlot && (
+                <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                  Next {formatRelativeDateLabel(queueCounts.nextSlot.slice(0, 10), todayIso)} · {formatTime12h(queueCounts.nextSlot)}
+                </span>
               )}
-            </tbody>
-          </table>
+            </div>
+            {upcomingRows.length === 0 ? (
+              <div className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+                No queued or scheduled videos.
+              </div>
+            ) : (
+              <div className="divide-y divide-[var(--border-subtle)]">
+                {upcomingRows.map(g => renderVideoRow(g))}
+              </div>
+            )}
+          </section>
+
+          {/* Right Panel: Recently Published + Views */}
+          <section className="vsp-card overflow-hidden">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-2">
+              <div className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  aria-label="Select visible published videos"
+                  checked={visiblePublishedSplit.length > 0 && visiblePublishedSplit.every(r => selectedSet.has(r.key))}
+                  onChange={() => toggleKeysBatch(visiblePublishedSplit.map(r => r.key))}
+                  className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
+                />
+                <h2 className="text-xs font-semibold text-[var(--text-primary)]">Published</h2>
+                <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-emerald-300">
+                  {publishedRows.length}
+                </span>
+              </div>
+              <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                Views &amp; Retention
+              </span>
+            </div>
+            {visiblePublishedSplit.length === 0 ? (
+              <div className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+                No published videos match this filter.
+              </div>
+            ) : (
+              <>
+                <div className="divide-y divide-[var(--border-subtle)]">
+                  {visiblePublishedSplit.map(g => renderVideoRow(g))}
+                </div>
+                {publishedRows.length > 14 && (
+                  <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3 py-1.5 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setShowAllPublishedSplit(v => !v)}
+                      className="text-[11px] font-medium text-[var(--accent-hover)] hover:underline"
+                    >
+                      {showAllPublishedSplit
+                        ? "Show top 14 recent published"
+                        : `Show all ${publishedRows.length} published`}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </section>
         </div>
-      </div>
+      ) : (
+        <section className="vsp-card overflow-hidden">
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-2">
+            <div className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                aria-label="Select all visible videos"
+                checked={allVisibleSelected}
+                onChange={() => toggleKeysBatch(rows.map(r => r.key))}
+                className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
+              />
+              <span className="text-xs font-semibold capitalize text-[var(--text-primary)]">
+                {statusFilter.replace(/_/g, " ")} ({rows.length})
+              </span>
+            </div>
+            <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+              2-column compact view
+            </span>
+          </div>
+          {rows.length === 0 ? (
+            <div className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+              No matching videos.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 divide-y divide-[var(--border-subtle)] lg:divide-y-0 lg:gap-px lg:bg-[var(--border-subtle)]">
+              {rows.map(g => (
+                <div key={g.key} className="bg-[var(--bg-surface)]">
+                  {renderVideoRow(g)}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 }

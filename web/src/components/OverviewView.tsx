@@ -1152,11 +1152,16 @@ export function OverviewView({
                           </button>
                         )}
                       </div>
-                      <div className="mt-0.5 font-mono-num text-[11px] text-[var(--text-secondary)]">
-                        {(grp?.totalViews ?? 0).toLocaleString()} views · {(grp?.totalFollowers ?? 0).toLocaleString()} followers ·{" "}
-                        {queuedEps > 0
-                          ? `${queuedEps} video${queuedEps === 1 ? "" : "s"} queued · ${publishedEps} live`
-                          : `${publishedEps} live`}
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono-num text-[11px] text-[var(--text-secondary)]">
+                        <span>{(grp?.totalViews ?? 0).toLocaleString()} views</span>
+                        <span className="text-[var(--text-muted)]">·</span>
+                        <span>{(grp?.totalFollowers ?? 0).toLocaleString()} subs</span>
+                        <span className="text-[var(--text-muted)]">·</span>
+                        <span>
+                          {queuedEps > 0
+                            ? `${queuedEps} queued · ${publishedEps} live`
+                            : `${publishedEps} live`}
+                        </span>
                       </div>
                       <div className="mt-0.5 font-mono-num text-[10px] text-[var(--text-muted)]">
                         {isAdHoc ? `Ad-hoc · ${nextLine}` : `Daily ${formatTime12h(ch.defaultPostTime)} · ${nextLine}`}
