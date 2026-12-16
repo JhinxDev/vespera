@@ -209,7 +209,7 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                 <div
                   key={group.key}
                   onClick={() => onSelectJob(group.primaryJob)}
-                  className="vsp-transition flex cursor-pointer items-center justify-between gap-3 px-4 py-2.5 hover:bg-[var(--bg-hover)]"
+                  className="vsp-transition flex flex-col sm:flex-row cursor-pointer sm:items-center sm:justify-between gap-2 sm:gap-3 px-4 py-2.5 hover:bg-[var(--bg-hover)]"
                 >
                   <div className="flex min-w-0 flex-1 items-center gap-3">
                     <div className="flex h-12 w-8 shrink-0 items-center justify-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-black/50">
@@ -238,7 +238,7 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                   </div>
 
                   <div
-                    className="flex shrink-0 items-center gap-2"
+                    className="flex flex-wrap sm:flex-nowrap shrink-0 items-center justify-between sm:justify-end gap-2 pl-11 sm:pl-0"
                     onClick={e => e.stopPropagation()}
                   >
                     {perf && (perf.views > 0 || group.status === "published") && (
