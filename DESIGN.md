@@ -1,10 +1,10 @@
 # Vespera Design System (`DESIGN.md`)
 
-Updated: 2026-12-13
+Updated: 2026-12-16
 
 ## 1. Visual Direction & Brand Identity
 
-**Vespera** uses a matte **Carbon Bento** dark design system built for calm daily creator publishing operations. It eliminates noisy 7-column dense walls, oversized hero banners, and legacy desktop chrome in favor of rounded `18px` bento containers, crisp `1px` inner-lit borders, electric cobalt active highlights, authentic multi-color social vector icons, and clear `9:16` portrait video thumbnails.
+**Vespera** uses a matte **Obsidian Studio** dark design system built for dense, high-clarity daily creator publishing operations. It pairs crisp `12px`/`9px` architectural cards, `1px` inner-lit hairline borders, indigo-violet active highlights (`#6366F1` / `#818CF8`), emerald performance metrics (`#10B981`), authentic multi-color social vector icons, bunched multi-platform episode grouping, and compact `9:16` portrait video thumbnails centered in a `1340px` workspace frame.
 
 ### Brand Mark & Typography Lockup
 - **Logo Mark (V4 Architectural 3-Slice V):** Rounded dark surface square (`#1B202C` -> `#10131B`) housing three tapered diagonal slices forming a layered geometric **V**: primary cobalt-blue descending left slice (`#60A5FA` -> `#2563EB`), recessed inner slate slice (`#7B9ACC` -> `#4A6593`), crisp white ascending center slice (`#FFFFFF` -> `#E2E8F0`), and outer silver-blue slice (`#A8C1E8` -> `#647EB0`). Canonical assets: `web/public/vespera-icon.svg` and `docs/vespera-logo.svg`.
@@ -13,30 +13,30 @@ Updated: 2026-12-13
 ## 2. Color Tokens (Dark Default + Light Mode Parity)
 
 ### Dark Mode (`:root[data-theme="dark"]` / default)
-- Canvas background: `#0D0E12` (`--bg-canvas`)
-- Sidebar / header chrome: `#101218` (`--bg-sidebar`)
-- Primary bento surface: `#15171C` (`--bg-surface`)
-- Subcard / control fill: `#1B1E26` (`--bg-elevated`)
-- Hover surface: `#222631` (`--bg-hover`)
-- Hairline border: `rgba(255, 255, 255, 0.08)` (`--border-subtle`)
-- Focus / active border: `rgba(255, 255, 255, 0.16)` (`--border-strong`)
-- Primary text: `#F8FAFC` (`--text-primary`)
-- Secondary text: `#A1A8B8` (`--text-secondary`)
-- Muted metadata text: `#6F778A` (`--text-muted`)
-- Brand accent: `#3B82F6` (`--accent-primary`, Electric Cobalt)
-- Accent hover: `#60A5FA` (`--accent-hover`)
+- Canvas background: `#090A0E` (`--bg-canvas`)
+- Sidebar / header chrome: `#0C0D12` (`--bg-sidebar`)
+- Primary card surface: `#111319` (`--bg-surface`)
+- Subcard / control fill: `#171A22` (`--bg-elevated`)
+- Hover surface: `#1E222D` (`--bg-hover`)
+- Hairline border: `rgba(255, 255, 255, 0.07)` (`--border-subtle`)
+- Focus / active border: `rgba(255, 255, 255, 0.15)` (`--border-strong`)
+- Primary text: `#F4F6FB` (`--text-primary`)
+- Secondary text: `#9AA2B4` (`--text-secondary`)
+- Muted metadata text: `#677085` (`--text-muted`)
+- Brand accent: `#6366F1` (`--accent-primary`, Studio Indigo)
+- Accent hover: `#818CF8` (`--accent-hover`)
 
 ### Light Mode (`:root[data-theme="light"]`)
-- Canvas background: `#F3F5F9`
-- Primary bento / sidebar surface: `#FFFFFF`
-- Subcard / input fill: `#F1F4F9`
-- Hover surface: `#E5EAF3`
-- Hairline border: `rgba(15, 23, 42, 0.09)`
-- Focus / active border: `rgba(15, 23, 42, 0.18)`
+- Canvas background: `#F4F6FA`
+- Primary card / sidebar surface: `#FFFFFF`
+- Subcard / input fill: `#EEF1F7`
+- Hover surface: `#E3E8F2`
+- Hairline border: `rgba(15, 23, 42, 0.08)`
+- Focus / active border: `rgba(15, 23, 42, 0.16)`
 - Primary text: `#0F172A`
 - Secondary text: `#475569`
 - Muted text: `#64748B`
-- Brand accent: `#2563EB`
+- Brand accent: `#4F46E5`
 
 ### Semantic Status Palette
 - Published / Verified Signed In: `#10B981`
@@ -54,11 +54,17 @@ Updated: 2026-12-13
 
 ## 4. Bento Architecture & Views
 
-- **Grouped Navigation Rail (`228px` expanded, `74px` collapsed, slide-in drawer below `md`):**
+- **Grouped Navigation Rail (`208px` expanded, `68px` collapsed, slide-in drawer below `md`):**
   - `MAIN MENU`: Overview, Calendar, Queue, Analytics, Comments
   - `CHANNELS`: Channels & Connect
   - `SYSTEM`: Automations, API & MCP
-  - Top bar includes working `⌘K` / `Ctrl+K` Command Search Modal, workspace scope switcher, theme switch, Notification Center bell popover (`[popover="auto"]` tethered via CSS anchor positioning with `@supports` fixed fallback), and refresh control.
+  - Slim top bar with `⌘K` / `Ctrl+K` grouped-video Command Search Modal, workspace scope switcher, theme switch, Notification Center bell popover, and refresh control. Main canvas is centered at `max-w-[1340px]`.
+- **Queue (`/queue`) & Calendar (`/calendar`) Grouped Video Architecture:**
+  - Every queued/published video is grouped once across platforms (10 queued, 45 published instead of 30 / 127 per-platform job duplicates), showing bunched clickable platform icons with live status dots and opening a sibling Platform Switcher inside `JobInspectorDrawer`.
+  - Queue eliminates redundant KPI cards, duplicate toggles, and file-size noise in favor of a tight single-bar filter + video table with synced views on published items.
+  - Calendar renders ultra-compact full-width daily schedule strips (and grouped Month view cells) displaying day total views and per-video views/retention/likes on past published videos.
+- **Comments Inbox (`/comments`):**
+  - Responsive 2-column grid (`xl:grid-cols-2`) preventing wide horizontal empty rows, automatically hiding seen/read comments from `Needs Reply` and auto-handling cross-channel owner comments.
 - **Overview (Default Home):**
   - Overview includes a `7D`/`30D`/`90D`/`All` timeframe selector, compact `Needs Attention` strip, explicit-unit KPI reach & follower chips (`+X views`, `views/day`, lifetime total), independent `Active Platforms` tabs, a dual-mode `Views Growth` / `7-Day Schedule` bento with stacked episode bars and clicked-day episodes, `Channel Release Readiness` 14-day queue runway bars with per-channel growth and unread comment links, and `Upcoming Releases` with friendly channel names and `Today`/`Tomorrow` relative dates.
   - Analytics uses a clean 3-tab structure (`Overview`, `Niche Benchmarks`, `Playbook & Learnings`) with channel `tablist` + `7D`/`30D`/`90D`/`All` timeframe filters, Daily/Weekly/Monthly views-pace & gains SVG charts, a 3-item Channel Pulse card, collapsible native `<details>` channel platform & learnings disclosures, Niche Peer outlier benchmark cards with one-click learning promotion, and a container-responsive content table.

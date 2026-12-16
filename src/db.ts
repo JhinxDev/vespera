@@ -524,6 +524,13 @@ export class VesperaStore {
     }
 
     this.markSelfAuthoredCommentsHandled();
+
+    if (this.getSetting("migration_clear_explore_share_pct_v192") !== "1") {
+      this.db
+        .prepare("UPDATE analytics_video_metrics SET viewed_vs_swiped_pct = NULL WHERE platform = 'youtube'")
+        .run();
+      this.setSetting("migration_clear_explore_share_pct_v192", "1");
+    }
   }
 
   // ---------------- Platforms ----------------
@@ -2027,8 +2034,16 @@ export class VesperaStore {
 
   listChannelSnapshotHistory(channelId?: string): ChannelAnalyticsSnapshot[] {
     const rows = (channelId
-      ? this.db.prepare("SELECT * FROM analytics_channel_snapshots WHERE channel_id = ? ORDER BY captured_at ASC LIMIT 200").all(channelId)
-      : this.db.prepare("SELECT * FROM analytics_channel_snapshots ORDER BY captured_at ASC LIMIT 200").all()) as Record<string, unknown>[];
+      ? this.db
+          .prepare(
+            "SELECT * FROM (SELECT * FROM analytics_channel_snapshots WHERE channel_id = ? ORDER BY captured_at DESC LIMIT 5000) ORDER BY captured_at ASC",
+          )
+          .all(channelId)
+      : this.db
+          .prepare(
+            "SELECT * FROM (SELECT * FROM analytics_channel_snapshots ORDER BY captured_at DESC LIMIT 5000) ORDER BY captured_at ASC",
+          )
+          .all()) as Record<string, unknown>[];
     return rows.map(r => ({
       id: String(r.id),
       channelId: String(r.channel_id),
@@ -2763,7 +2778,7 @@ export class VesperaStore {
       clauses.push("is_handled = 1");
     }
     if (filters?.needsReplyOnly) {
-      clauses.push("replied_by_owner = 0 AND is_handled = 0");
+      clauses.push("is_read = 0 AND replied_by_owner = 0 AND is_handled = 0");
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.min(250, Math.max(1, filters?.limit ?? 100));
@@ -2868,11 +2883,11 @@ export class VesperaStore {
       ? Boolean(input.repliedByOwner || ownerReplyText || mergedReplies.some(r => r.isOwnerReply))
       : Boolean(existing?.repliedByOwner || input.repliedByOwner || mergedReplies.some(r => r.isOwnerReply));
 
-    const channelForOwner = this.getChannel(input.channelId);
-    const isSelfAuthor = this.isCommentAuthoredByChannel(
+    const allOwnedChannels = this.listChannels();
+    const isSelfAuthor = this.isCommentAuthoredByAnyOwnedChannel(
       input.authorName,
       input.authorHandle,
-      channelForOwner,
+      allOwnedChannels,
     );
     const nextIsRead = Boolean(existing?.isRead || input.isRead || isSelfAuthor);
     const nextIsHandled = Boolean(existing?.isHandled || input.isHandled || isSelfAuthor);
@@ -3090,19 +3105,18 @@ export class VesperaStore {
     };
   }
 
-  private isCommentAuthoredByChannel(
+  private isCommentAuthoredByAnyOwnedChannel(
     authorName: string,
     authorHandle: string | undefined,
-    channel: ChannelConfig | undefined,
+    ownedChannels: ChannelConfig[],
   ): boolean {
-    if (!channel) return false;
+    if (ownedChannels.length === 0) return false;
     const norm = (raw?: string) => (raw ?? "").trim().replace(/^@+|^u\//i, "").toLowerCase().replace(/\s+/g, " ");
     const slug = (raw?: string) => norm(raw).replace(/[^a-z0-9]/g, "");
     const authorTokens = [norm(authorHandle), norm(authorName)].filter(Boolean);
-    const ownerTokens = [
-      norm(channel.name),
-      ...channel.connections.map(c => norm(c.handle)),
-    ].filter(Boolean);
+    const ownerTokens = ownedChannels
+      .flatMap(ch => [norm(ch.name), ...ch.connections.map(c => norm(c.handle))])
+      .filter(Boolean);
     for (const a of authorTokens) {
       for (const o of ownerTokens) {
         if (a === o) return true;
@@ -3115,15 +3129,14 @@ export class VesperaStore {
   }
 
   markSelfAuthoredCommentsHandled(): number {
-    const channelsById = new Map(this.listChannels().map(ch => [ch.id, ch]));
+    const ownedChannels = this.listChannels();
     const rows = this.db
       .prepare("SELECT id, channel_id, author_name, author_handle FROM channel_comments WHERE is_handled = 0 OR is_read = 0")
       .all() as Array<{ id: string; channel_id: string; author_name: string; author_handle: string }>;
     let updated = 0;
     const stmt = this.db.prepare("UPDATE channel_comments SET is_handled = 1, is_read = 1 WHERE id = ?");
     for (const row of rows) {
-      const ch = channelsById.get(String(row.channel_id));
-      if (this.isCommentAuthoredByChannel(String(row.author_name ?? ""), String(row.author_handle ?? ""), ch)) {
+      if (this.isCommentAuthoredByAnyOwnedChannel(String(row.author_name ?? ""), String(row.author_handle ?? ""), ownedChannels)) {
         stmt.run(row.id);
         updated += 1;
       }
@@ -3139,7 +3152,7 @@ export class VesperaStore {
       COUNT(*) AS totalCount,
       SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unreadCount,
       SUM(CASE WHEN is_read = 0 AND replied_by_owner = 0 AND is_handled = 0 THEN 1 ELSE 0 END) AS unreadNeedsReplyCount,
-      SUM(CASE WHEN replied_by_owner = 0 AND is_handled = 0 THEN 1 ELSE 0 END) AS needsReplyCount,
+      SUM(CASE WHEN is_read = 0 AND replied_by_owner = 0 AND is_handled = 0 THEN 1 ELSE 0 END) AS needsReplyCount,
       SUM(CASE WHEN is_handled = 1 THEN 1 ELSE 0 END) AS handledCount,
       MAX(last_synced_at) AS lastSyncedAt
     `;

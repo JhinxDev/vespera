@@ -159,23 +159,33 @@ test("VesperaStore, REST API, webhooks, and MCP manage comments inbox state clea
     });
     assert.equal(badReact.status, 400);
 
-    const readRes = await fetch(`${base}/api/comments/${up2.comment.id}/read`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ isRead: true }),
-    }).then(r => r.json() as Promise<{ ok: boolean; summary: { unreadCount: number } }>);
-    assert.equal(readRes.ok, true);
-    assert.equal(readRes.summary.unreadCount, 0);
-
-    const mcpRes = (await handleMcpRequest(store, {
+    const mcpBeforeRead = (await handleMcpRequest(store, {
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
       params: { name: "vespera_list_comments", arguments: { channelId: "studio-cmt", needsReplyOnly: true } },
     })) as { result: { content: Array<{ text: string }> } };
+    const mcpBeforeData = JSON.parse(mcpBeforeRead.result.content[0].text) as { comments: Array<{ id: string }> };
+    assert.equal(mcpBeforeData.comments.length, 1);
+    assert.equal(mcpBeforeData.comments[0]?.id, up2.comment.id);
+
+    const readRes = await fetch(`${base}/api/comments/${up2.comment.id}/read`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ isRead: true }),
+    }).then(r => r.json() as Promise<{ ok: boolean; summary: { unreadCount: number; needsReplyCount: number } }>);
+    assert.equal(readRes.ok, true);
+    assert.equal(readRes.summary.unreadCount, 0);
+    assert.equal(readRes.summary.needsReplyCount, 0);
+
+    const mcpRes = (await handleMcpRequest(store, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "vespera_list_comments", arguments: { channelId: "studio-cmt", needsReplyOnly: true } },
+    })) as { result: { content: Array<{ text: string }> } };
     const mcpData = JSON.parse(mcpRes.result.content[0].text) as { comments: Array<{ id: string }> };
-    assert.equal(mcpData.comments.length, 1);
-    assert.equal(mcpData.comments[0]?.id, up2.comment.id);
+    assert.equal(mcpData.comments.length, 0);
 
     const dismissRes = await fetch(`${base}/api/comments/${up2.comment.id}/dismiss`, {
       method: "POST",

@@ -4,6 +4,13 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.9.2 - 2026-12-16
+
+- **Views Growth Re-Baselining & Clean Shorts Metrics**: detect metric-scope switches between legacy 28-day YouTube summaries and lifetime totals in `buildAnalyticsTimeSeries` so Dec 16 does not show an artificial one-day spike, replace the ascending `LIMIT 200` snapshot history truncation with newest-5000 retention, stop populating `viewedVsSwipedPct` from YouTube Studio Explore channel view-share percentages, and add a one-time cleanup migration for `viewed_vs_swiped_pct`.
+- **Seen Comments & Cross-Channel Auto-Handling**: exclude already-read (`is_read = 1`) comments from `Needs Reply` across `listChannelComments`, `commentSummary`, `NotificationCenter`, and `CommentsView`, and automatically mark cross-channel self-authored comments (`@PastPatternsArchive`, `@JhinxDev`) as handled across all owned workspaces.
+- **Grouped Multi-Platform Videos Everywhere**: group queued and published jobs by video across `App` shell counters, `Overview`, `Queue`, `Calendar`, `Analytics`, Command Search (`Cmd+K`), and `JobInspectorDrawer` (including a sibling Platform Switcher) so multi-platform uploads count once (`10 queued`, `45 published`) instead of repeating per platform.
+- **Compact Obsidian Studio UI Overhaul & Past Video Views**: refresh dark tokens and card density across every view, streamline `QueueView` without redundant KPI cards or file-size clutter, rework `CalendarView` into compact full-width daily schedule strips (>50% shorter vertically) showing synced views and retention on past published videos by date, and arrange `CommentsView` in a responsive 2-column grid.
+
 ## 1.9.1 - 2026-12-15
 
 - **YouTube Studio `hub_content` & `/monetization/overview` Alignment**: update YouTube analytics sync to target YouTube Studio's `hub_content` Shorts 90-day overview (`parseYouTubeShortsOverviewText` for `shortsViews90d` and `Stayed to watch %`), `hub_content/explore` column-mapped table (`Average percentage viewed`, `Average view duration`) with title-based row matching, and `/monetization/overview` with `countryNotSet` detection when Country of Residence has not been configured in Studio Earn.

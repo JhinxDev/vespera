@@ -1,8 +1,25 @@
-import { Calendar, CheckSquare, Monitor, Pause, Play, RefreshCw, Search, Sparkles, Trash2, XCircle } from "lucide-react";
+import { Calendar, CheckSquare, Eye, Film, Monitor, Play, RefreshCw, Search, Trash2, XCircle } from "lucide-react";
 import { useMemo, useState } from "react";
-import { api, buildChannelZonedIso, formatBytesCompact, formatFriendlyError, formatRelativeDateLabel, formatRelativeTime, formatTime12h, statusColorClasses } from "../api";
+import {
+  api,
+  buildChannelZonedIso,
+  formatFriendlyError,
+  formatRelativeDateLabel,
+  formatRelativeTime,
+  formatTime12h,
+  statusColorClasses,
+} from "../api";
+import {
+  buildVideoMetricIndex,
+  formatCompactMetric,
+  groupJobsByVideo,
+  jobUrgencyRank,
+  resolveGroupPerformance,
+  statusDotClass,
+  type VideoGroup,
+} from "../jobGroups";
 import type { BootstrapPayload, LiveBrowserSession, PlatformDefinition, PublishJob } from "../types";
-import { PlatformBadge } from "./PlatformPill";
+import { PlatformIcon } from "./PlatformIcon";
 
 interface Props {
   data: BootstrapPayload;
@@ -14,29 +31,21 @@ interface Props {
   onRefresh: () => Promise<void>;
 }
 
-const QUICK_FILTERS = [
-  { id: "all", label: "All" },
-  { id: "attention", label: "Needs Attention" },
-  { id: "queued", label: "Queued" },
-  { id: "published", label: "Published" },
-  { id: "failed", label: "Failed" },
-  { id: "draft", label: "Draft" },
-] as const;
+type QueueStatusFilter = "all" | "queued" | "published" | "attention" | "failed" | "draft" | "cancelled";
 
 export function QueueView({
   data,
   activeChannelId,
-  onSelectChannel,
   onSelectJob,
   onOpenLiveBrowser,
   onNotify,
   onRefresh,
 }: Props) {
   const [query, setQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState<QueueStatusFilter>("all");
   const [platformFilter, setPlatformFilter] = useState("all");
   const [schedulerBusy, setSchedulerBusy] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectedGroupKeys, setSelectedGroupKeys] = useState<string[]>([]);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [rescheduleOpen, setRescheduleOpen] = useState(false);
   const [rescheduleDate, setRescheduleDate] = useState(() => new Date().toLocaleDateString("en-CA"));
@@ -44,42 +53,6 @@ export function QueueView({
   const [rowBusyId, setRowBusyId] = useState<string | null>(null);
 
   const scheduler = data.scheduler;
-
-  async function handleToggleScheduler() {
-    if (!scheduler) return;
-    setSchedulerBusy(true);
-    try {
-      const nextEnabled = !scheduler.enabled;
-      await api.post("/api/scheduler", { enabled: nextEnabled });
-      await onRefresh();
-      onNotify(
-        nextEnabled ? "success" : "info",
-        nextEnabled
-          ? "Auto-Post enabled: Vespera will check due jobs every 60 seconds."
-          : "Auto-Post paused: queued jobs will wait until triggered manually.",
-      );
-    } catch (err) {
-      onNotify("error", err instanceof Error ? err.message : String(err));
-    } finally {
-      setSchedulerBusy(false);
-    }
-  }
-
-  async function handleDryRunDue() {
-    setSchedulerBusy(true);
-    try {
-      const res = await api.post<{ ok: boolean; ran?: number }>(
-        "/api/scheduler",
-        { runNow: true, dryRun: true },
-      );
-      await onRefresh();
-      onNotify("info", `Dry-run completed across ${res.ran ?? 0} due job(s).`);
-    } catch (err) {
-      onNotify("error", err instanceof Error ? err.message : String(err));
-    } finally {
-      setSchedulerBusy(false);
-    }
-  }
 
   async function handleRunDueNow() {
     setSchedulerBusy(true);
@@ -104,9 +77,13 @@ export function QueueView({
   }, [data.platforms]);
 
   const channelById = useMemo(() => {
-    const map = new Map(data.channels.map(c => [c.id, c]));
-    return map;
+    return new Map(data.channels.map(c => [c.id, c]));
   }, [data.channels]);
+
+  const metricIndex = useMemo(
+    () => buildVideoMetricIndex(data.analytics.videos ?? []),
+    [data.analytics.videos],
+  );
 
   const todayIso = new Date().toLocaleDateString("en-CA");
 
@@ -118,88 +95,115 @@ export function QueueView({
     });
   }, [data.jobs, platformFilter, activeChannelId]);
 
+  const groupedVideos = useMemo(() => groupJobsByVideo(scopedBaseJobs), [scopedBaseJobs]);
+
+  const visibleGroupsForCounts = useMemo(
+    () => groupedVideos.filter(g => g.activeJobs.some(j => j.status !== "cancelled")),
+    [groupedVideos],
+  );
+
   const queueCounts = useMemo(() => {
     let queued = 0;
     let published = 0;
     let attention = 0;
     let failed = 0;
     let draft = 0;
+    let cancelled = 0;
     let nextSlot: string | undefined;
-    for (const j of scopedBaseJobs) {
-      if (j.status === "queued" || j.status === "scheduled" || j.status === "running") {
-        queued += 1;
-        if (!nextSlot || j.publishAt < nextSlot) nextSlot = j.publishAt;
-      } else if (j.status === "published") {
-        published += 1;
-      } else if (j.status === "draft") {
-        draft += 1;
-      } else if (j.status === "failed" || j.status === "needs_login" || j.status === "needs_human_action") {
-        attention += 1;
-        if (j.status === "failed") failed += 1;
+
+    for (const g of groupedVideos) {
+      if (g.hasCancelled && g.jobs.every(j => j.status === "cancelled")) {
+        cancelled += 1;
+        continue;
       }
+      if (g.hasQueued) {
+        queued += 1;
+        if (!nextSlot || g.publishAt < nextSlot) nextSlot = g.publishAt;
+      } else if (g.status === "published") {
+        published += 1;
+      }
+      if (g.hasAttention) attention += 1;
+      if (g.hasFailed) failed += 1;
+      if (g.hasDraft) draft += 1;
     }
+
     return {
-      all: scopedBaseJobs.length,
+      all: visibleGroupsForCounts.length,
       queued,
       published,
       attention,
       failed,
       draft,
+      cancelled,
       nextSlot,
     };
-  }, [scopedBaseJobs]);
+  }, [groupedVideos, visibleGroupsForCounts]);
 
-  const rows = useMemo(() => {
+  const rows = useMemo<VideoGroup[]>(() => {
     const q = query.trim().toLowerCase();
-    const urgencyRank = (s: PublishJob["status"]) => {
-      if (s === "failed" || s === "needs_login" || s === "needs_human_action") return 0;
-      if (s === "running") return 1;
-      if (s === "queued" || s === "scheduled") return 2;
-      if (s === "draft") return 3;
-      if (s === "published") return 4;
-      return 5;
-    };
-    return scopedBaseJobs
-      .filter(j => {
-        if (statusFilter === "attention") {
-          if (j.status !== "failed" && j.status !== "needs_login" && j.status !== "needs_human_action") return false;
-        } else if (statusFilter !== "all" && j.status !== statusFilter) {
+    return groupedVideos
+      .filter(g => {
+        const allCancelled = g.jobs.every(j => j.status === "cancelled");
+        if (statusFilter === "cancelled") {
+          if (!g.hasCancelled) return false;
+        } else if (allCancelled) {
           return false;
         }
-        if (q && !`${j.title} ${j.episode} ${j.platform} ${j.handle} ${channelById.get(j.channelId)?.name ?? j.channelId} ${j.lastError ?? ""}`.toLowerCase().includes(q)) return false;
+
+        if (statusFilter === "attention" && !g.hasAttention) return false;
+        else if (statusFilter === "queued" && !g.hasQueued) return false;
+        else if (statusFilter === "published" && (g.status !== "published" || g.hasQueued || g.hasAttention)) return false;
+        else if (statusFilter === "failed" && !g.hasFailed) return false;
+        else if (statusFilter === "draft" && !g.hasDraft) return false;
+
+        if (q) {
+          const chName = channelById.get(g.channelId)?.name ?? g.channelId;
+          const platBlob = g.jobs.map(j => `${j.platform} ${j.handle} ${j.lastError ?? ""}`).join(" ");
+          const hay = `${g.title} ${g.episode} ${g.targetDate} ${chName} ${platBlob}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
         return true;
       })
       .slice()
       .sort((a, b) => {
-        const ra = urgencyRank(a.status);
-        const rb = urgencyRank(b.status);
+        const ra = jobUrgencyRank(a.status);
+        const rb = jobUrgencyRank(b.status);
         if (ra !== rb) return ra - rb;
-        if (ra <= 3) return a.publishAt.localeCompare(b.publishAt);
+        if (ra <= 5) return a.publishAt.localeCompare(b.publishAt);
         return b.publishAt.localeCompare(a.publishAt);
       });
-  }, [scopedBaseJobs, query, statusFilter, channelById]);
+  }, [groupedVideos, query, statusFilter, channelById]);
 
-  const attentionCount = queueCounts.attention;
-  const failedCount = queueCounts.failed;
+  const selectedSet = useMemo(() => new Set(selectedGroupKeys), [selectedGroupKeys]);
+  const allVisibleSelected = rows.length > 0 && rows.every(r => selectedSet.has(r.key));
 
-  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
-  const allVisibleSelected = rows.length > 0 && rows.every(r => selectedSet.has(r.id));
+  const selectedJobIds = useMemo(() => {
+    const byKey = new Map(rows.map(r => [r.key, r]));
+    const ids: string[] = [];
+    for (const key of selectedGroupKeys) {
+      const grp = byKey.get(key);
+      if (!grp) continue;
+      const list = statusFilter === "cancelled" ? grp.jobs : grp.activeJobs;
+      for (const j of list) ids.push(j.id);
+    }
+    return ids;
+  }, [rows, selectedGroupKeys, statusFilter]);
 
-  function toggleRow(id: string) {
-    setSelectedIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+  function toggleRow(key: string) {
+    setSelectedGroupKeys(prev => (prev.includes(key) ? prev.filter(x => x !== key) : [...prev, key]));
   }
 
   function toggleSelectAllVisible() {
     if (allVisibleSelected) {
-      const visibleSet = new Set(rows.map(r => r.id));
-      setSelectedIds(prev => prev.filter(id => !visibleSet.has(id)));
+      const visibleSet = new Set(rows.map(r => r.key));
+      setSelectedGroupKeys(prev => prev.filter(k => !visibleSet.has(k)));
     } else {
-      setSelectedIds(Array.from(new Set([...selectedIds, ...rows.map(r => r.id)])));
+      setSelectedGroupKeys(Array.from(new Set([...selectedGroupKeys, ...rows.map(r => r.key)])));
     }
   }
 
   async function runBulkAction(action: "retry" | "cancel" | "delete" | "reschedule", overrideIds?: string[]) {
-    const targetIds = overrideIds ?? selectedIds;
+    const targetIds = overrideIds ?? selectedJobIds;
     if (action !== "retry" && targetIds.length === 0) return;
     setBulkBusy(true);
     try {
@@ -217,10 +221,10 @@ export function QueueView({
         body.publishAt = buildChannelZonedIso(rescheduleDate, rescheduleTime, tz);
       }
       const res = await api.post<{ ok: boolean; affected: number }>("/api/jobs/bulk", body);
-      setSelectedIds([]);
+      setSelectedGroupKeys([]);
       setRescheduleOpen(false);
       await onRefresh();
-      onNotify("success", `Bulk ${action}: updated ${res.affected} job(s).`);
+      onNotify("success", `Updated ${res.affected} platform slot(s).`);
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -228,7 +232,7 @@ export function QueueView({
     }
   }
 
-  async function handleRowFixLogin(job: PublishJob) {
+  async function handleGroupFixLogin(job: PublishJob) {
     setRowBusyId(job.id);
     try {
       const res = await api.post<{ ok: boolean; session?: LiveBrowserSession }>("/api/live-browser/start", {
@@ -246,12 +250,13 @@ export function QueueView({
     }
   }
 
-  async function handleRowRetry(job: PublishJob) {
-    setRowBusyId(job.id);
+  async function handleGroupRetry(group: VideoGroup) {
+    const retryIds = group.issueJobs.length > 0 ? group.issueJobs.map(j => j.id) : group.activeJobs.map(j => j.id);
+    setRowBusyId(group.key);
     try {
-      await api.post("/api/jobs/bulk", { action: "retry", jobIds: [job.id] });
+      await api.post("/api/jobs/bulk", { action: "retry", jobIds: retryIds });
       await onRefresh();
-      onNotify("success", `Re-queued '${job.title}' (${job.platform}).`);
+      onNotify("success", `Re-queued '${group.title}'.`);
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -259,36 +264,83 @@ export function QueueView({
     }
   }
 
+  const filterTabs: Array<{ id: QueueStatusFilter; label: string; count: number }> = [
+    { id: "all", label: "All", count: queueCounts.all },
+    { id: "queued", label: "Queued", count: queueCounts.queued },
+    { id: "published", label: "Published", count: queueCounts.published },
+    ...(queueCounts.attention > 0 || statusFilter === "attention"
+      ? [{ id: "attention" as const, label: "Needs Attention", count: queueCounts.attention }]
+      : []),
+    ...(queueCounts.failed > 0 || statusFilter === "failed"
+      ? [{ id: "failed" as const, label: "Failed", count: queueCounts.failed }]
+      : []),
+    ...(queueCounts.draft > 0 || statusFilter === "draft"
+      ? [{ id: "draft" as const, label: "Draft", count: queueCounts.draft }]
+      : []),
+    ...(queueCounts.cancelled > 0 || statusFilter === "cancelled"
+      ? [{ id: "cancelled" as const, label: "Cancelled", count: queueCounts.cancelled }]
+      : []),
+  ];
+
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="relative flex-1 min-w-[220px] max-w-sm">
-          <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
-          <input
-            type="text"
-            value={query}
-            onChange={e => setQuery(e.target.value)}
-            placeholder="Filter by title, episode, handle, error..."
-            className="vsp-input w-full rounded-xl pl-8 pr-3 py-1.5 text-xs"
-          />
+    <div className="space-y-3">
+      {/* Unified Compact Toolbar */}
+      <div className="vsp-card flex flex-wrap items-center justify-between gap-2.5 p-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {filterTabs.map(pill => {
+            const active = statusFilter === pill.id;
+            return (
+              <button
+                key={pill.id}
+                type="button"
+                onClick={() => {
+                  setStatusFilter(pill.id);
+                  setSelectedGroupKeys([]);
+                }}
+                className={`vsp-transition inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
+                  active
+                    ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-hover)] font-semibold"
+                    : "border-transparent bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <span>{pill.label}</span>
+                <span
+                  className={`rounded px-1 font-mono-num text-[10px] font-semibold ${
+                    pill.id === "attention" && pill.count > 0
+                      ? "bg-rose-500/20 text-rose-400"
+                      : "text-[var(--text-muted)]"
+                  }`}
+                >
+                  {pill.count}
+                </span>
+              </button>
+            );
+          })}
+
+          {queueCounts.nextSlot && (
+            <span className="hidden md:inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2 py-1 font-mono-num text-[10px] text-[var(--text-muted)]">
+              Next: <strong className="text-[var(--text-primary)]">{formatRelativeDateLabel(queueCounts.nextSlot.slice(0, 10), todayIso)} {formatTime12h(queueCounts.nextSlot)}</strong>
+            </span>
+          )}
         </div>
+
         <div className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label="Workspace filter"
-            value={activeChannelId}
-            onChange={e => onSelectChannel(e.target.value)}
-            className="vsp-input rounded-xl px-2.5 py-1.5 text-xs"
-          >
-            <option value="all">All Workspaces</option>
-            {data.channels.map(c => (
-              <option key={c.id} value={c.id}>{c.name}</option>
-            ))}
-          </select>
+          <div className="relative min-w-[180px] sm:w-52">
+            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <input
+              type="text"
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+              placeholder="Search videos..."
+              aria-label="Search queued or published videos"
+              className="vsp-input w-full rounded-lg pl-8 pr-2.5 py-1 text-xs"
+            />
+          </div>
           <select
             aria-label="Platform filter"
             value={platformFilter}
             onChange={e => setPlatformFilter(e.target.value)}
-            className="vsp-input rounded-xl px-2.5 py-1.5 text-xs"
+            className="vsp-input rounded-lg px-2.5 py-1 text-xs"
           >
             <option value="all">All Platforms</option>
             {data.platforms
@@ -297,142 +349,47 @@ export function QueueView({
                 <option key={p.id} value={p.id}>{p.name}</option>
               ))}
           </select>
-          <select
-            aria-label="Status filter"
-            value={statusFilter}
-            onChange={e => setStatusFilter(e.target.value)}
-            className="vsp-input rounded-xl px-2.5 py-1.5 text-xs"
-          >
-            <option value="all">All Statuses ({data.jobs.length})</option>
-            <option value="attention">Needs Attention ({attentionCount})</option>
-            {["queued", "running", "scheduled", "published", "draft", "needs_login", "needs_human_action", "failed", "cancelled"].map(s => (
-              <option key={s} value={s}>
-                {s.replace(/_/g, " ")} ({data.summary.jobsByStatus[s] ?? 0})
-              </option>
-            ))}
-          </select>
-          {failedCount > 0 && (
+          {queueCounts.failed > 0 && (
             <button
               type="button"
               disabled={bulkBusy}
               onClick={() => void runBulkAction("retry", [])}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 disabled:opacity-60"
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-300 hover:bg-amber-500/25 disabled:opacity-60"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${bulkBusy ? "animate-spin" : ""}`} />
-              Retry All Failed ({failedCount})
+              <RefreshCw className={`h-3 w-3 ${bulkBusy ? "animate-spin" : ""}`} />
+              Retry Failed ({queueCounts.failed})
             </button>
           )}
           {scheduler && (
-            <>
-              <button
-                type="button"
-                disabled={schedulerBusy}
-                onClick={() => void handleToggleScheduler()}
-                className={`vsp-transition inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium disabled:opacity-60 ${
-                  scheduler.enabled
-                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                    : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                {scheduler.enabled ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-                <span>{scheduler.enabled ? "Auto-Post: ON" : "Auto-Post: Paused"}</span>
-              </button>
-              <button
-                type="button"
-                disabled={schedulerBusy}
-                onClick={() => void handleDryRunDue()}
-                className="vsp-transition inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-60"
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                <span>Dry-Run Due</span>
-              </button>
-              <button
-                type="button"
-                disabled={schedulerBusy}
-                onClick={() => void handleRunDueNow()}
-                className="vsp-transition inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
-              >
-                <Play className="h-3.5 w-3.5" />
-                <span>Run Due Now</span>
-              </button>
-            </>
+            <button
+              type="button"
+              disabled={schedulerBusy}
+              onClick={() => void handleRunDueNow()}
+              className="vsp-transition inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
+            >
+              <Play className="h-3 w-3" />
+              <span>Run Due</span>
+            </button>
           )}
         </div>
       </div>
 
-      {/* Compact Summary Strip */}
-      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-        <div className="vsp-card px-3.5 py-2.5">
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Queued</div>
-          <div className="mt-0.5 font-mono-num text-lg font-semibold text-amber-400">{queueCounts.queued}</div>
-        </div>
-        <div className="vsp-card px-3.5 py-2.5">
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Published</div>
-          <div className="mt-0.5 font-mono-num text-lg font-semibold text-emerald-400">{queueCounts.published}</div>
-        </div>
-        <div className="vsp-card px-3.5 py-2.5">
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Needs Attention</div>
-          <div className={`mt-0.5 font-mono-num text-lg font-semibold ${queueCounts.attention > 0 ? "text-rose-400" : "text-[var(--text-secondary)]"}`}>
-            {queueCounts.attention}
-          </div>
-        </div>
-        <div className="vsp-card px-3.5 py-2.5">
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Next Slot</div>
-          <div className="mt-0.5 truncate font-mono-num text-sm font-semibold text-[var(--text-primary)]">
-            {queueCounts.nextSlot
-              ? `${formatRelativeDateLabel(queueCounts.nextSlot.slice(0, 10), todayIso)} ${formatTime12h(queueCounts.nextSlot)}`
-              : "None scheduled"}
-          </div>
-        </div>
-      </div>
-
-      {/* Quick status filter pills with scoped counts */}
-      <div className="flex flex-wrap items-center gap-1.5">
-        {QUICK_FILTERS.map(pill => {
-          const active = statusFilter === pill.id;
-          const count = queueCounts[pill.id];
-          return (
-            <button
-              key={pill.id}
-              type="button"
-              onClick={() => setStatusFilter(pill.id)}
-              className={`vsp-transition inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
-                active
-                  ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold"
-                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-              }`}
-            >
-              <span>{pill.label}</span>
-              <span
-                className={`rounded-full px-1.5 font-mono-num text-[10px] font-semibold ${
-                  pill.id === "attention" && count > 0
-                    ? "bg-rose-500/20 text-rose-400"
-                    : "bg-[var(--bg-elevated)] text-[var(--text-muted)]"
-                }`}
-              >
-                {count}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Bulk action bar when rows are selected */}
-      {selectedIds.length > 0 && (
-        <div className="vsp-card flex flex-wrap items-center justify-between gap-3 border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-4 py-2.5 text-xs">
+      {/* Bulk action bar when videos are selected */}
+      {selectedGroupKeys.length > 0 && (
+        <div className="vsp-card flex flex-wrap items-center justify-between gap-2 border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-3.5 py-2 text-xs">
           <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
-            <CheckSquare className="h-4 w-4 text-[var(--accent-primary)]" />
-            <span className="font-mono-num">{selectedIds.length}</span>
-            <span>selected</span>
+            <CheckSquare className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <span className="font-mono-num">{selectedGroupKeys.length}</span>
+            <span>video{selectedGroupKeys.length === 1 ? "" : "s"} selected</span>
             <button
               type="button"
-              onClick={() => setSelectedIds([])}
+              onClick={() => setSelectedGroupKeys([])}
               className="ml-2 text-[11px] font-normal text-[var(--text-secondary)] underline hover:text-[var(--text-primary)]"
             >
               Clear
             </button>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               disabled={bulkBusy}
@@ -440,7 +397,7 @@ export function QueueView({
               className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
             >
               <RefreshCw className="h-3 w-3" />
-              Retry Selected
+              Retry
             </button>
             <button
               type="button"
@@ -499,140 +456,181 @@ export function QueueView({
         </div>
       )}
 
+      {/* Clean Grouped Video Table */}
       <div className="vsp-card overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
-              <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
-                <th className="w-9 px-3 py-2.5">
+              <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                <th className="w-8 px-3 py-2">
                   <input
                     type="checkbox"
-                    aria-label="Select all visible jobs"
+                    aria-label="Select all visible videos"
                     checked={allVisibleSelected}
                     onChange={toggleSelectAllVisible}
                     className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
                   />
                 </th>
-                <th className="px-3 py-2.5 font-medium">Media / Title</th>
-                <th className="px-3 py-2.5 font-medium">Workspace</th>
-                <th className="px-3 py-2.5 font-medium">Platform</th>
-                <th className="px-3 py-2.5 font-medium">Target Slot</th>
-                <th className="px-3 py-2.5 font-medium">Status &amp; Recovery</th>
-                <th className="px-3 py-2.5 font-medium text-right">Size</th>
+                <th className="px-3 py-2">Video</th>
+                <th className="px-3 py-2">Channel</th>
+                <th className="px-3 py-2">Platforms</th>
+                <th className="px-3 py-2">Slot / Date</th>
+                <th className="px-3 py-2 text-right">Performance / Status</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
-              {rows.map(job => {
-                const isSelected = selectedSet.has(job.id);
-                const hasRetryScheduled =
-                  job.status === "queued" && job.nextRetryAt && Date.parse(job.nextRetryAt) > Date.now();
-                const isAuthIssue = job.status === "needs_login" || job.status === "needs_human_action";
-                const isFailed = job.status === "failed";
-                const friendlyErr = job.lastError ? formatFriendlyError(job.lastError) : "";
+              {rows.map(group => {
+                const isSelected = selectedSet.has(group.key);
+                const visiblePlatforms = statusFilter === "cancelled" ? group.jobs : group.activeJobs;
+                const issueJob = group.issueJobs[0];
+                const isAuthIssue =
+                  issueJob && (issueJob.status === "needs_login" || issueJob.status === "needs_human_action");
+                const isFailed = issueJob?.status === "failed";
+                const friendlyErr = group.firstError ? formatFriendlyError(group.firstError) : "";
+                const perf = resolveGroupPerformance(group, metricIndex);
+                const perfTooltip = perf
+                  ? perf.breakdown
+                      .map(
+                        b =>
+                          `${platformById.get(b.platform)?.name ?? b.platform}: ${b.views.toLocaleString()} views${b.retentionPct !== undefined ? ` (${b.retentionPct}% avg)` : ""}`,
+                      )
+                      .join(" · ")
+                  : "";
+                const badgePrefix =
+                  group.issueJobs.length > 0 && visiblePlatforms.length > 1
+                    ? `${group.issueJobs.map(j => platformById.get(j.platform)?.shortCode ?? j.platform.toUpperCase()).join("/")} · `
+                    : "";
 
                 return (
                   <tr
-                    key={job.id}
-                    onClick={() => onSelectJob(job)}
+                    key={group.key}
+                    onClick={() => onSelectJob(group.primaryJob)}
                     className={`vsp-transition cursor-pointer hover:bg-[var(--bg-hover)] ${
-                      isSelected ? "bg-[var(--accent-soft)]/50" : ""
+                      isSelected ? "bg-[var(--accent-soft)]/45" : ""
                     }`}
                   >
-                    <td className="px-3 py-2.5" onClick={e => e.stopPropagation()}>
+                    <td className="px-3 py-2" onClick={e => e.stopPropagation()}>
                       <input
                         type="checkbox"
-                        aria-label={`Select ${job.title}`}
+                        aria-label={`Select ${group.title}`}
                         checked={isSelected}
-                        onChange={() => toggleRow(job.id)}
+                        onChange={() => toggleRow(group.key)}
                         className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
                       />
                     </td>
-                    <td className="px-3 py-2.5">
-                      <div className="flex items-center gap-3">
-                        <div className="h-10 w-7 shrink-0 overflow-hidden rounded border border-[var(--border-subtle)] bg-black/30">
-                          {job.coverPath && (
-                            <img src={`/api/media/thumb/${job.id}`} alt="" className="h-full w-full object-cover" />
+                    <td className="px-3 py-2">
+                      <div className="flex items-center gap-2.5">
+                        <div className="flex h-9 w-6 shrink-0 items-center justify-center overflow-hidden rounded border border-[var(--border-subtle)] bg-black/40">
+                          {group.primaryJob.coverPath ? (
+                            <img src={`/api/media/thumb/${group.primaryJob.id}`} alt="" className="h-full w-full object-cover" />
+                          ) : (
+                            <Film className="h-3 w-3 text-[var(--text-muted)]" />
                           )}
                         </div>
                         <div className="min-w-0">
-                          <div className="truncate font-medium max-w-[300px]">{job.title}</div>
-                          <div className="text-[11px] text-[var(--text-muted)] font-mono-num">
-                            {job.episode}
-                            {job.attemptsCount > 0 ? ` · ${job.attemptsCount} attempt${job.attemptsCount === 1 ? "" : "s"}` : ""}
+                          <div className="truncate font-medium max-w-[360px] text-[var(--text-primary)]">{group.title}</div>
+                          <div className="flex items-center gap-2 font-mono-num text-[10px] text-[var(--text-muted)]">
+                            {group.episode && <span>{group.episode}</span>}
+                            {group.maxAttempts > 1 && <span>· {group.maxAttempts} attempts</span>}
+                            {friendlyErr && (
+                              <span className="truncate max-w-[260px] text-rose-400" title={friendlyErr}>
+                                · {friendlyErr}
+                              </span>
+                            )}
                           </div>
-                          {friendlyErr && (
-                            <div className="mt-0.5 truncate max-w-[340px] text-[11px] text-rose-400" title={friendlyErr}>
-                              {friendlyErr}
-                            </div>
-                          )}
                         </div>
                       </div>
                     </td>
-                    <td className="px-3 py-2.5 font-medium text-[var(--text-secondary)]">
-                      {channelById.get(job.channelId)?.name ?? job.channelId}
+                    <td className="px-3 py-2 whitespace-nowrap font-medium text-[var(--text-secondary)]">
+                      {channelById.get(group.channelId)?.name ?? group.channelId}
                     </td>
-                    <td className="px-3 py-2.5">
-                      <div className="flex items-center gap-1.5">
-                        <PlatformBadge platformId={job.platform} platform={platformById.get(job.platform)} size="xs" />
-                        <span className="text-[var(--text-secondary)]">{job.handle}</span>
+                    <td className="px-3 py-2" onClick={e => e.stopPropagation()}>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {visiblePlatforms.map(j => {
+                          const pDef = platformById.get(j.platform);
+                          return (
+                            <button
+                              key={j.id}
+                              type="button"
+                              onClick={() => onSelectJob(j)}
+                              title={`${pDef?.name ?? j.platform} (${j.handle}) · ${j.status.replace(/_/g, " ")}`}
+                              className="vsp-transition relative rounded-md p-0.5 hover:bg-[var(--bg-elevated)]"
+                            >
+                              <PlatformIcon platformId={j.platform} platform={pDef} size="xs" />
+                              <span
+                                className={`absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-1 ring-[var(--bg-surface)] ${statusDotClass(j.status)}`}
+                              />
+                            </button>
+                          );
+                        })}
                       </div>
                     </td>
-                    <td className="px-3 py-2.5 font-mono-num text-[var(--text-secondary)]">
-                      <span>{formatRelativeDateLabel(job.targetDate, todayIso)} · {formatTime12h(job.publishAt)}</span>
-                      {job.status === "queued" && !hasRetryScheduled && Number.isFinite(Date.parse(job.publishAt)) && Date.parse(job.publishAt) < Date.now() - 60_000 && (
-                        <span className="ml-2 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-amber-300">
+                    <td className="px-3 py-2 whitespace-nowrap font-mono-num text-[11px] text-[var(--text-secondary)]">
+                      <span>{formatRelativeDateLabel(group.targetDate, todayIso)} · {formatTime12h(group.publishAt)}</span>
+                      {group.isOverdue && (
+                        <span className="ml-1.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-amber-300">
                           Overdue
                         </span>
                       )}
                     </td>
-                    <td className="px-3 py-2.5" onClick={e => e.stopPropagation()}>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => onSelectJob(job)}
-                          className={`inline-block rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusColorClasses(job.status)}`}
-                        >
-                          {job.status.replace(/_/g, " ")}
-                        </button>
-                        {hasRetryScheduled && (
-                          <span className="rounded-full border border-indigo-500/35 bg-indigo-500/12 px-2 py-0.5 text-[10px] font-medium text-indigo-300 font-mono-num">
-                            Retry {formatRelativeTime(job.nextRetryAt)}
+                    <td className="px-3 py-2 text-right" onClick={e => e.stopPropagation()}>
+                      <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        {perf && (perf.views > 0 || group.status === "published") && (
+                          <span
+                            title={perfTooltip}
+                            className="inline-flex items-center gap-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-emerald-300"
+                          >
+                            <Eye className="h-2.5 w-2.5" />
+                            <span>{formatCompactMetric(perf.views)}</span>
+                            {perf.retentionPct !== undefined && (
+                              <span className="text-[var(--text-muted)] font-normal">· {perf.retentionPct}%</span>
+                            )}
                           </span>
                         )}
-                        {isAuthIssue && onOpenLiveBrowser && (
+                        {group.nextRetryAt && (
+                          <span className="rounded-full border border-indigo-500/35 bg-indigo-500/12 px-2 py-0.5 text-[10px] font-medium text-indigo-300 font-mono-num">
+                            Retry {formatRelativeTime(group.nextRetryAt)}
+                          </span>
+                        )}
+                        {isAuthIssue && issueJob && onOpenLiveBrowser && (
                           <button
                             type="button"
-                            disabled={rowBusyId === job.id}
-                            onClick={() => void handleRowFixLogin(job)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-rose-500 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-400 disabled:opacity-50"
+                            disabled={rowBusyId === issueJob.id}
+                            onClick={() => void handleGroupFixLogin(issueJob)}
+                            className="inline-flex items-center gap-1 rounded-md bg-rose-500 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-400 disabled:opacity-50"
                           >
                             <Monitor className="h-2.5 w-2.5" />
                             Fix Login
                           </button>
                         )}
-                        {(isFailed || hasRetryScheduled) && (
+                        {(isFailed || Boolean(group.nextRetryAt)) && (
                           <button
                             type="button"
-                            disabled={rowBusyId === job.id}
-                            onClick={() => void handleRowRetry(job)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                            disabled={rowBusyId === group.key}
+                            onClick={() => void handleGroupRetry(group)}
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
                           >
-                            <RefreshCw className={`h-2.5 w-2.5 ${rowBusyId === job.id ? "animate-spin" : ""}`} />
+                            <RefreshCw className={`h-2.5 w-2.5 ${rowBusyId === group.key ? "animate-spin" : ""}`} />
                             Retry
                           </button>
                         )}
+                        <button
+                          type="button"
+                          onClick={() => onSelectJob(group.primaryJob)}
+                          className={`inline-block rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusColorClasses(group.status)}`}
+                        >
+                          {badgePrefix}
+                          {group.status === "published" ? "Live" : group.status.replace(/_/g, " ")}
+                        </button>
                       </div>
-                    </td>
-                    <td className="px-3 py-2.5 text-right font-mono-num text-[var(--text-muted)]">
-                      {formatBytesCompact(job.videoBytes)}
                     </td>
                   </tr>
                 );
               })}
               {rows.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="px-4 py-8 text-center text-[var(--text-muted)]">
-                    No matching queue items.
+                  <td colSpan={6} className="px-4 py-8 text-center text-[var(--text-muted)]">
+                    No matching videos.
                   </td>
                 </tr>
               )}

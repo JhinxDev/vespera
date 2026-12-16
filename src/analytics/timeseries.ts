@@ -50,6 +50,17 @@ function getMonthLabel(monthKey: string): string {
   return `${MONTH_NAMES[mIdx]} ${yStr}`;
 }
 
+function resolveViewsBasis(snap: ChannelAnalyticsSnapshot): string {
+  const explicit = snap.rawJson && typeof snap.rawJson.viewsBasis === "string" ? snap.rawJson.viewsBasis.trim() : "";
+  if (explicit) return explicit;
+  if (snap.platform === "youtube") {
+    const url = typeof snap.rawJson?.url === "string" ? snap.rawJson.url : "";
+    if (/\/monetization/i.test(url)) return "lifetime";
+    if (/studio\.youtube\.com/i.test(url)) return "legacy_28d";
+  }
+  return "default";
+}
+
 interface DailyPoint {
   day: string;
   totalViews: number;
@@ -106,7 +117,7 @@ export function buildAnalyticsTimeSeries(
   // Collapse snapshots by (day, channelId, platform), keeping non-null readings from that day.
   const perDayAccount = new Map<
     string,
-    Map<string, { channelId: string; views?: number; followers?: number }>
+    Map<string, { channelId: string; views?: number; viewsBasis?: string; followers?: number }>
   >();
 
   for (const snap of scoped) {
@@ -121,6 +132,7 @@ export function buildAnalyticsTimeSeries(
     const prev = dayMap.get(accKey) ?? { channelId: snap.channelId };
     if (typeof snap.totalViews === "number" && Number.isFinite(snap.totalViews)) {
       prev.views = snap.totalViews;
+      prev.viewsBasis = resolveViewsBasis(snap);
     }
     if (typeof snap.followers === "number" && Number.isFinite(snap.followers)) {
       prev.followers = snap.followers;
@@ -144,9 +156,12 @@ export function buildAnalyticsTimeSeries(
     };
   }
 
-  // Track carry-forward cumulative state per account so partial nulls or first-time baselines
-  // never cause fake zeros or onboarding spikes.
-  const lastAccountState = new Map<string, { channelId: string; views?: number; followers?: number }>();
+  // Track carry-forward cumulative state per account so partial nulls, first-time baselines,
+  // or metric-basis switches (28d -> lifetime) never cause fake zeros or one-day spikes.
+  const lastAccountState = new Map<
+    string,
+    { channelId: string; views?: number; viewsBasis?: string; followers?: number }
+  >();
   const dailyPoints: DailyPoint[] = [];
 
   for (const day of sortedDays) {
@@ -161,10 +176,12 @@ export function buildAnalyticsTimeSeries(
       let fDelta = 0;
 
       if (upd.views !== undefined) {
-        if (prev.views !== undefined) {
+        const basisChanged = Boolean(prev.viewsBasis && upd.viewsBasis && prev.viewsBasis !== upd.viewsBasis);
+        if (prev.views !== undefined && !basisChanged) {
           vDelta = Math.max(0, upd.views - prev.views);
         }
         prev.views = upd.views;
+        if (upd.viewsBasis) prev.viewsBasis = upd.viewsBasis;
       }
 
       if (upd.followers !== undefined) {

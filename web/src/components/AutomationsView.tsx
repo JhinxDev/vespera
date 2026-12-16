@@ -224,8 +224,8 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
   }
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap gap-1.5 border-b border-[var(--border-subtle)] pb-3">
+    <div className="space-y-3">
+      <div className="flex flex-wrap gap-1.5 border-b border-[var(--border-subtle)] pb-2">
         {[
           { id: "watchdog", label: "Watchdog & Sync" },
           { id: "sets", label: `Posting Sets (${data.postingSets.length})` },

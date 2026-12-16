@@ -41,6 +41,7 @@ import { PlatformIcon } from "./components/PlatformIcon";
 import { QueueView } from "./components/QueueView";
 import { ToastStack, type ToastItem, type ToastTone } from "./components/ToastStack";
 import { VesperaLogo } from "./components/VesperaLogo";
+import { getSiblingJobs, groupJobsByVideo } from "./jobGroups";
 import type { BootstrapPayload, LiveBrowserSession, PlatformDefinition, PublishJob } from "./types";
 
 export type NavView = "overview" | "calendar" | "queue" | "analytics" | "comments" | "channels" | "automations" | "api";
@@ -287,23 +288,22 @@ export function App() {
     return map;
   }, [data?.platforms]);
 
-  const overdueQueuedCount = useMemo(() => {
-    if (!data) return 0;
-    if (typeof data.scheduler?.overdueCount === "number") {
-      return data.scheduler.overdueCount;
-    }
-    const cutoff = Date.now() - 60_000;
-    return data.jobs.filter(j => {
-      if (j.status !== "queued") return false;
-      const ms = Date.parse(j.publishAt);
-      return Number.isFinite(ms) && ms < cutoff;
-    }).length;
+  const groupedAllVideos = useMemo(() => {
+    if (!data) return [];
+    return groupJobsByVideo(data.jobs);
   }, [data]);
 
+  const overdueQueuedCount = useMemo(() => {
+    return groupedAllVideos.filter(g => g.isOverdue).length;
+  }, [groupedAllVideos]);
+
+  const attentionGroups = useMemo(() => {
+    return groupedAllVideos.filter(g => g.hasAttention);
+  }, [groupedAllVideos]);
+
   const attentionJobs = useMemo(() => {
-    if (!data) return [];
-    return data.jobs.filter(j => j.status === "failed" || j.status === "needs_login" || j.status === "needs_human_action");
-  }, [data]);
+    return attentionGroups.flatMap(g => g.issueJobs);
+  }, [attentionGroups]);
 
   const brokenConnections = useMemo(() => {
     if (!data) return [];
@@ -315,8 +315,8 @@ export function App() {
   }, [data]);
 
   const failedOnlyCount = useMemo(
-    () => attentionJobs.filter(j => j.status === "failed").length,
-    [attentionJobs],
+    () => attentionGroups.filter(g => g.hasFailed).length,
+    [attentionGroups],
   );
   const unreadCommentsCount = data?.comments?.summary?.unreadCount ?? 0;
 
@@ -425,14 +425,22 @@ export function App() {
     return data.channels.filter(c => !q || c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q));
   }, [data, cmdQuery]);
 
+  const selectedSiblingJobs = useMemo(() => {
+    if (!data || !selectedJob) return [];
+    return getSiblingJobs(data.jobs, selectedJob);
+  }, [data, selectedJob]);
+
   const cmdMatches = useMemo(() => {
-    if (!data) return [];
     const q = cmdQuery.trim().toLowerCase();
+    const nonCancelled = groupedAllVideos.filter(g => g.activeJobs.some(j => j.status !== "cancelled"));
     const list = q
-      ? data.jobs.filter(j => `${j.title} ${j.episode} ${j.platform} ${j.channelId}`.toLowerCase().includes(q))
-      : data.jobs;
+      ? nonCancelled.filter(g => {
+          const platBlob = g.activeJobs.map(j => `${j.platform} ${j.handle}`).join(" ");
+          return `${g.title} ${g.episode} ${g.channelId} ${platBlob}`.toLowerCase().includes(q);
+        })
+      : nonCancelled;
     return list.slice(0, 6);
-  }, [data, cmdQuery]);
+  }, [groupedAllVideos, cmdQuery]);
 
   const navMeta = NAV_ITEMS.find(i => i.id === view) ?? NAV_ITEMS[0];
 
@@ -460,50 +468,50 @@ export function App() {
       {/* Desktop Sidebar */}
       <aside
         className={`vsp-transition hidden shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] md:flex ${
-          sidebarCollapsed ? "w-[74px]" : "w-[228px]"
+          sidebarCollapsed ? "w-[68px]" : "w-[208px]"
         }`}
       >
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-4">
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3.5 py-3">
           <button
             type="button"
             onClick={() => navigateView("overview")}
             className="text-left focus:outline-none"
             aria-label="Go to Overview"
           >
-            <VesperaLogo size={30} compact={sidebarCollapsed} subtitle="Creator Publishing" />
+            <VesperaLogo size={28} compact={sidebarCollapsed} subtitle="Creator Studio" />
           </button>
           <button
             type="button"
             onClick={toggleSidebarCollapse}
             aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             {sidebarCollapsed ? <ChevronsRight className="h-4 w-4" /> : <ChevronsLeft className="h-4 w-4" />}
           </button>
         </div>
 
-        <div className="p-3">
+        <div className="p-2.5">
           <button
             type="button"
             onClick={() => {
               setNewPostDate(undefined);
               setNewPostOpen(true);
             }}
-            className="vsp-transition inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--accent-primary)] px-3 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-[var(--accent-hover)]"
+            className="vsp-transition inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[var(--accent-hover)]"
             title="Schedule Post"
           >
-            <Plus className="h-4 w-4 shrink-0" />
+            <Plus className="h-3.5 w-3.5 shrink-0" />
             {!sidebarCollapsed && <span>New Post</span>}
           </button>
         </div>
 
-        <nav className="flex-1 space-y-4 overflow-y-auto px-2.5 py-1">
+        <nav className="flex-1 space-y-3 overflow-y-auto px-2 py-1">
           {NAV_SECTIONS.map(section => {
             const sectionItems = NAV_ITEMS.filter(i => i.section === section);
             return (
-              <div key={section} className="space-y-1">
+              <div key={section} className="space-y-0.5">
                 {!sidebarCollapsed && (
-                  <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  <div className="px-2.5 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                     {section}
                   </div>
                 )}
@@ -512,7 +520,7 @@ export function App() {
                   const active = view === item.id;
                   const badgeCount =
                     item.id === "queue"
-                      ? attentionJobs.length
+                      ? attentionGroups.length
                       : item.id === "channels"
                         ? brokenConnections.length
                         : item.id === "comments"
@@ -524,24 +532,24 @@ export function App() {
                       type="button"
                       onClick={() => navigateView(item.id)}
                       title={item.label}
-                      className={`vsp-transition relative flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium ${
+                      className={`vsp-transition relative flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium ${
                         sidebarCollapsed ? "justify-center px-0" : ""
                       } ${
                         active
-                          ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold"
+                          ? "bg-[var(--accent-soft)] text-[var(--accent-hover)] font-semibold"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       }`}
                     >
                       {active && !sidebarCollapsed && (
-                        <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r bg-[var(--accent-primary)]" />
+                        <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-[var(--accent-primary)]" />
                       )}
-                      <Icon className="h-4 w-4 shrink-0" />
+                      <Icon className="h-3.5 w-3.5 shrink-0" />
                       {!sidebarCollapsed && <span className="truncate flex-1 text-left">{item.label}</span>}
                       {!sidebarCollapsed && badgeCount > 0 && (
                         <span
                           className={`rounded-full px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${
                             item.id === "comments"
-                              ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                              ? "bg-[var(--accent-soft)] text-[var(--accent-hover)]"
                               : "bg-rose-500/20 text-rose-400"
                           }`}
                         >
@@ -556,23 +564,23 @@ export function App() {
           })}
         </nav>
 
-        <div className="border-t border-[var(--border-subtle)] p-3 space-y-2 text-xs">
+        <div className="border-t border-[var(--border-subtle)] p-2.5 space-y-1.5 text-xs">
           <button
             type="button"
             onClick={toggleTheme}
-            className="flex w-full items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             aria-label="Toggle theme"
           >
-            {!sidebarCollapsed && <span>{theme === "dark" ? "Carbon Dark" : "Light Surface"}</span>}
+            {!sidebarCollapsed && <span>{theme === "dark" ? "Obsidian" : "Light Surface"}</span>}
             {theme === "dark" ? <Moon className="h-3.5 w-3.5 shrink-0" /> : <Sun className="h-3.5 w-3.5 shrink-0" />}
           </button>
           {!sidebarCollapsed && (
-            <div className="flex items-center justify-between px-1 text-[11px] text-[var(--text-muted)]">
+            <div className="flex items-center justify-between px-1 text-[10px] text-[var(--text-muted)]">
               <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                 {data?.mode === "docker" ? "Docker Node" : "Local Node"}
               </span>
-              <span className="font-mono-num">v{data?.version ?? "1.8.3"}</span>
+              <span className="font-mono-num">v{data?.version ?? "1.9.2"}</span>
             </div>
           )}
         </div>
@@ -630,25 +638,29 @@ export function App() {
 
       {/* Main Content */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/95 backdrop-blur-md px-4 py-3 md:px-6">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/95 backdrop-blur-md px-4 py-2 md:px-5">
+          <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open navigation"
-              className="rounded-xl p-2 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] md:hidden"
+              className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] md:hidden"
             >
               <Menu className="h-4 w-4" />
             </button>
             <div className="min-w-0">
-              <h1 className="text-base font-semibold tracking-tight text-[var(--text-primary)]">{navMeta.label}</h1>
-              <p className="text-[11px] text-[var(--text-muted)]">
+              <h1 className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">{navMeta.label}</h1>
+              <p className="font-mono-num text-[10px] text-[var(--text-muted)]">
                 {data
                   ? (() => {
-                      const bs = data.summary.jobsByStatus ?? {};
-                      const qCount = (bs.queued ?? 0) + (bs.scheduled ?? 0) + (bs.running ?? 0);
-                      const pCount = bs.published ?? 0;
-                      return `${data.summary.channels} workspaces · ${qCount} queued · ${pCount} published${lastSyncedAt ? ` · Synced ${lastSyncedAt}` : ""}`;
+                      let qCount = 0;
+                      let pCount = 0;
+                      for (const g of groupedAllVideos) {
+                        if (g.jobs.every(j => j.status === "cancelled")) continue;
+                        if (g.hasQueued) qCount += 1;
+                        else if (g.status === "published") pCount += 1;
+                      }
+                      return `${data.summary.channels} channels · ${qCount} queued · ${pCount} published${lastSyncedAt ? ` · Synced ${lastSyncedAt}` : ""}`;
                     })()
                   : "Loading workspace..."}
               </p>
@@ -721,7 +733,7 @@ export function App() {
             {data && (
               <NotificationCenter
                 data={data}
-                attentionJobsCount={attentionJobs.length}
+                attentionJobsCount={attentionGroups.length}
                 brokenConnectionsCount={brokenConnections.length}
                 onNavigateComments={(chId, focusId) => {
                   if (chId) selectWorkspace(chId);
@@ -757,27 +769,28 @@ export function App() {
           </div>
         </header>
 
-        <main className="flex-1 p-4 md:p-6">
+        <main className="flex-1 p-3.5 md:p-5">
+          <div className="mx-auto w-full max-w-[1340px]">
           {error && (
-            <div className="mb-4 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+            <div className="mb-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
               {error}
             </div>
           )}
 
           {data && !data.scheduler?.enabled && overdueQueuedCount > 0 && (
-            <div className="mb-4 vsp-card flex flex-wrap items-center justify-between gap-3 border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs">
-              <div className="flex items-center gap-2.5 text-amber-200">
+            <div className="mb-3 vsp-card flex flex-wrap items-center justify-between gap-2.5 border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs">
+              <div className="flex items-center gap-2 text-amber-200">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
                 <span>
                   <strong>Auto-Post is paused</strong> with{" "}
-                  <strong className="font-mono-num">{overdueQueuedCount}</strong> overdue queued post(s) past their scheduled slot.
+                  <strong className="font-mono-num">{overdueQueuedCount}</strong> overdue queued video(s) past their scheduled slot.
                 </span>
               </div>
               <button
                 type="button"
                 disabled={schedulerBusy}
                 onClick={() => void handleToggleAutoPost()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
               >
                 <Play className="h-3.5 w-3.5" />
                 Enable Auto-Post
@@ -785,14 +798,14 @@ export function App() {
             </div>
           )}
 
-          {data && (attentionJobs.length > 0 || brokenConnections.length > 0) && (
-            <div className="mb-4 vsp-card flex flex-wrap items-center justify-between gap-3 border border-rose-500/35 bg-rose-500/8 px-4 py-3 text-xs">
-              <div className="flex items-center gap-2.5 text-rose-200">
+          {data && (attentionGroups.length > 0 || brokenConnections.length > 0) && (
+            <div className="mb-3 vsp-card flex flex-wrap items-center justify-between gap-2.5 border border-rose-500/35 bg-rose-500/8 px-3.5 py-2.5 text-xs">
+              <div className="flex items-center gap-2 text-rose-200">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
                 <span>
-                  {attentionJobs.length > 0 && (
+                  {attentionGroups.length > 0 && (
                     <>
-                      <strong className="font-mono-num">{attentionJobs.length}</strong> queue job(s) need attention
+                      <strong className="font-mono-num">{attentionGroups.length}</strong> video(s) need attention
                       {brokenConnections.length > 0 ? " · " : ""}
                     </>
                   )}
@@ -809,7 +822,7 @@ export function App() {
                     type="button"
                     disabled={schedulerBusy}
                     onClick={() => void handleFixFirstLogin()}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-60"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-60"
                   >
                     <Monitor className="h-3.5 w-3.5" />
                     Fix Login ({firstLoginIssue.channelName} · {firstLoginIssue.platform})
@@ -820,17 +833,17 @@ export function App() {
                     type="button"
                     disabled={schedulerBusy}
                     onClick={() => void handleRetryAllFailed()}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 disabled:opacity-60"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 disabled:opacity-60"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
                     Retry All Failed ({failedOnlyCount})
                   </button>
                 )}
-                {view !== "queue" && attentionJobs.length > 0 && (
+                {view !== "queue" && attentionGroups.length > 0 && (
                   <button
                     type="button"
                     onClick={() => navigateView("queue")}
-                    className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                   >
                     Open Queue
                   </button>
@@ -943,6 +956,7 @@ export function App() {
           ) : (
             <ApiMcpView data={data} onNotify={pushToast} onRefresh={() => loadData(false)} />
           )}
+          </div>
         </main>
       </div>
 
@@ -1019,30 +1033,34 @@ export function App() {
 
               <div>
                 <div className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  Queue Jobs
+                  Videos
                 </div>
                 <div className="space-y-1">
-                  {cmdMatches.map(job => (
+                  {cmdMatches.map(grp => (
                     <button
-                      key={job.id}
+                      key={grp.key}
                       type="button"
                       onClick={() => {
-                        setSelectedJob(job);
+                        setSelectedJob(grp.primaryJob);
                         setCmdOpen(false);
                       }}
                       className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs hover:bg-[var(--bg-hover)]"
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <PlatformIcon platformId={job.platform} platform={platformById.get(job.platform)} size="xs" />
-                        <span className="truncate font-medium text-[var(--text-primary)]">{job.title}</span>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          {grp.activeJobs.slice(0, 4).map(j => (
+                            <PlatformIcon key={j.id} platformId={j.platform} platform={platformById.get(j.platform)} size="xs" />
+                          ))}
+                        </div>
+                        <span className="truncate font-medium text-[var(--text-primary)]">{grp.title}</span>
                       </div>
                       <span className="shrink-0 font-mono-num text-[11px] text-[var(--text-muted)]">
-                        {job.channelId} · {job.targetDate}
+                        {grp.channelId} · {grp.targetDate}
                       </span>
                     </button>
                   ))}
                   {cmdMatches.length === 0 && (
-                    <div className="px-3 py-4 text-center text-xs text-[var(--text-muted)]">No matching queue items.</div>
+                    <div className="px-3 py-4 text-center text-xs text-[var(--text-muted)]">No matching videos.</div>
                   )}
                 </div>
               </div>
@@ -1056,6 +1074,9 @@ export function App() {
       <JobInspectorDrawer
         job={selectedJob}
         platformDef={activePlatformDef}
+        siblingJobs={selectedSiblingJobs}
+        platforms={data?.platforms}
+        onSwitchJob={setSelectedJob}
         onClose={() => setSelectedJob(null)}
         onOpenLiveBrowser={setLiveSession}
         onNotify={pushToast}

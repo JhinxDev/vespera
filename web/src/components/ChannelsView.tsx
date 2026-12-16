@@ -412,13 +412,13 @@ export function ChannelsView({ data, activeChannelId = "all", onSelectChannel, o
       )}
 
       {/* Workspace Cards: Stack clean rows with wrapped action bars so nothing clips at 1024/1280/1440px */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
         {visibleChannels.map(channel => {
           const customUrl = customLaunchUrls[channel.id] ?? "";
           const channelGroup = data.analytics.intelligence.channelBreakdown?.find(g => g.channelId === channel.id);
           return (
-            <div key={channel.id} className="vsp-card flex flex-col p-5">
-              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--border-subtle)] pb-3.5">
+            <div key={channel.id} className="vsp-card flex flex-col p-4">
+              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <h3 className="text-base font-semibold text-[var(--text-primary)]">{channel.name}</h3>
@@ -503,7 +503,7 @@ export function ChannelsView({ data, activeChannelId = "all", onSelectChannel, o
                 </div>
               </div>
 
-              <div className="mt-3.5 flex-1 space-y-2.5">
+              <div className="mt-3 flex-1 space-y-2">
                 {channel.connections.map(conn => {
                   const pDef = platformById.get(conn.platform);
                   const isEditingHandle = editingConnId === conn.id;
@@ -511,7 +511,7 @@ export function ChannelsView({ data, activeChannelId = "all", onSelectChannel, o
                   return (
                     <div
                       key={conn.id}
-                      className={`vsp-subcard scroll-mt-24 flex flex-col gap-2.5 px-3.5 py-3 text-xs ${
+                      className={`vsp-subcard scroll-mt-24 flex flex-col gap-2 px-3 py-2 text-xs ${
                         isEditingHandle ? "" : "sm:flex-row sm:items-center sm:justify-between"
                       }`}
                     >

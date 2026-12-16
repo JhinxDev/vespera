@@ -1,13 +1,18 @@
 import { CheckCircle2, ChevronDown, ChevronRight, ExternalLink, Monitor, Play, RefreshCw, ShieldAlert, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, formatBytesCompact, formatFriendlyError, formatRelativeTime, statusColorClasses } from "../api";
+import { statusDotClass } from "../jobGroups";
 import type { JobStatus, LiveBrowserSession, PlatformDefinition, PublishAttempt, PublishJob, YouTubeVisibility } from "../types";
+import { PlatformIcon } from "./PlatformIcon";
 import { PlatformBadge } from "./PlatformPill";
 import type { NotifyFn } from "./ToastStack";
 
 interface Props {
   job: PublishJob | null;
   platformDef?: PlatformDefinition;
+  siblingJobs?: PublishJob[];
+  platforms?: PlatformDefinition[];
+  onSwitchJob?: (job: PublishJob) => void;
   onClose: () => void;
   onOpenLiveBrowser?: (session: LiveBrowserSession) => void;
   onNotify?: NotifyFn;
@@ -29,7 +34,17 @@ function isSafeEvidenceName(name?: string): name is string {
   return Boolean(name && /^[a-zA-Z0-9._-]+$/.test(name));
 }
 
-export function JobInspectorDrawer({ job, platformDef, onClose, onOpenLiveBrowser, onNotify, onUpdated }: Props) {
+export function JobInspectorDrawer({
+  job,
+  platformDef,
+  siblingJobs,
+  platforms,
+  onSwitchJob,
+  onClose,
+  onOpenLiveBrowser,
+  onNotify,
+  onUpdated,
+}: Props) {
   const [attempts, setAttempts] = useState<PublishAttempt[]>([]);
   const [title, setTitle] = useState("");
   const [copy, setCopy] = useState("");
@@ -237,6 +252,35 @@ export function JobInspectorDrawer({ job, platformDef, onClose, onOpenLiveBrowse
             <X className="h-4 w-4" />
           </button>
         </div>
+
+        {siblingJobs && siblingJobs.length > 1 && onSwitchJob && (
+          <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-5 py-2">
+            <span className="mr-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              Platforms
+            </span>
+            {siblingJobs.map(sib => {
+              const pDef = platforms?.find(p => p.id === sib.platform);
+              const isCurrent = sib.id === job.id;
+              return (
+                <button
+                  key={sib.id}
+                  type="button"
+                  onClick={() => onSwitchJob(sib)}
+                  title={`${pDef?.name ?? sib.platform} (${sib.handle}) · ${sib.status.replace(/_/g, " ")}`}
+                  className={`vsp-transition inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium ${
+                    isCurrent
+                      ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--text-primary)] font-semibold"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <PlatformIcon platformId={sib.platform} platform={pDef} size="xs" />
+                  <span>{pDef?.shortCode ?? sib.platform.toUpperCase()}</span>
+                  <span className={`h-1.5 w-1.5 rounded-full ${statusDotClass(sib.status)}`} />
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
           {job.videoPath ? (
