@@ -1315,7 +1315,7 @@ export function OverviewView({
               return (
                 <div
                   key={key}
-                  className="vsp-subcard vsp-transition flex w-full items-center justify-between gap-3 px-3.5 py-2.5 hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                  className="vsp-subcard vsp-transition flex flex-col sm:flex-row w-full sm:items-center sm:justify-between gap-2 sm:gap-3 px-3.5 py-2.5 hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
                 >
                   <button
                     type="button"
@@ -1347,7 +1347,7 @@ export function OverviewView({
                     </div>
                   </button>
 
-                  <div className="flex shrink-0 items-center gap-2">
+                  <div className="flex flex-wrap sm:flex-nowrap shrink-0 items-center justify-between sm:justify-end gap-2 pl-11 sm:pl-0">
                     <div className="hidden sm:flex items-center gap-1.5">
                       {jobs.slice(0, 4).map(j => {
                         const pDef = platformById.get(j.platform);

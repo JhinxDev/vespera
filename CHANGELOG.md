@@ -4,6 +4,10 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.9.5 - 2026-12-16
+
+- **Mobile Video Row Responsiveness**: wrap views, platform icons, and status chips below the video title on narrow screens (`< sm`) across `CalendarView`, `QueueView`, and `OverviewView` (`Upcoming Releases`) so titles remain completely readable on mobile while keeping the single-row desktop layout unchanged.
+
 ## 1.9.4 - 2026-12-16
 
 - **Clean Sans-Serif Typography Everywhere**: completely removed `JetBrains Mono` from `web/index.html`, `web/src/styles.css`, and SVG charts, updating `.font-mono-num` to inherit clean `"Inter"` sans-serif with `tabular-nums` alignment across KPI readouts, YPP monetization cards, timestamps, badges, and tables (reserving monospace strictly for literal `<pre><code>` blocks).
