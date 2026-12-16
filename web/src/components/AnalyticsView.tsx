@@ -492,8 +492,8 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                 {report.summary.avgEngagementRate}%
               </div>
               <div className="mt-0.5 truncate font-mono-num text-[11px] text-[var(--text-muted)]">
-                {report.retentionSummary?.avgViewedVsSwipedPct !== undefined
-                  ? `${report.retentionSummary.avgViewedVsSwipedPct}% stayed · ${(report.summary.totalLikes ?? 0).toLocaleString()} likes`
+                {(report.retentionSummary?.avgViewedVsSwipedPct ?? report.retentionSummary?.channelStayedToWatchPct) !== undefined
+                  ? `${report.retentionSummary?.avgViewedVsSwipedPct ?? report.retentionSummary?.channelStayedToWatchPct}% stayed${report.retentionSummary?.avgRetentionPct !== undefined ? ` · ${report.retentionSummary.avgRetentionPct}% avg viewed` : ""} · ${(report.summary.totalLikes ?? 0).toLocaleString()} likes`
                   : report.summary.topPlatform
                     ? `Lead: ${platformById.get(report.summary.topPlatform)?.name ?? report.summary.topPlatform}`
                     : `${(report.summary.totalLikes ?? 0).toLocaleString()} total likes`}
@@ -915,12 +915,27 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                         </div>
                       </div>
 
+                      {m.countryNotSet && (
+                        <a
+                          href="https://studio.youtube.com/"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/12 px-2.5 py-1.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20"
+                        >
+                          <span>Set Country of Residence in YouTube Studio Earn</span>
+                          <ExternalLink className="h-3 w-3 shrink-0" />
+                        </a>
+                      )}
+
                       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2 font-mono-num text-[10px] text-[var(--text-muted)]">
                         <span>
                           Uploads (90d):{" "}
                           <strong className={m.uploads90d >= 3 ? "text-emerald-400" : "text-[var(--text-primary)]"}>
                             {m.uploads90d}/3
                           </strong>
+                          {m.channelStayedToWatchPct !== undefined && (
+                            <span className="ml-2 text-sky-300">· Stayed: {m.channelStayedToWatchPct}%</span>
+                          )}
                         </span>
                         <div className="flex items-center gap-2">
                           {m.twoStepEnabled !== undefined && (

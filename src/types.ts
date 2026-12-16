@@ -538,6 +538,8 @@ export interface YouTubeMonetizationSnapshot {
   uploads90d?: number;
   twoStepEnabled?: boolean;
   noActiveStrikes?: boolean;
+  countryNotSet?: boolean;
+  channelStayedToWatchPct?: number;
   scrapedAt?: string;
 }
 
@@ -576,6 +578,8 @@ export interface YouTubeMonetizationProgress {
   estDaysTo10MShorts?: number;
   twoStepEnabled?: boolean;
   noActiveStrikes?: boolean;
+  countryNotSet?: boolean;
+  channelStayedToWatchPct?: number;
 }
 
 export interface SeriesCohortSummary {
@@ -645,6 +649,7 @@ export interface VideoIntelligenceReport {
     avgRetentionPct?: number;
     avgViewedVsSwipedPct?: number;
     avgWatchSeconds?: number;
+    channelStayedToWatchPct?: number;
   };
   playbooks: ChannelPlaybook[];
   learnings: ChannelLearning[];
