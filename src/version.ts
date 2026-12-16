@@ -10,7 +10,7 @@ function loadPackageVersion(): string {
       }
     }
   }
-  return "1.9.1";
+  return "1.9.2";
 }
 
 export const VESPERA_VERSION = loadPackageVersion();

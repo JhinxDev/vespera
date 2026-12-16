@@ -351,6 +351,8 @@ export interface ChannelAnalyticsGroup {
   publishedJobs: number;
   queuedJobs: number;
   queuedEpisodes: number;
+  publishedEpisodes?: number;
+  attentionEpisodes?: number;
   failedJobs: number;
   nextPublishAt?: string;
   activePlatformCount: number;
@@ -640,6 +642,7 @@ export interface BootstrapPayload {
   analytics: {
     snapshots: ChannelAnalyticsSnapshot[];
     history?: ChannelAnalyticsSnapshot[];
+    videos?: VideoAnalyticsMetric[];
     playbooks?: ChannelPlaybook[];
     learnings?: ChannelLearning[];
     benchmarks?: ChannelBenchmark[];

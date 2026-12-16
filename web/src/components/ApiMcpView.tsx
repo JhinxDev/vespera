@@ -44,8 +44,8 @@ export function ApiMcpView({ data, onNotify, onRefresh }: Props) {
   }
 
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-      <div className="vsp-card space-y-4 rounded-xl p-4">
+    <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+      <div className="vsp-card space-y-3 p-3.5">
         <div>
           <h3 className="flex items-center gap-2 text-sm font-semibold">
             <KeyRound className="h-4 w-4 text-[var(--accent-primary)]" />

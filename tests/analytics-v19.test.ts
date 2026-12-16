@@ -19,9 +19,11 @@ import {
   parseYouTubeShortsOverviewText,
 } from "../src/analytics/collector.js";
 import { buildVideoIntelligence } from "../src/analytics/intelligence.js";
+import { buildAnalyticsTimeSeries } from "../src/analytics/timeseries.js";
 import { resolveRuntimeConfig } from "../src/config.js";
 import { VesperaStore } from "../src/db.js";
 import { createVesperaServer } from "../src/server.js";
+import type { ChannelAnalyticsSnapshot } from "../src/types.js";
 import { PublishWorker } from "../src/worker.js";
 
 test("parseYouTubeEarnPageText parses Studio Earn subscriber, Shorts, watch hours, uploads, and eligibility checks", () => {
@@ -161,6 +163,16 @@ test("v1.9.0 store, HTTP PATCH /api/channels/:id, self-authored comment handling
     text: "Great tip!",
   });
 
+  // Cross-channel owned handle (@jhinxdev commenting on stewies-lab) is also auto-handled
+  store.upsertChannelComment({
+    channelId: "stewies-lab",
+    platform: "youtube",
+    remoteCommentId: "cmt_cross_self",
+    authorName: "JhinxDev",
+    authorHandle: "@jhinxdev",
+    text: "Cross-channel self comment",
+  });
+
   const beforeRead = store.commentSummary("stewies-lab");
   assert.equal(beforeRead.unreadCount, 1);
   assert.equal(beforeRead.unreadNeedsReplyCount, 1);
@@ -170,7 +182,8 @@ test("v1.9.0 store, HTTP PATCH /api/channels/:id, self-authored comment handling
   const afterRead = store.commentSummary("stewies-lab");
   assert.equal(afterRead.unreadCount, 0);
   assert.equal(afterRead.unreadNeedsReplyCount, 0);
-  assert.equal(afterRead.needsReplyCount, 1);
+  assert.equal(afterRead.needsReplyCount, 0);
+  assert.equal(store.listChannelComments({ channelId: "stewies-lab", needsReplyOnly: true }).length, 0);
 
   // 2. Monetization & Series Cohorts intelligence
   const t0 = new Date(Date.now() - 10 * 86_400_000).toISOString();
@@ -251,7 +264,20 @@ test("v1.9.0 store, HTTP PATCH /api/channels/:id, self-authored comment handling
     capturedAt: t1,
   });
 
+  // Add multi-platform published job for the same V4-D01 episode to verify publishedEpisodes counts unique videos
+  store.enqueueJob({
+    channelId: "stewies-lab",
+    episode: "V4-D01",
+    title: "V4 Episode",
+    platform: "tiktok",
+    targetDate: recentDate2,
+    publishAt: `${recentDate2}T10:00:00-05:00`,
+    status: "published",
+  });
+
   const intel = buildVideoIntelligence(store, { channelId: "stewies-lab", range: "30d" });
+  assert.equal(intel.channelBreakdown[0]?.publishedEpisodes, 2);
+  assert.equal(intel.channelBreakdown[0]?.publishedJobs, 3);
   assert.equal(intel.monetization.length, 1);
   const mon = intel.monetization[0]!;
   assert.equal(mon.dataSource, "youtube_studio_earn");
@@ -355,4 +381,78 @@ test("YouTube unlisted/private visibility, timing, and upload blockage detection
   assert.equal(detectYouTubeUploadBlockage("Copyright claim: Video is blocked in all territories.")?.kind, "copyright_block");
   assert.equal(detectYouTubeUploadBlockage("Processing abandoned. This video is a duplicate upload.")?.kind, "processing_error");
   assert.equal(detectYouTubeUploadBlockage("Checks complete. No issues found."), null);
+});
+
+test("v1.9.2 timeseries re-baselines across 28d -> lifetime basis switch and snapshot history returns newest rows", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vsp-ts192-"));
+  const store = new VesperaStore(join(dir, "vespera.sqlite"), join(dir, "profiles"));
+  try {
+    store.upsertChannel({ id: "ch-1", name: "Channel One", timezone: "America/Toronto", defaultPostTime: "10:00" });
+    store.upsertConnection({ channelId: "ch-1", platform: "youtube", handle: "@ch1", enabled: true, adapter: "edge_studio" });
+
+    // Record > 205 snapshots to verify listChannelSnapshotHistory returns newest rows rather than truncating oldest 200 ASC
+    for (let i = 0; i < 208; i += 1) {
+      const dayOffset = Math.floor(i / 2);
+      const dt = new Date(Date.UTC(2026, 6, 1 + dayOffset, (i % 2) * 12)).toISOString();
+      store.recordChannelSnapshot({
+        channelId: "ch-1",
+        platform: "youtube",
+        capturedAt: dt,
+        followers: 10 + i,
+        totalViews: 1000 + i * 10,
+        rawJson: { syncOk: true, url: "https://studio.youtube.com/channel/UC123/monetization", viewsBasis: "lifetime" },
+      });
+    }
+    const history = store.listChannelSnapshotHistory("ch-1");
+    assert.equal(history.length, 208);
+    assert.equal(history[history.length - 1]?.totalViews, 1000 + 207 * 10);
+
+    const channels = store.listChannels();
+    const snaps: ChannelAnalyticsSnapshot[] = [
+      {
+        id: "s1",
+        channelId: "ch-1",
+        platform: "youtube",
+        capturedAt: "2026-12-14T19:00:00Z",
+        followers: 28,
+        totalViews: 2_600,
+        rawJson: { url: "https://studio.youtube.com/channel/UC1/analytics/tab-content/period-default" },
+      },
+      {
+        id: "s2",
+        channelId: "ch-1",
+        platform: "youtube",
+        capturedAt: "2026-12-15T19:00:00Z",
+        followers: 28,
+        totalViews: 3_000,
+        rawJson: { url: "https://studio.youtube.com/channel/UC1/analytics/tab-content/period-default" },
+      },
+      {
+        id: "s3",
+        channelId: "ch-1",
+        platform: "youtube",
+        capturedAt: "2026-12-16T01:00:00Z",
+        followers: 28,
+        totalViews: 14_017,
+        rawJson: { url: "https://studio.youtube.com/channel/UC1/monetization" },
+      },
+      {
+        id: "s4",
+        channelId: "ch-1",
+        platform: "youtube",
+        capturedAt: "2026-12-17T01:00:00Z",
+        followers: 30,
+        totalViews: 14_250,
+        rawJson: { url: "https://studio.youtube.com/channel/UC1/monetization", viewsBasis: "lifetime" },
+      },
+    ];
+
+    const ts = buildAnalyticsTimeSeries(snaps, channels, { range: "7d", granularity: "daily" });
+    assert.equal(ts.viewsGained, 400 + 0 + 233);
+    assert.equal(ts.buckets.find(b => b.key === "2026-12-16")?.viewsGained, 0);
+    assert.equal(ts.buckets.find(b => b.key === "2026-12-17")?.viewsGained, 233);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

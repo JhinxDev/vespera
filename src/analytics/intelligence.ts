@@ -64,9 +64,31 @@ export function buildVideoIntelligence(
     const activeQueuedJobs = chJobs
       .filter(j => j.status === "queued" || j.status === "scheduled" || j.status === "running")
       .sort((a, b) => a.publishAt.localeCompare(b.publishAt));
-    const queuedEpisodeKeys = new Set(
-      activeQueuedJobs.map(j => `${j.targetDate}:${j.episode || j.videoId || j.title}`),
-    );
+    const episodeBuckets = new Map<
+      string,
+      { hasQueued: boolean; hasPublished: boolean; hasAttention: boolean }
+    >();
+    for (const j of chJobs) {
+      if (j.status === "cancelled") continue;
+      const epKey = `${j.targetDate}:${(j.episode || j.videoId || j.title || "").trim().toLowerCase()}`;
+      const bucket = episodeBuckets.get(epKey) ?? { hasQueued: false, hasPublished: false, hasAttention: false };
+      if (j.status === "queued" || j.status === "scheduled" || j.status === "running") {
+        bucket.hasQueued = true;
+      } else if (j.status === "published") {
+        bucket.hasPublished = true;
+      } else if (j.status === "failed" || j.status === "needs_login" || j.status === "needs_human_action") {
+        bucket.hasAttention = true;
+      }
+      episodeBuckets.set(epKey, bucket);
+    }
+    let queuedEpisodes = 0;
+    let publishedEpisodes = 0;
+    let attentionEpisodes = 0;
+    for (const b of episodeBuckets.values()) {
+      if (b.hasQueued) queuedEpisodes += 1;
+      if (b.hasAttention) attentionEpisodes += 1;
+      if (b.hasPublished && !b.hasQueued && !b.hasAttention) publishedEpisodes += 1;
+    }
     const failedJobs = chJobs.filter(
       j => j.status === "failed" || j.status === "needs_login" || j.status === "needs_human_action",
     ).length;
@@ -134,7 +156,9 @@ export function buildVideoIntelligence(
       avgEngagementRate,
       publishedJobs,
       queuedJobs: activeQueuedJobs.length,
-      queuedEpisodes: queuedEpisodeKeys.size,
+      queuedEpisodes,
+      publishedEpisodes,
+      attentionEpisodes,
       failedJobs,
       nextPublishAt: activeQueuedJobs[0]?.publishAt,
       activePlatformCount: enabledConns.length,
@@ -634,7 +658,7 @@ export function buildVideoIntelligence(
     "",
     "## Channels & Platform Breakdown",
     ...channelBreakdown.flatMap(ch => [
-      `### ${ch.channelName} (${ch.totalFollowers.toLocaleString()} followers · ${ch.totalViews.toLocaleString()} views · ${ch.queuedEpisodes} queued episodes / ${ch.publishedJobs} published)`,
+      `### ${ch.channelName} (${ch.totalFollowers.toLocaleString()} followers · ${ch.totalViews.toLocaleString()} views · ${ch.queuedEpisodes} queued videos / ${ch.publishedEpisodes} published)`,
       ...ch.platforms.map(
         p => `- ${p.platform} (${p.handle}): ${p.followers !== undefined ? p.followers.toLocaleString() : "n/a"} followers, ${p.views.toLocaleString()} views, ${p.likes.toLocaleString()} likes, ${p.videos ?? p.trackedVideos} videos${p.note ? ` [${p.note}]` : ""}`,
       ),

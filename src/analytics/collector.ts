@@ -789,7 +789,7 @@ async function scrapeYouTubeAnalytics(
       const scrapedExplore = await page
         .evaluate(() => {
           const headers = Array.from(
-            document.querySelectorAll("yta-explore-table-header-cell, th, [role='columnheader']"),
+            document.querySelectorAll("yta-explore-table-header-cell, yta-table-header-cell, th, [role='columnheader']"),
           ).map(h => (h.textContent ?? "").replace(/\s+/g, " ").trim().toLowerCase());
           const rows = Array.from(
             document.querySelectorAll("yta-explore-table-row, yta-table-row, ytcp-table-row, tr, [role='row']"),
@@ -867,12 +867,34 @@ async function scrapeYouTubeAnalytics(
           }
         }
         if (!matchedMetric) {
-          const fallback = parseYouTubeRetentionRows([{ id: rRow.id, title: target.title, cells: rRow.cells, text: rRow.text }])[0];
-          if (fallback) {
-            if (fallback.viewedVsSwipedPct !== undefined) target.viewedVsSwipedPct = fallback.viewedVsSwipedPct;
-            if (fallback.retentionPct !== undefined) target.retentionPct = fallback.retentionPct;
-            if (fallback.avgWatchSeconds !== undefined) target.avgWatchSeconds = fallback.avgWatchSeconds;
-            matchedMetric = true;
+          // hub_content/explore prints channel view share % under Views (cell 1) and video length in cell 0.
+          // Never write viewedVsSwipedPct unless an explicit stayedIdx header exists.
+          if (rRow.cells.length >= 3) {
+            for (const extraCell of rRow.cells.slice(2)) {
+              const firstLine = (extraCell.split(/\r?\n/)[0] ?? extraCell).trim();
+              if (target.retentionPct === undefined) {
+                const pct = parsePercentageMetric(firstLine);
+                if (pct !== undefined && pct >= 0 && pct <= 200) {
+                  target.retentionPct = pct;
+                  matchedMetric = true;
+                  continue;
+                }
+              }
+              if (target.avgWatchSeconds === undefined) {
+                const sec = parseDurationToSeconds(firstLine);
+                if (sec !== undefined && sec > 0) {
+                  target.avgWatchSeconds = sec;
+                  matchedMetric = true;
+                }
+              }
+            }
+          } else {
+            const fallback = parseYouTubeRetentionRows([{ id: rRow.id, title: target.title, cells: rRow.cells, text: rRow.text }])[0];
+            if (fallback) {
+              if (fallback.retentionPct !== undefined) target.retentionPct = fallback.retentionPct;
+              if (fallback.avgWatchSeconds !== undefined) target.avgWatchSeconds = fallback.avgWatchSeconds;
+              matchedMetric = true;
+            }
           }
         }
         if (matchedMetric) retentionRowsMatched += 1;
@@ -959,6 +981,7 @@ async function scrapeYouTubeAnalytics(
   }
 
   const followers = monetizationData?.subscribers ?? parseCompactMetric(subMatch?.[1]) ?? publicStats.followers;
+  const lifetimeViews = Math.max(publicStats.totalViews ?? 0, sumVideoViews);
   const viewCandidates = [
     publicStats.totalViews,
     sumVideoViews > 0 ? sumVideoViews : undefined,
@@ -978,6 +1001,7 @@ async function scrapeYouTubeAnalytics(
     syncOk: true,
     rawJson: {
       url: page.url(),
+      viewsBasis: lifetimeViews > 0 ? "lifetime" : "28d",
       rowsFound: videosUpserted,
       retentionRowsMatched,
       ...(monetizationData ? { monetization: monetizationData } : {}),

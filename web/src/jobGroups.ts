@@ -1,0 +1,269 @@
+import type { JobStatus, PublishJob, VideoAnalyticsMetric } from "./types";
+
+export const PLATFORM_ORDER = ["youtube", "tiktok", "instagram", "x", "reddit", "facebook", "threads"] as const;
+
+export function platformSortRank(platformId: string): number {
+  const idx = PLATFORM_ORDER.indexOf(platformId as (typeof PLATFORM_ORDER)[number]);
+  return idx >= 0 ? idx : 100;
+}
+
+export function normalizeTitleKey(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+export function videoGroupKey(job: Pick<PublishJob, "channelId" | "targetDate" | "episode" | "videoId" | "title">): string {
+  const identity = (job.episode || job.videoId || job.title || "").trim().toLowerCase();
+  return `${job.channelId}:${job.targetDate}:${identity}`;
+}
+
+export function jobUrgencyRank(status: JobStatus): number {
+  switch (status) {
+    case "needs_login":
+    case "needs_human_action":
+      return 0;
+    case "failed":
+      return 1;
+    case "running":
+      return 2;
+    case "queued":
+      return 3;
+    case "scheduled":
+      return 4;
+    case "draft":
+      return 5;
+    case "published":
+      return 6;
+    case "cancelled":
+      return 7;
+    default:
+      return 8;
+  }
+}
+
+export function statusDotClass(status: JobStatus): string {
+  switch (status) {
+    case "published":
+      return "bg-emerald-400";
+    case "scheduled":
+      return "bg-sky-400";
+    case "queued":
+      return "bg-amber-400";
+    case "running":
+      return "bg-indigo-400";
+    case "needs_login":
+    case "needs_human_action":
+    case "failed":
+      return "bg-rose-500";
+    default:
+      return "bg-zinc-500";
+  }
+}
+
+export function formatCompactMetric(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.00$/, "")}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
+  return n.toLocaleString();
+}
+
+export interface VideoGroup {
+  key: string;
+  channelId: string;
+  targetDate: string;
+  publishAt: string;
+  episode: string;
+  title: string;
+  primaryJob: PublishJob;
+  jobs: PublishJob[];
+  activeJobs: PublishJob[];
+  status: JobStatus;
+  hasAttention: boolean;
+  hasFailed: boolean;
+  hasQueued: boolean;
+  hasPublished: boolean;
+  hasDraft: boolean;
+  hasCancelled: boolean;
+  isOverdue: boolean;
+  nextRetryAt?: string;
+  videoBytes: number;
+  maxAttempts: number;
+  firstError?: string;
+  issueJobs: PublishJob[];
+}
+
+export function groupJobsByVideo(jobs: PublishJob[], nowMs = Date.now()): VideoGroup[] {
+  const buckets = new Map<string, PublishJob[]>();
+  for (const job of jobs) {
+    const key = videoGroupKey(job);
+    const list = buckets.get(key);
+    if (list) list.push(job);
+    else buckets.set(key, [job]);
+  }
+
+  const groups: VideoGroup[] = [];
+  for (const [key, rawList] of buckets.entries()) {
+    const sortedJobs = rawList
+      .slice()
+      .sort(
+        (a, b) =>
+          platformSortRank(a.platform) - platformSortRank(b.platform) ||
+          a.platform.localeCompare(b.platform),
+      );
+    const nonCancelled = sortedJobs.filter(j => j.status !== "cancelled");
+    const activeJobs = nonCancelled.length > 0 ? nonCancelled : sortedJobs;
+
+    const primaryJob =
+      activeJobs
+        .slice()
+        .sort(
+          (a, b) =>
+            jobUrgencyRank(a.status) - jobUrgencyRank(b.status) ||
+            Number(Boolean(b.coverPath)) - Number(Boolean(a.coverPath)) ||
+            platformSortRank(a.platform) - platformSortRank(b.platform),
+        )[0] ?? sortedJobs[0];
+
+    const issueJobs = activeJobs.filter(
+      j => j.status === "needs_login" || j.status === "needs_human_action" || j.status === "failed",
+    );
+    const hasAttention = issueJobs.length > 0;
+    const hasFailed = activeJobs.some(j => j.status === "failed");
+    const hasQueued = activeJobs.some(
+      j => j.status === "queued" || j.status === "scheduled" || j.status === "running",
+    );
+    const hasPublished = activeJobs.some(j => j.status === "published");
+    const hasDraft = activeJobs.some(j => j.status === "draft");
+    const hasCancelled = sortedJobs.some(j => j.status === "cancelled");
+
+    const status = primaryJob.status;
+    const nextRetryAt = activeJobs
+      .filter(j => j.status === "queued" && j.nextRetryAt && Date.parse(j.nextRetryAt) > nowMs)
+      .map(j => j.nextRetryAt!)
+      .sort()[0];
+
+    const isOverdue = activeJobs.some(j => {
+      if (j.status !== "queued") return false;
+      if (j.nextRetryAt && Date.parse(j.nextRetryAt) > nowMs) return false;
+      const ms = Date.parse(j.publishAt);
+      return Number.isFinite(ms) && ms < nowMs - 60_000;
+    });
+
+    const earliestPublishAt =
+      activeJobs.map(j => j.publishAt).filter(Boolean).sort()[0] ?? primaryJob.publishAt;
+    const videoBytes = sortedJobs.reduce((mx, j) => Math.max(mx, j.videoBytes ?? 0), 0);
+    const maxAttempts = sortedJobs.reduce((mx, j) => Math.max(mx, j.attemptsCount ?? 0), 0);
+    const firstError = issueJobs.find(j => j.lastError)?.lastError ?? activeJobs.find(j => j.lastError)?.lastError;
+
+    groups.push({
+      key,
+      channelId: primaryJob.channelId,
+      targetDate: primaryJob.targetDate,
+      publishAt: earliestPublishAt,
+      episode: primaryJob.episode,
+      title: primaryJob.title,
+      primaryJob,
+      jobs: sortedJobs,
+      activeJobs,
+      status,
+      hasAttention,
+      hasFailed,
+      hasQueued,
+      hasPublished,
+      hasDraft,
+      hasCancelled,
+      isOverdue,
+      nextRetryAt,
+      videoBytes,
+      maxAttempts,
+      firstError,
+      issueJobs,
+    });
+  }
+
+  return groups;
+}
+
+export function getSiblingJobs(allJobs: PublishJob[], targetJob: PublishJob): PublishJob[] {
+  const targetKey = videoGroupKey(targetJob);
+  return allJobs
+    .filter(j => videoGroupKey(j) === targetKey)
+    .sort(
+      (a, b) =>
+        platformSortRank(a.platform) - platformSortRank(b.platform) ||
+        a.platform.localeCompare(b.platform),
+    );
+}
+
+export interface VideoMetricIndex {
+  byRemote: Map<string, VideoAnalyticsMetric>;
+  byTitle: Map<string, VideoAnalyticsMetric>;
+}
+
+export function buildVideoMetricIndex(videos: VideoAnalyticsMetric[] = []): VideoMetricIndex {
+  const byRemote = new Map<string, VideoAnalyticsMetric>();
+  const byTitle = new Map<string, VideoAnalyticsMetric>();
+  for (const m of videos) {
+    if (m.remoteId) {
+      byRemote.set(`${m.channelId}:${m.platform}:${m.remoteId}`, m);
+    }
+    const titleKey = normalizeTitleKey(m.title);
+    if (titleKey) {
+      const tk = `${m.channelId}:${m.platform}:${titleKey}`;
+      const existing = byTitle.get(tk);
+      if (!existing || m.views > existing.views) {
+        byTitle.set(tk, m);
+      }
+    }
+  }
+  return { byRemote, byTitle };
+}
+
+export interface GroupPerformanceSummary {
+  views: number;
+  likes: number;
+  comments: number;
+  retentionPct?: number;
+  avgWatchSeconds?: number;
+  breakdown: Array<{ platform: string; views: number; likes: number; retentionPct?: number }>;
+}
+
+export function resolveGroupPerformance(
+  group: Pick<VideoGroup, "jobs" | "channelId">,
+  index: VideoMetricIndex,
+): GroupPerformanceSummary | undefined {
+  const matchedById = new Map<string, VideoAnalyticsMetric>();
+  for (const j of group.jobs) {
+    const m =
+      (j.remoteId ? index.byRemote.get(`${j.channelId}:${j.platform}:${j.remoteId}`) : undefined) ??
+      index.byTitle.get(`${j.channelId}:${j.platform}:${normalizeTitleKey(j.title)}`);
+    if (m && !matchedById.has(m.id)) {
+      matchedById.set(m.id, m);
+    }
+  }
+
+  if (matchedById.size === 0) return undefined;
+
+  const list = Array.from(matchedById.values()).sort(
+    (a, b) => platformSortRank(a.platform) - platformSortRank(b.platform),
+  );
+  const views = list.reduce((s, m) => s + m.views, 0);
+  const likes = list.reduce((s, m) => s + m.likes, 0);
+  const comments = list.reduce((s, m) => s + m.comments, 0);
+  const yt = list.find(m => m.platform === "youtube");
+  const retentionPct =
+    yt?.retentionPct ?? list.find(m => typeof m.retentionPct === "number")?.retentionPct;
+  const avgWatchSeconds =
+    yt?.avgWatchSeconds ?? list.find(m => typeof m.avgWatchSeconds === "number")?.avgWatchSeconds;
+
+  return {
+    views,
+    likes,
+    comments,
+    retentionPct,
+    avgWatchSeconds,
+    breakdown: list.map(m => ({
+      platform: m.platform,
+      views: m.views,
+      likes: m.likes,
+      retentionPct: m.retentionPct,
+    })),
+  };
+}

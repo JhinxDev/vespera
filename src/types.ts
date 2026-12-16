@@ -410,6 +410,8 @@ export interface ChannelAnalyticsGroup {
   publishedJobs: number;
   queuedJobs: number;
   queuedEpisodes: number;
+  publishedEpisodes: number;
+  attentionEpisodes?: number;
   failedJobs: number;
   nextPublishAt?: string;
   activePlatformCount: number;

@@ -560,6 +560,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           analytics: {
             snapshots: store.listLatestChannelSnapshots(),
             history: store.listChannelSnapshotHistory(),
+            videos: store.listVideoMetrics(),
             playbooks: store.listChannelPlaybooks(),
             learnings: store.listChannelLearnings(),
             benchmarks: store.listChannelBenchmarks(),

@@ -200,7 +200,7 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
     return channelsToDisplay.reduce(
       (acc, ch) => {
         acc.queued += ch.queuedEpisodes;
-        acc.published += ch.publishedJobs;
+        acc.published += ch.publishedEpisodes ?? ch.publishedJobs;
         acc.activePlatforms += ch.activePlatformCount;
         return acc;
       },
@@ -435,7 +435,7 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
       </div>
 
       {sectionTab === "overview" && (
-        <div className="space-y-5">
+        <div className="space-y-3.5">
           {/* Top 4 Scannable KPI Cards */}
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
             <div className="vsp-card rounded-xl px-4 py-3.5">
@@ -631,7 +631,7 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                                   width={barW}
                                   height={barH}
                                   rx="4"
-                                  fill={b.viewsGained === 0 ? "currentColor" : isHot ? "#60a5fa" : "#3b82f6"}
+                                  fill={b.viewsGained === 0 ? "currentColor" : isHot ? "#818cf8" : "#6366f1"}
                                   fillOpacity={b.viewsGained === 0 ? 0.14 : isHot ? 1 : 0.78}
                                 >
                                   <title>{`${b.label}: +${b.viewsGained.toLocaleString()} views (${b.totalViews.toLocaleString()} total)`}</title>
@@ -680,7 +680,7 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                         })}
                         {buckets.length >= 2 && (
                           <>
-                            <polyline fill="none" stroke="#3b82f6" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" points={viewPts} />
+                            <polyline fill="none" stroke="#6366f1" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" points={viewPts} />
                             <polyline fill="none" stroke="#10b981" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" strokeDasharray="4 3" points={folPts} />
                           </>
                         )}
@@ -692,7 +692,7 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                             onFocus={() => setHoveredBucketIdx(i)}
                             className="cursor-pointer outline-none"
                           >
-                            <circle cx={xAt(i)} cy={yView(b.totalViews)} r={hoveredBucketIdx === i ? 5.5 : 4} fill="#3b82f6">
+                            <circle cx={xAt(i)} cy={yView(b.totalViews)} r={hoveredBucketIdx === i ? 5.5 : 4} fill="#6366f1">
                               <title>{`${b.label}: ${b.totalViews.toLocaleString()} total views`}</title>
                             </circle>
                             <circle cx={xAt(i)} cy={yFol(b.totalFollowers)} r="3.5" fill="#10b981">
@@ -1018,11 +1018,11 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                         <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono-num text-[10px] text-[var(--text-muted)]">
                           {ch.queuedEpisodes > 0
                             ? `${ch.queuedEpisodes} queued`
-                            : `${ch.publishedJobs} published`}
+                            : `${ch.publishedEpisodes ?? ch.publishedJobs} published`}
                         </span>
-                        {ch.failedJobs > 0 && (
+                        {(ch.attentionEpisodes ?? ch.failedJobs) > 0 && (
                           <span className="rounded-full border border-rose-500/35 bg-rose-500/12 px-2 py-0.5 font-mono-num text-[10px] font-semibold text-rose-400">
-                            {ch.failedJobs} attention
+                            {ch.attentionEpisodes ?? ch.failedJobs} attention
                           </span>
                         )}
                       </div>

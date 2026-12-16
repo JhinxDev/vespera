@@ -20,6 +20,11 @@ import {
   formatTime12h,
   statusColorClasses,
 } from "../api";
+import {
+  groupJobsByVideo,
+  jobUrgencyRank,
+  statusDotClass,
+} from "../jobGroups";
 import type {
   AnalyticsRange,
   BootstrapPayload,
@@ -55,48 +60,6 @@ const RANGE_OPTIONS: Array<{ id: AnalyticsRange; label: string }> = [
   { id: "90d", label: "90D" },
   { id: "all", label: "All" },
 ];
-
-function jobUrgencyRank(status: PublishJob["status"]): number {
-  switch (status) {
-    case "needs_login":
-    case "needs_human_action":
-    case "failed":
-      return 0;
-    case "running":
-      return 1;
-    case "queued":
-      return 2;
-    case "scheduled":
-      return 3;
-    case "draft":
-      return 4;
-    case "published":
-      return 5;
-    case "cancelled":
-      return 6;
-    default:
-      return 7;
-  }
-}
-
-function statusDotClass(status: PublishJob["status"]): string {
-  switch (status) {
-    case "published":
-      return "bg-emerald-400";
-    case "scheduled":
-      return "bg-sky-400";
-    case "queued":
-      return "bg-amber-400";
-    case "running":
-      return "bg-indigo-400";
-    case "needs_login":
-    case "needs_human_action":
-    case "failed":
-      return "bg-rose-500";
-    default:
-      return "bg-zinc-500";
-  }
-}
 
 function formatCompactCount(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.00$/, "")}M`;
@@ -296,11 +259,10 @@ export function OverviewView({
   const heroTotals = useMemo(() => {
     const views = visibleChannelGroups.reduce((s, g) => s + g.totalViews, 0);
     const followers = visibleChannelGroups.reduce((s, g) => s + g.totalFollowers, 0);
-    const publishedCount = scopedJobs.filter(j => j.status === "published").length;
-    const scheduledCount = scopedJobs.filter(j => j.status === "scheduled" || j.status === "queued" || j.status === "running").length;
-    const attentionCount = scopedJobs.filter(
-      j => j.status === "failed" || j.status === "needs_login" || j.status === "needs_human_action",
-    ).length;
+    const grouped = groupJobsByVideo(scopedJobs);
+    const publishedCount = grouped.filter(g => g.status === "published" && !g.hasQueued && !g.hasAttention).length;
+    const scheduledCount = grouped.filter(g => g.hasQueued).length;
+    const attentionCount = grouped.filter(g => g.hasAttention).length;
     const activeConns = (activeChannelId === "all" ? data.channels : focusedChannel ? [focusedChannel] : [])
       .flatMap(ch => ch.connections.filter(c => c.enabled));
     const signedIn = activeConns.filter(c => c.sessionStatus === "signed_in").length;
@@ -521,7 +483,7 @@ export function OverviewView({
         : { label: "Baseline", cls: "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)]" };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       {/* Top Overview Control Strip: Timeframe Selector + Sync Readout */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -649,8 +611,8 @@ export function OverviewView({
       )}
 
       {/* Top Row: Hero Bento (Explicit Units + Gains + Independent Active Platforms) & Dual-Mode Chart */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        <section className="vsp-card p-5 xl:col-span-7 flex flex-col justify-between gap-4">
+      <div className="grid grid-cols-1 gap-3 xl:grid-cols-12">
+        <section className="vsp-card p-4 xl:col-span-7 flex flex-col justify-between gap-3">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-xs font-medium text-[var(--text-secondary)]">
@@ -820,7 +782,7 @@ export function OverviewView({
         </section>
 
         {/* Right Hero Bento: Dual-Mode Card (Views Growth Chart + 7-Day Schedule with Episode Breakdown) */}
-        <section className="vsp-card p-5 xl:col-span-5 flex flex-col justify-between gap-3">
+        <section className="vsp-card p-4 xl:col-span-5 flex flex-col justify-between gap-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <div
@@ -953,7 +915,7 @@ export function OverviewView({
                                 width={barW}
                                 height={barH}
                                 rx="4"
-                                fill={v === 0 ? "currentColor" : isHot ? "#60a5fa" : "#3b82f6"}
+                                fill={v === 0 ? "currentColor" : isHot ? "#818cf8" : "#6366f1"}
                                 fillOpacity={v === 0 ? 0.14 : isHot ? 1 : 0.78}
                               >
                                 <title>
@@ -1109,8 +1071,8 @@ export function OverviewView({
       </div>
 
       {/* Bottom Row: Channel Release Readiness (Queue Runway + Growth) & Upcoming Releases */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12 items-start">
-        <section className="vsp-card p-5 xl:col-span-5 flex flex-col gap-4">
+      <div className="grid grid-cols-1 gap-3 xl:grid-cols-12 items-start">
+        <section className="vsp-card p-4 xl:col-span-5 flex flex-col gap-3">
           <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold text-[var(--text-primary)]">Channel Release Readiness</h2>
@@ -1146,8 +1108,7 @@ export function OverviewView({
               const runway = runwayByChannel.get(ch.id) ?? { days: 0 };
               const runwayPct = Math.min(100, Math.round((runway.days / 14) * 100));
               const queuedEps = grp?.queuedEpisodes ?? 0;
-              const queuedPosts = grp?.queuedJobs ?? 0;
-              const publishedPosts = grp?.publishedJobs ?? 0;
+              const publishedEps = grp?.publishedEpisodes ?? grp?.publishedJobs ?? 0;
               const unreadCount = unreadCommentsByChannel.get(ch.id) ?? 0;
               const isAdHoc = ch.cadenceMode === "ad_hoc";
               const nextLine = isAdHoc
@@ -1193,9 +1154,9 @@ export function OverviewView({
                       </div>
                       <div className="mt-0.5 font-mono-num text-[11px] text-[var(--text-secondary)]">
                         {(grp?.totalViews ?? 0).toLocaleString()} views · {(grp?.totalFollowers ?? 0).toLocaleString()} followers ·{" "}
-                        {queuedPosts > 0
-                          ? `${queuedEps} ep${queuedEps === 1 ? "" : "s"} queued · ${publishedPosts} live`
-                          : `${publishedPosts} live`}
+                        {queuedEps > 0
+                          ? `${queuedEps} video${queuedEps === 1 ? "" : "s"} queued · ${publishedEps} live`
+                          : `${publishedEps} live`}
                       </div>
                       <div className="mt-0.5 font-mono-num text-[10px] text-[var(--text-muted)]">
                         {isAdHoc ? `Ad-hoc · ${nextLine}` : `Daily ${formatTime12h(ch.defaultPostTime)} · ${nextLine}`}
@@ -1294,7 +1255,7 @@ export function OverviewView({
           </div>
         </section>
 
-        <section className="vsp-card p-5 xl:col-span-7 flex flex-col gap-3">
+        <section className="vsp-card p-4 xl:col-span-7 flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold text-[var(--text-primary)]">Upcoming Releases</h2>
