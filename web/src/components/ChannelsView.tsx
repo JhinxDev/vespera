@@ -576,7 +576,7 @@ export function ChannelsView({ data, activeChannelId = "all", onSelectChannel, o
                           </div>
                           {conn.sessionNote && (
                             <p
-                              className={`mt-0.5 truncate text-[11px] ${
+                              className={`mt-0.5 truncate text-xs ${
                                 conn.sessionStatus === "wrong_account"
                                   ? "text-rose-400 font-medium"
                                   : "text-[var(--text-muted)]"
@@ -586,7 +586,7 @@ export function ChannelsView({ data, activeChannelId = "all", onSelectChannel, o
                               {conn.sessionNote}
                             </p>
                           )}
-                          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[10px] text-[var(--text-muted)] font-mono-num">
+                          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)] font-mono-num">
                             <span>Verified {formatRelativeTime(conn.lastCheckedAt)}</span>
                             {platMetrics && (
                               <span className="text-[var(--text-secondary)]">
@@ -622,7 +622,7 @@ export function ChannelsView({ data, activeChannelId = "all", onSelectChannel, o
 
                       <div className="flex flex-wrap shrink-0 items-center gap-1.5">
                         <span
-                          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusColorClasses(conn.enabled ? conn.sessionStatus : "disabled")}`}
+                          className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold uppercase ${statusColorClasses(conn.enabled ? conn.sessionStatus : "disabled")}`}
                         >
                           {!conn.enabled
                             ? "off"

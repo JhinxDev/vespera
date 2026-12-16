@@ -466,31 +466,31 @@ export function CommentsView({
           })}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {summary.unreadCount > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            {summary.unreadCount > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleMarkAllRead()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--bg-hover)]"
+              >
+                <CheckCheck className="h-4 w-4" />
+                Mark All Read
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => void handleMarkAllRead()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg-hover)]"
+              disabled={syncing}
+              onClick={() => void handleSyncComments()}
+              className="vsp-press inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[13px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
             >
-              <CheckCheck className="h-3.5 w-3.5" />
-              Mark All Read
+              <RefreshCw className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`} />
+              {syncing ? "Syncing..." : "Sync Comments"}
             </button>
-          )}
-          <button
-            type="button"
-            disabled={syncing}
-            onClick={() => void handleSyncComments()}
-            className="vsp-press inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
-            {syncing ? "Syncing..." : "Sync Comments"}
-          </button>
-        </div>
+          </div>
       </div>
 
       {/* Filter & Search Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <div
             role="group"
@@ -505,7 +505,7 @@ export function CommentsView({
                   setUserPickedFilter(true);
                   setStatusFilter(opt.id);
                 }}
-                className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
+                className={`rounded-md px-3 py-1.5 text-[13px] font-medium ${
                   statusFilter === opt.id
                     ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
@@ -517,11 +517,11 @@ export function CommentsView({
           </div>
 
           {availablePlatforms.length > 1 && (
-            <div className="flex flex-wrap items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => setPlatformFilter("all")}
-                className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                className={`rounded-md px-2.5 py-1.5 text-[13px] font-medium ${
                   platformFilter === "all"
                     ? "bg-[var(--accent-soft)] text-[var(--accent-hover)] font-semibold"
                     : "bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
@@ -534,7 +534,7 @@ export function CommentsView({
                   key={pid}
                   type="button"
                   onClick={() => setPlatformFilter(pid)}
-                  className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                  className={`rounded-md px-2.5 py-1.5 text-[13px] font-medium ${
                     platformFilter === pid
                       ? "bg-[var(--accent-soft)] text-[var(--accent-hover)] font-semibold"
                       : "bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
@@ -548,18 +548,18 @@ export function CommentsView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="relative min-w-[190px]">
-            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-muted)]" />
+          <div className="relative min-w-[210px]">
+            <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[var(--text-muted)]" />
             <input
               type="text"
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
               placeholder="Search comments..."
               aria-label="Search comments"
-              className="vsp-input w-full rounded-lg pl-8 pr-3 py-1 text-xs"
+              className="vsp-input w-full rounded-lg pl-9 pr-3 py-1.5 text-[13px]"
             />
           </div>
-          <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+          <span className="font-mono-num text-xs text-[var(--text-muted)]">
             Synced {formatSyncTime(summary.lastSyncedAt)}
           </span>
         </div>
@@ -597,18 +597,18 @@ export function CommentsView({
           )}
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-12 items-start">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 items-start">
           {/* Left Compact Thread List Rail */}
           <section className="lg:col-span-5 vsp-card overflow-hidden">
-            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-2">
-              <span className="text-xs font-semibold text-[var(--text-primary)]">
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-4 py-2.5">
+              <span className="text-sm font-semibold text-[var(--text-primary)]">
                 Inbox ({visibleComments.length})
               </span>
-              <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+              <span className="font-mono-num text-xs text-[var(--text-muted)]">
                 Select thread to act
               </span>
             </div>
-            <div className="max-h-[calc(100vh-235px)] divide-y divide-[var(--border-subtle)] overflow-y-auto">
+            <div className="max-h-[calc(100vh-245px)] divide-y divide-[var(--border-subtle)] overflow-y-auto">
               {visibleComments.map(c => {
                 const chName = data.channels.find(ch => ch.id === c.channelId)?.name ?? c.channelId;
                 const pDef = platformById.get(c.platform);
@@ -620,7 +620,7 @@ export function CommentsView({
                     key={c.id}
                     type="button"
                     onClick={() => handleSelectThread(c)}
-                    className={`vsp-transition flex w-full items-start gap-2.5 px-3 py-2.5 text-left ${
+                    className={`vsp-transition flex w-full items-start gap-3 px-4 py-3 text-left ${
                       isSelected
                         ? "bg-[var(--accent-soft)]"
                         : "hover:bg-[var(--bg-hover)]"
@@ -630,52 +630,52 @@ export function CommentsView({
                       <img
                         src={c.authorAvatarUrl}
                         alt=""
-                        className="mt-0.5 h-7 w-7 shrink-0 rounded-full border border-[var(--border-subtle)] object-cover"
+                        className="mt-0.5 h-8 w-8 shrink-0 rounded-full border border-[var(--border-subtle)] object-cover"
                       />
                     ) : (
-                      <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] font-mono-num text-[11px] font-semibold text-[var(--text-secondary)]">
+                      <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] font-mono-num text-xs font-semibold text-[var(--text-secondary)]">
                         {c.authorName.replace(/^[@u/]+/, "").slice(0, 1).toUpperCase() || "V"}
                       </div>
                     )}
 
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-1.5">
                           {!c.isRead && (
-                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-primary)]" title="Unread" />
+                            <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--accent-primary)]" title="Unread" />
                           )}
-                          <span className="truncate text-xs font-semibold text-[var(--text-primary)]">{c.authorName}</span>
-                          <PlatformIcon platformId={c.platform} platform={pDef} size="xs" />
-                          <span className="truncate font-mono-num text-[10px] text-[var(--text-muted)]">{chName}</span>
+                          <span className="truncate text-sm font-semibold text-[var(--text-primary)]">{c.authorName}</span>
+                          <PlatformIcon platformId={c.platform} platform={pDef} size="sm" />
+                          <span className="truncate font-mono-num text-xs text-[var(--text-muted)]">{chName}</span>
                         </div>
-                        <div className="flex shrink-0 items-center gap-1">
+                        <div className="flex shrink-0 items-center gap-1.5">
                           {c.repliedByOwner && (
-                            <span className="rounded bg-emerald-500/12 px-1 py-0.5 font-mono-num text-[9px] font-semibold text-[var(--status-green)]">
+                            <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono-num text-[11px] font-semibold text-[var(--status-green)]">
                               Replied
                             </span>
                           )}
                           {!c.repliedByOwner && c.isHandled && (
-                            <span className="rounded bg-emerald-500/10 px-1 py-0.5 font-mono-num text-[9px] font-semibold text-emerald-300">
+                            <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono-num text-[11px] font-semibold text-emerald-300">
                               Handled
                             </span>
                           )}
                           {replyTotal > 0 && !c.repliedByOwner && !c.isHandled && (
-                            <span className="rounded bg-sky-500/12 px-1 py-0.5 font-mono-num text-[9px] font-semibold text-sky-400">
+                            <span className="rounded bg-sky-500/12 px-1.5 py-0.5 font-mono-num text-[11px] font-semibold text-sky-400">
                               {replyTotal}r
                             </span>
                           )}
                           {c.publishedLabel && (
-                            <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                            <span className="font-mono-num text-xs text-[var(--text-muted)]">
                               {c.publishedLabel}
                             </span>
                           )}
                         </div>
                       </div>
-                      <p className="mt-0.5 truncate text-xs text-[var(--text-secondary)]">
+                      <p className="mt-1 truncate text-[13px] text-[var(--text-secondary)]">
                         {c.text}
                       </p>
                       {c.videoTitle && (
-                        <div className="mt-0.5 truncate text-[10px] text-[var(--text-muted)]">
+                        <div className="mt-0.5 truncate text-xs text-[var(--text-muted)]">
                           {c.videoTitle}
                         </div>
                       )}
@@ -688,47 +688,47 @@ export function CommentsView({
 
           {/* Right Focused Thread & Composer Workspace */}
           {activeComment && (
-            <section className="lg:col-span-7 vsp-card p-4 space-y-3 lg:sticky lg:top-16">
+            <section className="lg:col-span-7 vsp-card p-5 space-y-4 lg:sticky lg:top-16">
               {/* Thread Header */}
-              <div className="flex items-start justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
-                <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-3.5">
+                <div className="flex min-w-0 items-center gap-3">
                   {activeComment.authorAvatarUrl ? (
                     <img
                       src={activeComment.authorAvatarUrl}
                       alt=""
-                      className="h-9 w-9 shrink-0 rounded-full border border-[var(--border-subtle)] object-cover"
+                      className="h-10 w-10 shrink-0 rounded-full border border-[var(--border-subtle)] object-cover"
                     />
                   ) : (
-                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] font-mono-num text-xs font-semibold text-[var(--text-secondary)]">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] font-mono-num text-sm font-semibold text-[var(--text-secondary)]">
                       {activeComment.authorName.replace(/^[@u/]+/, "").slice(0, 1).toUpperCase() || "V"}
                     </div>
                   )}
                   <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="truncate text-base font-semibold text-[var(--text-primary)]">
                         {activeComment.authorName}
                       </span>
                       <PlatformBadge platformId={activeComment.platform} platform={activePlatformDef} size="xs" />
-                      <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--text-secondary)]">
+                      <span className="rounded bg-[var(--bg-elevated)] px-2 py-0.5 font-mono-num text-xs text-[var(--text-secondary)]">
                         {activeChName}
                       </span>
                       {activeComment.repliedByOwner && (
-                        <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--status-green)]">
+                        <span className="rounded bg-emerald-500/12 px-2 py-0.5 font-mono-num text-xs font-semibold text-[var(--status-green)]">
                           Replied
                         </span>
                       )}
                       {activeComment.isHandled && (
-                        <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-emerald-300">
+                        <span className="rounded bg-emerald-500/10 px-2 py-0.5 font-mono-num text-xs font-semibold text-emerald-300">
                           Handled
                         </span>
                       )}
                       {!activeComment.repliedByOwner && !activeComment.isHandled && activeCommunityReplies.length > 0 && (
-                        <span className="rounded bg-sky-500/12 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-sky-400">
+                        <span className="rounded bg-sky-500/12 px-2 py-0.5 font-mono-num text-xs font-semibold text-sky-400">
                           Community Reply ({activeCommunityReplies.length})
                         </span>
                       )}
                     </div>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[13px] text-[var(--text-muted)]">
                       {activeComment.videoTitle && (
                         <span className="truncate text-[var(--text-secondary)]">
                           On: <strong className="font-medium text-[var(--text-primary)]">{activeComment.videoTitle}</strong>
@@ -741,15 +741,15 @@ export function CommentsView({
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-1">
+                <div className="flex shrink-0 items-center gap-1.5">
                   {statusFilter === "dismissed" ? (
                     <button
                       type="button"
                       disabled={handlingId === activeComment.id}
                       onClick={() => void handleRestore(activeComment)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
                     >
-                      <RotateCcw className="h-3 w-3" />
+                      <RotateCcw className="h-3.5 w-3.5" />
                       Restore
                     </button>
                   ) : (
@@ -761,7 +761,7 @@ export function CommentsView({
                         className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         aria-label={activeComment.isRead ? "Mark unread" : "Mark as seen"}
                       >
-                        <Check className={`h-3.5 w-3.5 ${activeComment.isRead ? "text-[var(--status-green)]" : ""}`} />
+                        <Check className={`h-4 w-4 ${activeComment.isRead ? "text-[var(--status-green)]" : ""}`} />
                       </button>
                       <button
                         type="button"
@@ -770,7 +770,7 @@ export function CommentsView({
                         className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-rose)]"
                         aria-label="Dismiss comment"
                       >
-                        <X className="h-3.5 w-3.5" />
+                        <X className="h-4 w-4" />
                       </button>
                     </>
                   )}
@@ -780,35 +780,35 @@ export function CommentsView({
                       target="_blank"
                       rel="noreferrer"
                       title={`Open on ${activePlatformDef?.name ?? activeComment.platform}`}
-                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--accent-hover)] hover:bg-[var(--bg-hover)]"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--accent-hover)] hover:bg-[var(--bg-hover)]"
                     >
                       Open
-                      <ExternalLink className="h-3 w-3" />
+                      <ExternalLink className="h-3.5 w-3.5" />
                     </a>
                   )}
                 </div>
               </div>
 
               {/* Main Comment Text */}
-              <p className="text-[13px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
+              <p className="text-[15px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
                 {activeComment.text}
               </p>
 
               {/* Quick Reaction Bar */}
               {statusFilter !== "dismissed" && (
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-2">
                   {likeCapable && (
                     <button
                       type="button"
                       disabled={commentReacting}
                       onClick={() => void handleReact(activeComment, "like")}
-                      className={`vsp-press inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-mono-num text-[11px] font-medium transition disabled:opacity-60 ${
+                      className={`vsp-press inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-mono-num text-xs font-medium transition disabled:opacity-60 ${
                         activeComment.likedByOwner
                           ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-hover)]"
                           : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                       }`}
                     >
-                      <ThumbsUp className={`h-3 w-3 ${reactingKey === `${activeComment.id}:like` ? "animate-pulse" : ""}`} />
+                      <ThumbsUp className={`h-3.5 w-3.5 ${reactingKey === `${activeComment.id}:like` ? "animate-pulse" : ""}`} />
                       <span>
                         {reactingKey === `${activeComment.id}:like`
                           ? "Saving..."
@@ -822,13 +822,13 @@ export function CommentsView({
                       type="button"
                       disabled={commentReacting}
                       onClick={() => void handleReact(activeComment, "heart")}
-                      className={`vsp-press inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition disabled:opacity-60 ${
+                      className={`vsp-press inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-60 ${
                         activeComment.heartedByOwner
                           ? "border-rose-500/45 bg-rose-500/12 text-[var(--status-rose)]"
                           : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--status-rose)]"
                       }`}
                     >
-                      <Heart className={`h-3 w-3 ${activeComment.heartedByOwner ? "fill-current" : ""} ${reactingKey === `${activeComment.id}:heart` ? "animate-pulse" : ""}`} />
+                      <Heart className={`h-3.5 w-3.5 ${activeComment.heartedByOwner ? "fill-current" : ""} ${reactingKey === `${activeComment.id}:heart` ? "animate-pulse" : ""}`} />
                       <span>{reactingKey === `${activeComment.id}:heart` ? "Saving..." : activeComment.heartedByOwner ? "Hearted" : "Heart"}</span>
                     </button>
                   )}
@@ -839,13 +839,13 @@ export function CommentsView({
                       disabled={handlingId === activeComment.id}
                       onClick={() => void handleToggleHandled(activeComment)}
                       title={activeComment.isHandled ? "Move back to Needs Reply" : "Mark handled without replying"}
-                      className={`vsp-press inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                      className={`vsp-press inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
                         activeComment.isHandled
                           ? "border-emerald-500/40 bg-emerald-500/12 text-[var(--status-green)]"
                           : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                       }`}
                     >
-                      <CheckCircle2 className="h-3 w-3" />
+                      <CheckCircle2 className="h-3.5 w-3.5" />
                       <span>{activeComment.isHandled ? "Handled" : "Mark Handled"}</span>
                     </button>
                   )}
@@ -859,47 +859,47 @@ export function CommentsView({
                     const repLikeBusy = reactingKey === `${activeComment.id}:${rep.id}:like`;
                     const repHeartBusy = reactingKey === `${activeComment.id}:${rep.id}:heart`;
                     return (
-                      <div key={rep.id} className="space-y-1.5 py-2.5 text-xs">
+                      <div key={rep.id} className="space-y-1.5 py-3 text-sm">
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-2">
                             {rep.authorAvatarUrl ? (
                               <img
                                 src={rep.authorAvatarUrl}
                                 alt=""
-                                className="h-5 w-5 shrink-0 rounded-full border border-[var(--border-subtle)] object-cover"
+                                className="h-6 w-6 shrink-0 rounded-full border border-[var(--border-subtle)] object-cover"
                               />
                             ) : (
-                              <PlatformIcon platformId={activeComment.platform} platform={activePlatformDef} size="xs" />
+                              <PlatformIcon platformId={activeComment.platform} platform={activePlatformDef} size="sm" />
                             )}
                             <span className="truncate font-semibold text-[var(--text-primary)]">{rep.authorName}</span>
                             {rep.isOwnerReply ? (
-                              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono-num text-[9px] font-semibold uppercase tracking-wider text-[var(--status-green)]">
+                              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono-num text-[11px] font-semibold uppercase tracking-wider text-[var(--status-green)]">
                                 You
                               </span>
                             ) : (
-                              <span className="rounded bg-sky-500/12 px-1.5 py-0.5 font-mono-num text-[9px] font-semibold text-sky-400">
+                              <span className="rounded bg-sky-500/12 px-1.5 py-0.5 font-mono-num text-[11px] font-semibold text-sky-400">
                                 Community
                               </span>
                             )}
                             {rep.publishedLabel && (
-                              <span className="font-mono-num text-[10px] text-[var(--text-muted)]">· {rep.publishedLabel}</span>
+                              <span className="font-mono-num text-xs text-[var(--text-muted)]">· {rep.publishedLabel}</span>
                             )}
                           </div>
 
                           {!rep.isOwnerReply && statusFilter !== "dismissed" && (likeCapable || heartCapable || replyCapable) && (
-                            <div className="flex shrink-0 items-center gap-1">
+                            <div className="flex shrink-0 items-center gap-1.5">
                               {likeCapable && (
                                 <button
                                   type="button"
                                   disabled={commentReacting}
                                   onClick={() => void handleReact(activeComment, "like", rep)}
-                                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono-num text-[10px] disabled:opacity-60 ${
+                                  className={`inline-flex items-center gap-1 rounded border px-2 py-1 font-mono-num text-xs disabled:opacity-60 ${
                                     rep.likedByOwner
                                       ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-hover)]"
                                       : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                                   }`}
                                 >
-                                  <ThumbsUp className="h-2.5 w-2.5" />
+                                  <ThumbsUp className="h-3 w-3" />
                                   <span>{repLikeBusy ? "..." : `${rep.likedByOwner ? "Liked" : "Like"}${rep.likeCount > 0 ? ` (${rep.likeCount})` : ""}`}</span>
                                 </button>
                               )}
@@ -908,13 +908,13 @@ export function CommentsView({
                                   type="button"
                                   disabled={commentReacting}
                                   onClick={() => void handleReact(activeComment, "heart", rep)}
-                                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] disabled:opacity-60 ${
+                                  className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs disabled:opacity-60 ${
                                     rep.heartedByOwner
                                       ? "border-rose-500/45 bg-rose-500/12 text-[var(--status-rose)]"
                                       : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--status-rose)]"
                                   }`}
                                 >
-                                  <Heart className={`h-2.5 w-2.5 ${rep.heartedByOwner ? "fill-current" : ""}`} />
+                                  <Heart className={`h-3 w-3 ${rep.heartedByOwner ? "fill-current" : ""}`} />
                                   <span>{repHeartBusy ? "..." : rep.heartedByOwner ? "Hearted" : "Heart"}</span>
                                 </button>
                               )}
@@ -922,16 +922,16 @@ export function CommentsView({
                                 <button
                                   type="button"
                                   onClick={() => focusComposerWithMention(rep.authorHandle || rep.authorName)}
-                                  className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                  className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                                 >
-                                  <Reply className="h-2.5 w-2.5" />
+                                  <Reply className="h-3 w-3" />
                                   Reply
                                 </button>
                               )}
                             </div>
                           )}
                         </div>
-                        <p className="whitespace-pre-wrap pl-7 leading-relaxed text-[var(--text-secondary)]">
+                        <p className="whitespace-pre-wrap pl-8 leading-relaxed text-[var(--text-secondary)]">
                           {rep.text}
                         </p>
                       </div>
@@ -941,13 +941,13 @@ export function CommentsView({
               )}
 
               {activeComment.repliedByOwner && activeComment.ownerReplyText && !ownerReplyAlreadyInList && (
-                <div className="border-t border-[var(--border-subtle)] pt-2.5 flex items-start gap-2 text-xs">
-                  <PlatformIcon platformId={activeComment.platform} platform={activePlatformDef} size="xs" />
+                <div className="border-t border-[var(--border-subtle)] pt-3 flex items-start gap-2.5 text-sm">
+                  <PlatformIcon platformId={activeComment.platform} platform={activePlatformDef} size="sm" />
                   <div className="min-w-0 flex-1">
-                    <div className="font-mono-num text-[10px] font-semibold uppercase tracking-wider text-[var(--status-green)]">
+                    <div className="font-mono-num text-xs font-semibold uppercase tracking-wider text-[var(--status-green)]">
                       Your Reply {activeComment.ownerRepliedAt ? `· ${formatSyncTime(activeComment.ownerRepliedAt)}` : ""}
                     </div>
-                    <p className="mt-0.5 text-[var(--text-secondary)]">{activeComment.ownerReplyText}</p>
+                    <p className="mt-1 text-[var(--text-secondary)]">{activeComment.ownerReplyText}</p>
                   </div>
                 </div>
               )}
@@ -956,7 +956,7 @@ export function CommentsView({
               {replyCapable && statusFilter !== "dismissed" && (
                 <form
                   onSubmit={e => void handlePostReply(e, activeComment)}
-                  className="space-y-2 border-t border-[var(--border-subtle)] pt-3 text-xs"
+                  className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3.5 text-sm"
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <input
@@ -964,15 +964,15 @@ export function CommentsView({
                       value={aiHint}
                       onChange={e => setAiHint(e.target.value)}
                       placeholder="Optional AI draft angle..."
-                      className="vsp-input min-w-[180px] flex-1 rounded-lg px-2.5 py-1 text-[11px]"
+                      className="vsp-input min-w-[200px] flex-1 rounded-lg px-3 py-1.5 text-[13px]"
                     />
                     <button
                       type="button"
                       disabled={isSuggestingActive}
                       onClick={() => void handleSuggestReplies(activeComment)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
                     >
-                      <Sparkles className={`h-3 w-3 text-[var(--accent-primary)] ${isSuggestingActive ? "animate-pulse" : ""}`} />
+                      <Sparkles className={`h-3.5 w-3.5 text-[var(--accent-primary)] ${isSuggestingActive ? "animate-pulse" : ""}`} />
                       <span>
                         {isSuggestingActive
                           ? "Drafting..."
@@ -984,7 +984,7 @@ export function CommentsView({
                   </div>
 
                   {!hasAiKey && (
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                    <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
                       <span>Configure Gemini or OpenRouter in AI Reply Assistant for 1-click drafts.</span>
                       {onOpenAiSettings && (
                         <button
@@ -999,24 +999,24 @@ export function CommentsView({
                   )}
 
                   {aiError && (
-                    <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-[var(--status-rose)]">
+                    <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-[var(--status-rose)]">
                       {aiError}
                     </div>
                   )}
 
                   {activeAiBundle && activeAiBundle.suggestions.length > 0 && (
-                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                       {activeAiBundle.suggestions.map((opt, idx) => (
                         <button
                           key={`${opt.label}-${idx}`}
                           type="button"
                           onClick={() => setReplyDraft(opt.text)}
-                          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 text-left transition hover:border-[var(--accent-primary)] hover:bg-[var(--bg-hover)]"
+                          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2.5 text-left transition hover:border-[var(--accent-primary)] hover:bg-[var(--bg-hover)]"
                         >
-                          <div className="mb-1 inline-block rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-hover)]">
+                          <div className="mb-1 inline-block rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--accent-hover)]">
                             {opt.label}
                           </div>
-                          <p className="line-clamp-3 text-[11px] leading-snug text-[var(--text-secondary)]">
+                          <p className="line-clamp-3 text-xs leading-snug text-[var(--text-secondary)]">
                             {opt.text}
                           </p>
                         </button>
@@ -1031,14 +1031,14 @@ export function CommentsView({
                     placeholder={`Reply as ${activeChName}...`}
                     value={replyDraft}
                     onChange={e => setReplyDraft(e.target.value)}
-                    className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                    className="vsp-input w-full rounded-lg px-3 py-2 text-sm"
                   />
                   <div className="flex items-center justify-end gap-2">
                     {replyDraft.trim() && (
                       <button
                         type="button"
                         onClick={() => setReplyDraft("")}
-                        className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                        className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs hover:bg-[var(--bg-hover)]"
                       >
                         Clear
                       </button>
@@ -1046,9 +1046,9 @@ export function CommentsView({
                     <button
                       type="submit"
                       disabled={sendingReply || !replyDraft.trim()}
-                      className="vsp-press inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                      className="vsp-press inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
                     >
-                      <Send className="h-3 w-3" />
+                      <Send className="h-3.5 w-3.5" />
                       {sendingReply ? "Posting..." : "Post Reply"}
                     </button>
                   </div>

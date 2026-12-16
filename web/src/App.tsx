@@ -468,7 +468,7 @@ export function App() {
       {/* Desktop Sidebar */}
       <aside
         className={`vsp-transition hidden shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] md:flex ${
-          sidebarCollapsed ? "w-[68px]" : "w-[208px]"
+          sidebarCollapsed ? "w-[68px]" : "w-[228px]"
         }`}
       >
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3.5 py-3">
@@ -497,21 +497,21 @@ export function App() {
               setNewPostDate(undefined);
               setNewPostOpen(true);
             }}
-            className="vsp-transition inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[var(--accent-hover)]"
+            className="vsp-transition inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-2 text-[13px] font-semibold text-white shadow-sm hover:bg-[var(--accent-hover)]"
             title="Schedule Post"
           >
-            <Plus className="h-3.5 w-3.5 shrink-0" />
+            <Plus className="h-4 w-4 shrink-0" />
             {!sidebarCollapsed && <span>New Post</span>}
           </button>
         </div>
 
-        <nav className="flex-1 space-y-3 overflow-y-auto px-2 py-1">
+        <nav className="flex-1 space-y-3.5 overflow-y-auto px-2.5 py-1">
           {NAV_SECTIONS.map(section => {
             const sectionItems = NAV_ITEMS.filter(i => i.section === section);
             return (
-              <div key={section} className="space-y-0.5">
+              <div key={section} className="space-y-1">
                 {!sidebarCollapsed && (
-                  <div className="px-2.5 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  <div className="px-2.5 pb-0.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                     {section}
                   </div>
                 )}
@@ -532,7 +532,7 @@ export function App() {
                       type="button"
                       onClick={() => navigateView(item.id)}
                       title={item.label}
-                      className={`vsp-transition relative flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium ${
+                      className={`vsp-transition relative flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-[13.5px] font-medium ${
                         sidebarCollapsed ? "justify-center px-0" : ""
                       } ${
                         active
@@ -543,11 +543,11 @@ export function App() {
                       {active && !sidebarCollapsed && (
                         <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-[var(--accent-primary)]" />
                       )}
-                      <Icon className="h-3.5 w-3.5 shrink-0" />
+                      <Icon className="h-4 w-4 shrink-0" />
                       {!sidebarCollapsed && <span className="truncate flex-1 text-left">{item.label}</span>}
                       {!sidebarCollapsed && badgeCount > 0 && (
                         <span
-                          className={`rounded-full px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${
+                          className={`rounded-full px-1.5 py-0.5 font-mono-num text-[11px] font-semibold ${
                             item.id === "comments"
                               ? "bg-[var(--accent-soft)] text-[var(--accent-hover)]"
                               : "bg-rose-500/20 text-rose-400"
@@ -568,19 +568,19 @@ export function App() {
           <button
             type="button"
             onClick={toggleTheme}
-            className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             aria-label="Toggle theme"
           >
             {!sidebarCollapsed && <span>{theme === "dark" ? "Obsidian" : "Light Surface"}</span>}
-            {theme === "dark" ? <Moon className="h-3.5 w-3.5 shrink-0" /> : <Sun className="h-3.5 w-3.5 shrink-0" />}
+            {theme === "dark" ? <Moon className="h-4 w-4 shrink-0" /> : <Sun className="h-4 w-4 shrink-0" />}
           </button>
           {!sidebarCollapsed && (
-            <div className="flex items-center justify-between px-1 text-[10px] text-[var(--text-muted)]">
+            <div className="flex items-center justify-between px-1 text-[11px] text-[var(--text-muted)]">
               <span className="inline-flex items-center gap-1.5">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                 {data?.mode === "docker" ? "Docker Node" : "Local Node"}
               </span>
-              <span className="font-mono-num">v{data?.version ?? "1.9.3"}</span>
+              <span className="font-mono-num">v{data?.version ?? "1.9.4"}</span>
             </div>
           )}
         </div>
@@ -589,7 +589,7 @@ export function App() {
       {/* Mobile Drawer */}
       {mobileNavOpen && (
         <div className="fixed inset-0 z-50 flex md:hidden bg-black/65" onClick={() => setMobileNavOpen(false)}>
-          <div className="flex w-68 flex-col bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] p-4" onClick={e => e.stopPropagation()}>
+          <div className="flex w-72 flex-col bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] p-4" onClick={e => e.stopPropagation()}>
             <div className="flex items-center justify-between pb-4 border-b border-[var(--border-subtle)]">
               <VesperaLogo size={28} />
               <button type="button" onClick={() => setMobileNavOpen(false)} aria-label="Close navigation">
@@ -649,8 +649,8 @@ export function App() {
               <Menu className="h-4 w-4" />
             </button>
             <div className="min-w-0">
-              <h1 className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">{navMeta.label}</h1>
-              <p className="font-mono-num text-[10px] text-[var(--text-muted)]">
+              <h1 className="text-lg font-semibold tracking-tight text-[var(--text-primary)]">{navMeta.label}</h1>
+              <p className="font-mono-num text-xs text-[var(--text-muted)]">
                 {data
                   ? (() => {
                       let qCount = 0;
@@ -671,13 +671,13 @@ export function App() {
           <button
             type="button"
             onClick={() => setCmdOpen(true)}
-            className="hidden lg:flex w-full max-w-sm items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-secondary)]"
+            className="hidden lg:flex w-full max-w-md items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2 text-[13px] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-secondary)]"
           >
             <span className="inline-flex items-center gap-2">
-              <Search className="h-3.5 w-3.5" />
+              <Search className="h-4 w-4" />
               Search pages, channels, jobs...
             </span>
-            <kbd className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono-num text-[10px] border border-[var(--border-subtle)]">
+            <kbd className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] font-medium border border-[var(--border-subtle)]">
               ⌘K
             </kbd>
           </button>
@@ -689,14 +689,14 @@ export function App() {
               aria-label="Search workspace"
               className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 text-[var(--text-secondary)] hover:text-[var(--text-primary)] lg:hidden"
             >
-              <Search className="h-3.5 w-3.5" />
+              <Search className="h-4 w-4" />
             </button>
             {data && (
               <select
                 aria-label="Active workspace scope"
                 value={activeChannelId}
                 onChange={e => selectWorkspace(e.target.value)}
-                className="vsp-input hidden sm:block rounded-xl px-3 py-1.5 text-xs font-medium"
+                className="vsp-input hidden sm:block rounded-xl px-3 py-2 text-[13px] font-medium"
               >
                 <option value="all">All Workspaces</option>
                 {data.channels.map(ch => (
@@ -712,13 +712,13 @@ export function App() {
                 disabled={schedulerBusy}
                 onClick={() => void handleToggleAutoPost()}
                 title={data.scheduler.enabled ? "Auto-Post is active (click to pause)" : "Auto-Post is paused (click to enable)"}
-                className={`vsp-transition hidden md:inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold disabled:opacity-60 ${
+                className={`vsp-transition hidden md:inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-[13px] font-semibold disabled:opacity-60 ${
                   data.scheduler.enabled
                     ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-400 hover:bg-emerald-500/20"
                     : "border-amber-500/35 bg-amber-500/12 text-amber-300 hover:bg-amber-500/20"
                 }`}
               >
-                {data.scheduler.enabled ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+                {data.scheduler.enabled ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
                 <span>{data.scheduler.enabled ? "Auto-Post: ON" : "Auto-Post: Paused"}</span>
               </button>
             )}
@@ -728,7 +728,7 @@ export function App() {
               aria-label="Toggle theme"
               className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 text-[var(--text-secondary)] hover:text-[var(--text-primary)] md:hidden"
             >
-              {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+              {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
             {data && (
               <NotificationCenter
@@ -751,16 +751,16 @@ export function App() {
               onClick={() => void loadData(true)}
               disabled={refreshing}
               aria-label="Refresh workspace"
-              className={`vsp-transition inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium disabled:opacity-70 ${
+              className={`vsp-transition inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-[13px] font-medium disabled:opacity-70 ${
                 justSynced
                   ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-400"
                   : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
               {justSynced && !refreshing ? (
-                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                <Check className="h-4 w-4 text-emerald-400" />
               ) : (
-                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin text-[var(--accent-primary)]" : ""}`} />
+                <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin text-[var(--accent-primary)]" : ""}`} />
               )}
               <span className="hidden sm:inline">
                 {refreshing ? "Refreshing..." : justSynced ? "Synced" : "Refresh"}
@@ -769,16 +769,15 @@ export function App() {
           </div>
         </header>
 
-        <main className="flex-1 p-3.5 md:p-5">
-          <div className="mx-auto w-full max-w-[1340px]">
+        <main className="flex-1 w-full p-4 md:p-6">
           {error && (
-            <div className="mb-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
+            <div className="mb-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-[13px] text-rose-300">
               {error}
             </div>
           )}
 
           {data && !data.scheduler?.enabled && overdueQueuedCount > 0 && (
-            <div className="mb-3 vsp-card flex flex-wrap items-center justify-between gap-2.5 border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs">
+            <div className="mb-3 vsp-card flex flex-wrap items-center justify-between gap-2.5 border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-[13px]">
               <div className="flex items-center gap-2 text-amber-200">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
                 <span>
@@ -790,7 +789,7 @@ export function App() {
                 type="button"
                 disabled={schedulerBusy}
                 onClick={() => void handleToggleAutoPost()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
               >
                 <Play className="h-3.5 w-3.5" />
                 Enable Auto-Post
@@ -799,7 +798,7 @@ export function App() {
           )}
 
           {data && (attentionGroups.length > 0 || brokenConnections.length > 0) && (
-            <div className="mb-3 vsp-card flex flex-wrap items-center justify-between gap-2.5 border border-rose-500/35 bg-rose-500/8 px-3.5 py-2.5 text-xs">
+            <div className="mb-3 vsp-card flex flex-wrap items-center justify-between gap-2.5 border border-rose-500/35 bg-rose-500/8 px-4 py-3 text-[13px]">
               <div className="flex items-center gap-2 text-rose-200">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
                 <span>
@@ -956,7 +955,6 @@ export function App() {
           ) : (
             <ApiMcpView data={data} onNotify={pushToast} onRefresh={() => loadData(false)} />
           )}
-          </div>
         </main>
       </div>
 

@@ -160,24 +160,24 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
         id={`cal-day-${date}`}
         className={`vsp-card overflow-hidden ${isToday ? "border-[var(--accent-primary)]/60" : ""}`}
       >
-        <div className="flex items-center justify-between gap-2 bg-[var(--bg-elevated)]/70 px-3 py-1.5 border-b border-[var(--border-subtle)]">
-          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+        <div className="flex items-center justify-between gap-2 bg-[var(--bg-elevated)]/70 px-4 py-2.5 border-b border-[var(--border-subtle)]">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
             <span
-              className={`rounded px-1.5 py-0.5 font-mono-num text-[10px] font-semibold uppercase ${
+              className={`rounded px-2 py-0.5 font-mono-num text-xs font-bold uppercase ${
                 isToday ? "bg-[var(--accent-primary)] text-white" : "bg-[var(--accent-soft)] text-[var(--accent-hover)]"
               }`}
             >
               {dow}
             </span>
-            <h3 className="text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+            <h3 className="text-sm font-semibold text-[var(--text-primary)] tabular-nums">
               {label}{isToday ? " · Today" : ""}
             </h3>
-            <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+            <span className="font-mono-num text-xs text-[var(--text-muted)]">
               {dayVideos.length === 0 ? "Empty" : `${dayVideos.length} vid`}
             </span>
             {dayHasSyncedMetrics && (
-              <span className="inline-flex items-center gap-1 rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-emerald-300">
-                <Eye className="h-2.5 w-2.5" />
+              <span className="inline-flex items-center gap-1 rounded bg-emerald-500/12 px-2 py-0.5 font-mono-num text-xs font-semibold text-emerald-300">
+                <Eye className="h-3.5 w-3.5" />
                 {dayTotalViews.toLocaleString()} views
               </span>
             )}
@@ -185,9 +185,9 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
           <button
             type="button"
             onClick={() => onOpenNewPost(date)}
-            className="vsp-press inline-flex items-center gap-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            className="vsp-press inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
           >
-            <Plus className="h-2.5 w-2.5" />
+            <Plus className="h-3.5 w-3.5" />
             Add
           </button>
         </div>
@@ -209,10 +209,10 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                 <div
                   key={group.key}
                   onClick={() => onSelectJob(group.primaryJob)}
-                  className="vsp-transition flex cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 hover:bg-[var(--bg-hover)]"
+                  className="vsp-transition flex cursor-pointer items-center justify-between gap-3 px-4 py-2.5 hover:bg-[var(--bg-hover)]"
                 >
-                  <div className="flex min-w-0 flex-1 items-center gap-2">
-                    <div className="flex h-8 w-5 shrink-0 items-center justify-center overflow-hidden rounded border border-[var(--border-subtle)] bg-black/50">
+                  <div className="flex min-w-0 flex-1 items-center gap-3">
+                    <div className="flex h-12 w-8 shrink-0 items-center justify-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-black/50">
                       {group.primaryJob.coverPath ? (
                         <img
                           src={`/api/media/thumb/${group.primaryJob.id}`}
@@ -220,15 +220,15 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                           className="h-full w-full object-cover"
                         />
                       ) : (
-                        <Film className="h-3 w-3 text-[var(--text-muted)]" />
+                        <Film className="h-4 w-4 text-[var(--text-muted)]" />
                       )}
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className="truncate text-xs font-medium text-[var(--text-primary)]">
+                      <div className="truncate text-sm font-semibold text-[var(--text-primary)]">
                         {group.title}
                       </div>
-                      <div className="flex items-center gap-1 font-mono-num text-[10px] text-[var(--text-muted)] truncate">
-                        <span className="font-sans font-semibold text-[var(--accent-hover)]">
+                      <div className="mt-0.5 flex items-center gap-1.5 font-mono-num text-xs text-[var(--text-muted)] truncate">
+                        <span className="font-semibold text-[var(--accent-hover)]">
                           {channelNameById.get(group.channelId) ?? group.channelId}
                         </span>
                         {group.episode && <span>· {group.episode}</span>}
@@ -238,15 +238,15 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                   </div>
 
                   <div
-                    className="flex shrink-0 items-center gap-1.5"
+                    className="flex shrink-0 items-center gap-2"
                     onClick={e => e.stopPropagation()}
                   >
                     {perf && (perf.views > 0 || group.status === "published") && (
                       <div
                         title={perfTitle}
-                        className="flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono-num text-[10px]"
+                        className="flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono-num text-xs"
                       >
-                        <Eye className="h-2.5 w-2.5 text-emerald-400" />
+                        <Eye className="h-3.5 w-3.5 text-emerald-400" />
                         <span className="font-semibold text-emerald-300">
                           {formatCompactMetric(perf.views)}
                         </span>
@@ -256,7 +256,7 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                       </div>
                     )}
 
-                    <div className="flex items-center gap-0.5">
+                    <div className="flex items-center gap-1">
                       {visiblePlatforms.map(job => {
                         const pDef = platformById.get(job.platform);
                         return (
@@ -267,9 +267,9 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                             title={`${pDef?.name ?? job.platform} (${job.handle}) · ${job.status.replace(/_/g, " ")}`}
                             className="relative rounded p-0.5 hover:bg-[var(--bg-elevated)]"
                           >
-                            <PlatformIcon platformId={job.platform} platform={pDef} size="xs" />
+                            <PlatformIcon platformId={job.platform} platform={pDef} size="sm" />
                             <span
-                              className={`absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full ring-1 ring-[var(--bg-surface)] ${statusDotClass(job.status)}`}
+                              className={`absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-1 ring-[var(--bg-surface)] ${statusDotClass(job.status)}`}
                             />
                           </button>
                         );
@@ -279,7 +279,7 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                     <button
                       type="button"
                       onClick={() => onSelectJob(group.primaryJob)}
-                      className={`rounded-full border px-1.5 py-0.5 text-[9px] font-semibold uppercase ${statusColorClasses(group.status)}`}
+                      className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold uppercase ${statusColorClasses(group.status)}`}
                     >
                       {group.isOverdue
                         ? "Overdue"
@@ -298,15 +298,15 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
   }
 
   return (
-    <div className="space-y-2.5">
+    <div className="space-y-3.5">
       {/* Slim Toolbar */}
-      <div className="vsp-card flex flex-wrap items-center justify-between gap-2 p-2.5">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <div className="flex flex-wrap items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[11px]">
+      <div className="vsp-card flex flex-wrap items-center justify-between gap-2.5 p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[13px]">
             <button
               type="button"
               onClick={() => onSelectChannel("all")}
-              className={`rounded-md px-2.5 py-1 font-medium ${
+              className={`rounded-md px-3 py-1.5 font-medium ${
                 activeChannelId === "all"
                   ? "bg-[var(--accent-primary)] text-white font-semibold"
                   : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -319,7 +319,7 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                 key={ch.id}
                 type="button"
                 onClick={() => onSelectChannel(ch.id)}
-                className={`rounded-md px-2.5 py-1 font-medium ${
+                className={`rounded-md px-3 py-1.5 font-medium ${
                   activeChannelId === ch.id
                     ? "bg-[var(--accent-primary)] text-white font-semibold"
                     : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -334,7 +334,7 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
             aria-label="Filter by platform"
             value={platformFilter}
             onChange={e => setPlatformFilter(e.target.value)}
-            className="vsp-input rounded-lg px-2.5 py-1 text-[11px]"
+            className="vsp-input rounded-lg px-3 py-1.5 text-[13px]"
           >
             <option value="all">All Platforms</option>
             {data.platforms
@@ -350,7 +350,7 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
             <button
               type="button"
               onClick={() => setShowCancelled(v => !v)}
-              className={`rounded-lg border px-2 py-1 text-[11px] font-medium ${
+              className={`rounded-lg border px-3 py-1.5 text-[13px] font-medium ${
                 showCancelled
                   ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-hover)]"
                   : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
@@ -361,26 +361,26 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[13px]">
             <button
               type="button"
               onClick={() => (viewMode === "agenda" ? setWeekOffset(w => w - 1) : setMonthOffset(m => m - 1))}
               aria-label={viewMode === "agenda" ? "Previous week" : "Previous month"}
-              className="rounded-md p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              className="rounded-md p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
-              <ChevronLeft className="h-3.5 w-3.5" />
+              <ChevronLeft className="h-4 w-4" />
             </button>
-            <span className="whitespace-nowrap px-2 font-mono-num text-[11px] text-[var(--text-secondary)]">
+            <span className="whitespace-nowrap px-3 font-mono-num text-[13px] font-medium text-[var(--text-secondary)]">
               {viewMode === "agenda" ? formatWeekRangeLabel(weekStart, weekEnd) : monthMeta.title}
             </span>
             <button
               type="button"
               onClick={() => (viewMode === "agenda" ? setWeekOffset(w => w + 1) : setMonthOffset(m => m + 1))}
               aria-label={viewMode === "agenda" ? "Next week" : "Next month"}
-              className="rounded-md p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              className="rounded-md p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
-              <ChevronRight className="h-3.5 w-3.5" />
+              <ChevronRight className="h-4 w-4" />
             </button>
           </div>
 
@@ -391,17 +391,17 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                 setWeekOffset(0);
                 setMonthOffset(0);
               }}
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-hover)] hover:bg-[var(--bg-hover)]"
+              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[13px] font-medium text-[var(--accent-hover)] hover:bg-[var(--bg-hover)]"
             >
               Today
             </button>
           )}
 
-          <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[11px]">
+          <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[13px]">
             <button
               type="button"
               onClick={() => setViewMode("agenda")}
-              className={`rounded-md px-2.5 py-1 font-medium ${
+              className={`rounded-md px-3 py-1.5 font-medium ${
                 viewMode === "agenda" ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold" : "text-[var(--text-muted)]"
               }`}
             >
@@ -410,7 +410,7 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
             <button
               type="button"
               onClick={() => setViewMode("month")}
-              className={`rounded-md px-2.5 py-1 font-medium ${
+              className={`rounded-md px-3 py-1.5 font-medium ${
                 viewMode === "month" ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold" : "text-[var(--text-muted)]"
               }`}
             >
@@ -421,35 +421,35 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
       </div>
 
       {viewMode === "agenda" ? (
-        <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2 items-start">
-          <div className="flex flex-col gap-2 min-w-0">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-start">
+          <div className="flex flex-col gap-3 min-w-0">
             {weekDates.slice(0, 4).map(date => renderDayCard(date))}
           </div>
-          <div className="flex flex-col gap-2 min-w-0">
+          <div className="flex flex-col gap-3 min-w-0">
             {weekDates.slice(4, 7).map(date => renderDayCard(date))}
           </div>
         </div>
       ) : (
-        <div className="vsp-card p-3">
-          <div className="mb-2 flex items-center justify-between gap-2 text-xs font-semibold text-[var(--text-secondary)]">
+        <div className="vsp-card p-4">
+          <div className="mb-3 flex items-center justify-between gap-2 text-sm font-semibold text-[var(--text-secondary)]">
             <div className="flex items-center gap-2">
-              <CalendarDays className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              <CalendarDays className="h-4 w-4 text-[var(--accent-primary)]" />
               <span>{monthMeta.title}</span>
             </div>
-            <span className="font-mono-num text-[10px] font-normal text-[var(--text-muted)]">
+            <span className="font-mono-num text-xs font-normal text-[var(--text-muted)]">
               Grouped by video · views shown on published days
             </span>
           </div>
 
-          <div className="mb-1.5 hidden lg:grid grid-cols-7 gap-1.5 px-1 text-center font-mono-num text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+          <div className="mb-2 hidden lg:grid grid-cols-7 gap-2 px-1 text-center font-mono-num text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
             {WEEKDAY_HEADERS.map(d => (
               <div key={d}>{d}</div>
             ))}
           </div>
 
-          <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 lg:grid-cols-7">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
             {Array.from({ length: monthMeta.leadingBlanks }).map((_, i) => (
-              <div key={`blank-${i}`} className="hidden lg:block min-h-[84px] rounded-lg border border-dashed border-[var(--border-subtle)]/40 bg-[var(--bg-elevated)]/20" />
+              <div key={`blank-${i}`} className="hidden lg:block min-h-[120px] rounded-lg border border-dashed border-[var(--border-subtle)]/40 bg-[var(--bg-elevated)]/20" />
             ))}
             {monthMeta.dates.map(date => {
               const eps = episodesByDate.get(date) ?? [];
@@ -464,18 +464,18 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
               return (
                 <div
                   key={date}
-                  className={`vsp-subcard min-h-[84px] p-1.5 ${
+                  className={`vsp-subcard min-h-[120px] p-2.5 ${
                     isToday ? "border-[var(--accent-primary)] bg-[var(--accent-soft)]/35" : ""
                   }`}
                 >
-                  <div className="mb-1 flex items-center justify-between gap-1">
-                    <span className={`font-mono-num text-[11px] font-semibold ${isToday ? "text-[var(--accent-hover)]" : ""}`}>
+                  <div className="mb-1.5 flex items-center justify-between gap-1">
+                    <span className={`font-mono-num text-xs font-semibold ${isToday ? "text-[var(--accent-hover)]" : ""}`}>
                       {Number(date.slice(8))}
                       {isToday ? " · Today" : ""}
                     </span>
                     <div className="flex items-center gap-1">
                       {dayViews > 0 && (
-                        <span className="rounded bg-emerald-500/12 px-1 font-mono-num text-[9px] font-semibold text-emerald-300">
+                        <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono-num text-[11px] font-semibold text-emerald-300">
                           {formatCompactMetric(dayViews)}
                         </span>
                       )}
@@ -483,13 +483,13 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                         type="button"
                         onClick={() => onOpenNewPost(date)}
                         aria-label={`Schedule post on ${date}`}
-                        className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
-                        <Plus className="h-2.5 w-2.5" />
+                        <Plus className="h-3 w-3" />
                       </button>
                     </div>
                   </div>
-                  <div className="space-y-0.5">
+                  <div className="space-y-1">
                     {eps.slice(0, 3).map(grp => {
                       const perf = perfByKey.get(grp.key);
                       const visiblePlats = showCancelled ? grp.jobs : grp.activeJobs;
@@ -499,18 +499,18 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                           type="button"
                           onClick={() => onSelectJob(grp.primaryJob)}
                           title={`${grp.title}${perf ? ` · ${perf.views.toLocaleString()} views` : ""}`}
-                          className="flex w-full items-center justify-between gap-1 rounded px-1 py-0.5 text-left text-[10px] hover:bg-[var(--bg-hover)]"
+                          className="flex w-full items-center justify-between gap-1.5 rounded px-1.5 py-1 text-left text-xs hover:bg-[var(--bg-hover)]"
                         >
-                          <div className="flex min-w-0 items-center gap-1">
+                          <div className="flex min-w-0 items-center gap-1.5">
                             <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDotClass(grp.status)}`} />
                             <span className="truncate text-[var(--text-primary)]">{grp.title || grp.episode}</span>
                           </div>
                           {perf && perf.views > 0 ? (
-                            <span className="shrink-0 font-mono-num text-[9px] text-emerald-300">
+                            <span className="shrink-0 font-mono-num text-[11px] font-medium text-emerald-300">
                               {formatCompactMetric(perf.views)}
                             </span>
                           ) : (
-                            <span className="shrink-0 font-mono-num text-[9px] text-[var(--text-muted)]">
+                            <span className="shrink-0 font-mono-num text-[11px] text-[var(--text-muted)]">
                               {visiblePlats.length}p
                             </span>
                           )}
@@ -518,7 +518,7 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                       );
                     })}
                     {eps.length > 3 && (
-                      <div className="px-1 text-[9px] text-[var(--text-muted)]">+{eps.length - 3} more</div>
+                      <div className="px-1.5 text-[11px] text-[var(--text-muted)]">+{eps.length - 3} more</div>
                     )}
                   </div>
                 </div>

@@ -437,9 +437,9 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
       {sectionTab === "overview" && (
         <div className="space-y-3.5">
           {/* Top 4 Scannable KPI Cards */}
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <div className="vsp-card rounded-xl px-4 py-3.5">
-              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+          <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
+            <div className="vsp-card rounded-xl px-4 py-4">
+              <div className="text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
                 Views ({range.toUpperCase()})
               </div>
               <div className={`mt-1 text-2xl font-semibold tabular-nums ${timeSeries.viewsGained > 0 ? "text-[var(--status-green)]" : ""}`}>
@@ -447,26 +447,26 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                   ? `${report.summary.totalViews.toLocaleString()} views`
                   : `+${timeSeries.viewsGained.toLocaleString()} views`}
               </div>
-              <div className="mt-0.5 font-mono-num text-[11px] text-[var(--text-muted)]">
+              <div className="mt-1 font-mono-num text-xs text-[var(--text-muted)]">
                 {report.summary.totalViews.toLocaleString()} lifetime views
               </div>
             </div>
 
-            <div className="vsp-card rounded-xl px-4 py-3.5">
-              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+            <div className="vsp-card rounded-xl px-4 py-4">
+              <div className="text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
                 Views Pace
               </div>
               <div className="mt-1 text-2xl font-semibold tabular-nums text-[var(--accent-primary)]">
                 {timeSeries.viewsPerDay.toLocaleString()}
-                <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">/ day</span>
+                <span className="ml-1 text-sm font-normal text-[var(--text-muted)]">/ day</span>
               </div>
-              <div className="mt-0.5 font-mono-num text-[11px] text-[var(--text-muted)]">
+              <div className="mt-1 font-mono-num text-xs text-[var(--text-muted)]">
                 ~{timeSeries.viewsPerWeek.toLocaleString()} / week
               </div>
             </div>
 
-            <div className="vsp-card rounded-xl px-4 py-3.5">
-              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+            <div className="vsp-card rounded-xl px-4 py-4">
+              <div className="text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
                 Followers
               </div>
               <div className="mt-1 flex items-baseline gap-2">
@@ -474,24 +474,24 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                   {report.summary.totalFollowers.toLocaleString()}
                 </span>
                 {timeSeries.followersGained !== 0 && (
-                  <span className={`font-mono-num text-xs font-semibold ${timeSeries.followersGained > 0 ? "text-[var(--status-green)]" : "text-[var(--status-rose)]"}`}>
+                  <span className={`font-mono-num text-sm font-semibold ${timeSeries.followersGained > 0 ? "text-[var(--status-green)]" : "text-[var(--status-rose)]"}`}>
                     {timeSeries.followersGained > 0 ? `+${timeSeries.followersGained}` : timeSeries.followersGained}
                   </span>
                 )}
               </div>
-              <div className="mt-0.5 font-mono-num text-[11px] text-[var(--text-muted)]">
+              <div className="mt-1 font-mono-num text-xs text-[var(--text-muted)]">
                 {queueRollup.activePlatforms} active connections
               </div>
             </div>
 
-            <div className="vsp-card rounded-xl px-4 py-3.5">
-              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+            <div className="vsp-card rounded-xl px-4 py-4">
+              <div className="text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
                 Engagement
               </div>
               <div className="mt-1 text-2xl font-semibold tabular-nums text-[var(--status-green)]">
                 {report.summary.avgEngagementRate}%
               </div>
-              <div className="mt-0.5 truncate font-mono-num text-[11px] text-[var(--text-muted)]">
+              <div className="mt-1 truncate font-mono-num text-xs text-[var(--text-muted)]">
                 {(report.retentionSummary?.avgViewedVsSwipedPct ?? report.retentionSummary?.channelStayedToWatchPct) !== undefined
                   ? `${report.retentionSummary?.avgViewedVsSwipedPct ?? report.retentionSummary?.channelStayedToWatchPct}% stayed${report.retentionSummary?.avgRetentionPct !== undefined ? ` · ${report.retentionSummary.avgRetentionPct}% avg viewed` : ""} · ${(report.summary.totalLikes ?? 0).toLocaleString()} likes`
                   : report.summary.topPlatform
@@ -603,7 +603,7 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                             return (
                               <g key={frac}>
                                 <line x1={padL} y1={yy} x2={w - padR} y2={yy} stroke="currentColor" strokeOpacity="0.09" strokeDasharray={frac > 0 ? "3 3" : undefined} />
-                                <text x={padL - 8} y={yy + 3} textAnchor="end" fill="currentColor" fillOpacity="0.45" fontSize="10" fontFamily="JetBrains Mono, monospace">
+                                <text x={padL - 8} y={yy + 3} textAnchor="end" fill="currentColor" fillOpacity="0.45" fontSize="11" fontFamily="Inter, system-ui, sans-serif">
                                   {lbl}
                                 </text>
                               </g>
@@ -637,7 +637,7 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                                   <title>{`${b.label}: +${b.viewsGained.toLocaleString()} views (${b.totalViews.toLocaleString()} total)`}</title>
                                 </rect>
                                 {showLabel && (
-                                  <text x={cx} y={h - 4} textAnchor="middle" fill="currentColor" fillOpacity={isHot ? 0.85 : 0.45} fontSize="10" fontFamily="JetBrains Mono, monospace">
+                                  <text x={cx} y={h - 4} textAnchor="middle" fill="currentColor" fillOpacity={isHot ? 0.85 : 0.45} fontSize="11" fontFamily="Inter, system-ui, sans-serif">
                                     {b.label}
                                   </text>
                                 )}
@@ -672,7 +672,7 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                           return (
                             <g key={frac}>
                               <line x1={padL} y1={yy} x2={w - padR} y2={yy} stroke="currentColor" strokeOpacity="0.09" strokeDasharray={frac > 0 ? "3 3" : undefined} />
-                              <text x={padL - 8} y={yy + 3} textAnchor="end" fill="currentColor" fillOpacity="0.45" fontSize="10" fontFamily="JetBrains Mono, monospace">
+                              <text x={padL - 8} y={yy + 3} textAnchor="end" fill="currentColor" fillOpacity="0.45" fontSize="11" fontFamily="Inter, system-ui, sans-serif">
                                 {lbl}
                               </text>
                             </g>
@@ -785,23 +785,23 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
 
           {/* Row 2b: YouTube Partner Program (YPP) Monetization Tracker */}
           {visibleMonetization.length > 0 && (
-            <section className="vsp-card space-y-3 rounded-xl p-4">
+            <section className="vsp-card space-y-3.5 rounded-xl p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                  <h3 className="flex items-center gap-2 text-base font-semibold text-[var(--text-primary)]">
                     <Award className="h-4 w-4 text-amber-400" />
                     YouTube Monetization (YPP)
                   </h3>
-                  <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                  <p className="mt-0.5 text-[13px] text-[var(--text-muted)]">
                     Track Tier 1 (500 subs + 3K watch hrs or 3M Shorts) and Full Ad Revenue (1,000 subs + 4K watch hrs or 10M Shorts)
                   </p>
                 </div>
-                <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                <span className="font-mono-num text-xs font-medium text-[var(--text-muted)]">
                   {visibleMonetization.filter(m => m.tier2Eligible).length}/{visibleMonetization.length} YPP ready
                 </span>
               </div>
 
-              <div className={`grid grid-cols-1 gap-3 ${visibleMonetization.length > 1 ? "lg:grid-cols-3" : ""}`}>
+              <div className={`grid grid-cols-1 gap-3.5 ${visibleMonetization.length > 1 ? "lg:grid-cols-3" : ""}`}>
                 {visibleMonetization.map(m => {
                   const statusLabel = m.tier2Eligible
                     ? "Full YPP Ready"
@@ -815,24 +815,24 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                       : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]";
 
                   return (
-                    <div key={m.channelId} className="vsp-subcard space-y-3 rounded-xl p-3.5 text-xs">
+                    <div key={m.channelId} className="vsp-subcard space-y-3.5 rounded-xl p-4 text-[13px]">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
-                          <div className="truncate font-semibold text-[var(--text-primary)]">{m.channelName}</div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono-num text-[10px] text-[var(--text-muted)]">
+                          <div className="truncate text-sm font-semibold text-[var(--text-primary)]">{m.channelName}</div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono-num text-xs text-[var(--text-muted)]">
                             <span>{m.handle}</span>
                             <span>·</span>
                             <span>{m.dataSource === "youtube_studio_earn" ? "Studio Earn" : "Synced Estimate"}</span>
                           </div>
                         </div>
-                        <span className={`shrink-0 rounded-full border px-2 py-0.5 font-mono-num text-[10px] font-semibold ${statusCls}`}>
+                        <span className={`shrink-0 rounded-full border px-2.5 py-0.5 font-mono-num text-[11px] font-semibold ${statusCls}`}>
                           {statusLabel}
                         </span>
                       </div>
 
                       {/* Subscribers Bar (1,000 target with 500 Tier 1 tick) */}
-                      <div className="space-y-1">
-                        <div className="flex items-baseline justify-between gap-2 font-mono-num text-[11px]">
+                      <div className="space-y-1.5">
+                        <div className="flex items-baseline justify-between gap-2 font-mono-num text-[13px]">
                           <span className="text-[var(--text-secondary)]">Subscribers</span>
                           <span>
                             <strong className="text-[var(--text-primary)]">{m.subscribers.toLocaleString()}</strong>
@@ -849,7 +849,7 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                             className="absolute top-0 bottom-0 left-1/2 w-px bg-white/35"
                           />
                         </div>
-                        <div className="flex items-center justify-between font-mono-num text-[10px] text-[var(--text-muted)]">
+                        <div className="flex items-center justify-between font-mono-num text-xs text-[var(--text-muted)]">
                           <span>{m.subsRemainingForFull.toLocaleString()} to go</span>
                           <span>
                             {m.estDaysTo1000Subs !== undefined
@@ -862,8 +862,8 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                       </div>
 
                       {/* Shorts Views 90d (10M target with 3M Tier 1 tick) */}
-                      <div className="space-y-1">
-                        <div className="flex items-baseline justify-between gap-2 font-mono-num text-[11px]">
+                      <div className="space-y-1.5">
+                        <div className="flex items-baseline justify-between gap-2 font-mono-num text-[13px]">
                           <span className={m.tier2BestPath === "shorts_views" ? "font-medium text-sky-300" : "text-[var(--text-secondary)]"}>
                             Shorts Views (90d)
                           </span>
@@ -885,8 +885,8 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                       </div>
 
                       {/* Watch Hours 365d (4,000 target with 3,000 Tier 1 tick) */}
-                      <div className="space-y-1">
-                        <div className="flex items-baseline justify-between gap-2 font-mono-num text-[11px]">
+                      <div className="space-y-1.5">
+                        <div className="flex items-baseline justify-between gap-2 font-mono-num text-[13px]">
                           <span className={m.tier2BestPath === "watch_hours" ? "font-medium text-emerald-300" : "text-[var(--text-secondary)]"}>
                             Watch Hours (365d)
                           </span>
@@ -920,14 +920,14 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                           href="https://studio.youtube.com/"
                           target="_blank"
                           rel="noreferrer"
-                          className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/12 px-2.5 py-1.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20"
+                          className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/12 px-3 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/20"
                         >
                           <span>Set Country of Residence in YouTube Studio Earn</span>
-                          <ExternalLink className="h-3 w-3 shrink-0" />
+                          <ExternalLink className="h-3.5 w-3.5 shrink-0" />
                         </a>
                       )}
 
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2 font-mono-num text-[10px] text-[var(--text-muted)]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5 font-mono-num text-xs text-[var(--text-muted)]">
                         <span>
                           Uploads (90d):{" "}
                           <strong className={m.uploads90d >= 3 ? "text-emerald-400" : "text-[var(--text-primary)]"}>
@@ -959,36 +959,36 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
 
           {/* Row 2c: Series Cohort Comparison (V2 vs V3 vs V4) */}
           {visibleCohorts.length > 0 && (
-            <section className="vsp-card space-y-2.5 rounded-xl p-4">
+            <section className="vsp-card space-y-3 rounded-xl p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                <h3 className="flex items-center gap-2 text-base font-semibold text-[var(--text-primary)]">
                   <Layers className="h-4 w-4 text-sky-400" />
                   Series Cohort Performance (YouTube)
                 </h3>
-                <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                <span className="font-mono-num text-xs text-[var(--text-muted)]">
                   Compare production batches across V2, V3, and V4
                 </span>
               </div>
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 {visibleCohorts.map(c => {
                   const chName = data.channels.find(ch => ch.id === c.channelId)?.name ?? c.channelId;
                   return (
-                    <div key={`${c.channelId}:${c.cohort}`} className="vsp-subcard space-y-1.5 rounded-lg p-3 text-xs">
+                    <div key={`${c.channelId}:${c.cohort}`} className="vsp-subcard space-y-2 rounded-lg p-3.5 text-[13px]">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-[var(--text-primary)]">
                           {activeChannelId === "all" ? `${chName} · ${c.cohort}` : c.cohort}
                         </span>
-                        <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--text-muted)]">
+                        <span className="rounded bg-[var(--bg-surface)] px-2 py-0.5 font-mono-num text-xs text-[var(--text-muted)]">
                           {c.episodeCount} eps
                         </span>
                       </div>
                       <div className="flex items-baseline justify-between font-mono-num">
-                        <span className="text-lg font-semibold text-[var(--text-primary)]">
+                        <span className="text-xl font-semibold text-[var(--text-primary)]">
                           {c.avgViews.toLocaleString()}
                         </span>
-                        <span className="text-[10px] text-[var(--text-muted)]">avg views</span>
+                        <span className="text-xs text-[var(--text-muted)]">avg views</span>
                       </div>
-                      <div className="flex flex-wrap items-center justify-between gap-1 font-mono-num text-[10px] text-[var(--text-secondary)]">
+                      <div className="flex flex-wrap items-center justify-between gap-1 font-mono-num text-xs text-[var(--text-secondary)]">
                         <span>Med: {c.medianViews.toLocaleString()}</span>
                         <span>Eng: {c.avgEngagementRate}%</span>
                         {c.avgViewedVsSwipedPct !== undefined && <span>Stayed: {c.avgViewedVsSwipedPct}%</span>}
@@ -1234,18 +1234,18 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
             </div>
 
             <div tabIndex={0} role="region" aria-label="Content performance metrics" className="vsp-table-wrap">
-              <table className="vsp-table text-xs">
+              <table className="vsp-table text-[13px]">
                 <thead>
-                  <tr className="border-b border-[var(--border-subtle)] text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
-                    <th scope="col" className="px-4 py-2.5">Content</th>
-                    <th scope="col" className="px-3 py-2.5">{contentView === "recent" ? "Date" : "Channel"}</th>
-                    <th scope="col" className="px-3 py-2.5">Platform</th>
-                    <th scope="col" className="px-3 py-2.5 text-right">Views</th>
-                    <th scope="col" className="px-3 py-2.5 text-right">Likes</th>
+                  <tr className="border-b border-[var(--border-subtle)] text-xs uppercase tracking-wider text-[var(--text-muted)]">
+                    <th scope="col" className="px-4 py-3">Content</th>
+                    <th scope="col" className="px-3 py-3">{contentView === "recent" ? "Date" : "Channel"}</th>
+                    <th scope="col" className="px-3 py-3">Platform</th>
+                    <th scope="col" className="px-3 py-3 text-right">Views</th>
+                    <th scope="col" className="px-3 py-3 text-right">Likes</th>
                     {hasRetentionCol && (
-                      <th scope="col" className="px-3 py-2.5 text-right">Stayed / Avg</th>
+                      <th scope="col" className="px-3 py-3 text-right">Stayed / Avg</th>
                     )}
-                    <th scope="col" className="px-4 py-2.5 text-right">Eng</th>
+                    <th scope="col" className="px-4 py-3 text-right">Eng</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -1253,16 +1253,16 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
                     <>
                       {shownVideos.map(v => (
                         <tr key={v.id} className="hover:bg-[var(--bg-hover)]">
-                          <td className="px-4 py-2.5">
-                            <div className="flex min-w-0 items-center gap-2.5">
+                          <td className="px-4 py-3">
+                            <div className="flex min-w-0 items-center gap-3">
                               {v.coverAvailable && v.matchedJobId && (
                                 <img
                                   src={`/api/media/thumb/${v.matchedJobId}`}
                                   alt=""
-                                  className="h-9 w-6 shrink-0 rounded border border-[var(--border-subtle)] object-cover"
+                                  className="h-11 w-7 shrink-0 rounded border border-[var(--border-subtle)] object-cover"
                                 />
                               )}
-                              <div className="min-w-0 truncate font-medium max-w-[340px]">{v.title}</div>
+                              <div className="min-w-0 truncate font-medium max-w-[420px]">{v.title}</div>
                               {v.url && (
                                 <a href={v.url} target="_blank" rel="noreferrer" className="shrink-0 text-[var(--accent-primary)]" aria-label="Open remote content">
                                   <ExternalLink className="h-3.5 w-3.5" />
