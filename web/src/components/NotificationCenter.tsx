@@ -60,8 +60,7 @@ export function NotificationCenter({
   }, [data.platforms]);
 
   const previewComments = useMemo<ChannelComment[]>(() => {
-    const unread = items.filter(c => !c.isRead);
-    return (unread.length > 0 ? unread : items.filter(c => !c.repliedByOwner && !c.isHandled)).slice(0, 6);
+    return items.filter(c => !c.isRead).slice(0, 6);
   }, [items]);
 
   const alertCount = attentionJobsCount + brokenConnectionsCount;

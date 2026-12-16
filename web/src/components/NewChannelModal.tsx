@@ -35,6 +35,7 @@ export function NewChannelModal({ open, platforms, onClose, onCreated }: Props) 
   const [groupId, setGroupId] = useState("flagship");
   const [timezone, setTimezone] = useState("America/Toronto");
   const [defaultTime, setDefaultTime] = useState("12:00");
+  const [cadenceMode, setCadenceMode] = useState<"scheduled" | "ad_hoc">("scheduled");
   const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>(["youtube", "tiktok", "instagram"]);
   const [saving, setSaving] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -79,6 +80,7 @@ export function NewChannelModal({ open, platforms, onClose, onCreated }: Props) 
         groupId: groupId.trim() || "flagship",
         timezone: timezone.trim() || "America/Toronto",
         defaultPostTime: defaultTime || "12:00",
+        cadenceMode,
       });
 
       for (const pid of selectedPlatforms) {
@@ -92,6 +94,7 @@ export function NewChannelModal({ open, platforms, onClose, onCreated }: Props) 
 
       setName("");
       setDefaultHandle("");
+      setCadenceMode("scheduled");
       setSelectedPlatforms(["youtube", "tiktok", "instagram"]);
       await onCreated(id);
       onClose();
@@ -154,7 +157,7 @@ export function NewChannelModal({ open, platforms, onClose, onCreated }: Props) 
           </div>
         </div>
 
-        <div className="grid grid-cols-3 gap-2.5">
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           <div>
             <label className="mb-1 block text-xs text-[var(--text-secondary)]">Group</label>
             <input
@@ -163,6 +166,17 @@ export function NewChannelModal({ open, platforms, onClose, onCreated }: Props) 
               placeholder="flagship"
               className="vsp-input w-full rounded-xl px-3 py-1.5 text-xs"
             />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-[var(--text-secondary)]">Cadence</label>
+            <select
+              value={cadenceMode}
+              onChange={e => setCadenceMode(e.target.value as "scheduled" | "ad_hoc")}
+              className="vsp-input w-full rounded-xl px-2.5 py-1.5 text-xs"
+            >
+              <option value="scheduled">Scheduled queue</option>
+              <option value="ad_hoc">Ad-hoc / On-demand</option>
+            </select>
           </div>
           <div>
             <label className="mb-1 block text-xs text-[var(--text-secondary)]">Default Time</label>

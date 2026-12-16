@@ -1,9 +1,11 @@
 import {
   AlertCircle,
   ArrowUpRight,
+  Award,
   Check,
   Copy,
   ExternalLink,
+  Layers,
   RefreshCw,
   TrendingUp,
 } from "lucide-react";
@@ -19,7 +21,9 @@ import type {
   ChannelLearning,
   ChannelPlaybook,
   PlatformDefinition,
+  SeriesCohortSummary,
   VideoIntelligenceReport,
+  YouTubeMonetizationProgress,
 } from "../types";
 import { AnalyticsBenchmarksTab } from "./AnalyticsBenchmarksTab";
 import { AnalyticsPlaybookTab } from "./AnalyticsPlaybookTab";
@@ -37,6 +41,12 @@ interface Props {
 
 type SectionTab = "overview" | "benchmarks" | "playbook";
 type ChartMode = "gains" | "total";
+
+function formatCompactCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.00$/, "")}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
+  return n.toLocaleString();
+}
 
 function formatSyncTime(iso?: string): string {
   if (!iso) return "Never";
@@ -137,6 +147,18 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
     if (activeChannelId === "all") return all;
     return all.filter(b => b.channelId === activeChannelId);
   }, [report.benchmarks, data.analytics.benchmarks, activeChannelId]);
+
+  const visibleMonetization = useMemo<YouTubeMonetizationProgress[]>(() => {
+    const all = report.monetization ?? data.analytics.intelligence.monetization ?? [];
+    if (activeChannelId === "all") return all;
+    return all.filter(m => m.channelId === activeChannelId);
+  }, [report.monetization, data.analytics.intelligence.monetization, activeChannelId]);
+
+  const visibleCohorts = useMemo<SeriesCohortSummary[]>(() => {
+    const all = report.cohorts ?? data.analytics.intelligence.cohorts ?? [];
+    if (activeChannelId === "all") return all;
+    return all.filter(c => c.channelId === activeChannelId);
+  }, [report.cohorts, data.analytics.intelligence.cohorts, activeChannelId]);
 
   const activeLearningCount = useMemo(
     () => visibleLearnings.filter(l => l.status === "active").length,
@@ -760,6 +782,211 @@ export function AnalyticsView({ data, activeChannelId, onSelectChannel, onNotify
               )}
             </div>
           </div>
+
+          {/* Row 2b: YouTube Partner Program (YPP) Monetization Tracker */}
+          {visibleMonetization.length > 0 && (
+            <section className="vsp-card space-y-3 rounded-xl p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                    <Award className="h-4 w-4 text-amber-400" />
+                    YouTube Monetization (YPP)
+                  </h3>
+                  <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                    Track Tier 1 (500 subs + 3K watch hrs or 3M Shorts) and Full Ad Revenue (1,000 subs + 4K watch hrs or 10M Shorts)
+                  </p>
+                </div>
+                <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                  {visibleMonetization.filter(m => m.tier2Eligible).length}/{visibleMonetization.length} YPP ready
+                </span>
+              </div>
+
+              <div className={`grid grid-cols-1 gap-3 ${visibleMonetization.length > 1 ? "lg:grid-cols-3" : ""}`}>
+                {visibleMonetization.map(m => {
+                  const statusLabel = m.tier2Eligible
+                    ? "Full YPP Ready"
+                    : m.tier1Eligible
+                      ? "Tier 1 Eligible"
+                      : "Growing to Tier 1";
+                  const statusCls = m.tier2Eligible
+                    ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-400"
+                    : m.tier1Eligible
+                      ? "border-sky-500/35 bg-sky-500/12 text-sky-400"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]";
+
+                  return (
+                    <div key={m.channelId} className="vsp-subcard space-y-3 rounded-xl p-3.5 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="truncate font-semibold text-[var(--text-primary)]">{m.channelName}</div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono-num text-[10px] text-[var(--text-muted)]">
+                            <span>{m.handle}</span>
+                            <span>·</span>
+                            <span>{m.dataSource === "youtube_studio_earn" ? "Studio Earn" : "Synced Estimate"}</span>
+                          </div>
+                        </div>
+                        <span className={`shrink-0 rounded-full border px-2 py-0.5 font-mono-num text-[10px] font-semibold ${statusCls}`}>
+                          {statusLabel}
+                        </span>
+                      </div>
+
+                      {/* Subscribers Bar (1,000 target with 500 Tier 1 tick) */}
+                      <div className="space-y-1">
+                        <div className="flex items-baseline justify-between gap-2 font-mono-num text-[11px]">
+                          <span className="text-[var(--text-secondary)]">Subscribers</span>
+                          <span>
+                            <strong className="text-[var(--text-primary)]">{m.subscribers.toLocaleString()}</strong>
+                            <span className="text-[var(--text-muted)]"> / 1,000 ({m.tier2SubPct}%)</span>
+                          </span>
+                        </div>
+                        <div className="relative h-2 w-full overflow-hidden rounded-full bg-black/35">
+                          <div
+                            className="h-full rounded-full bg-[var(--accent-primary)] transition-all"
+                            style={{ width: `${Math.max(m.subscribers > 0 ? 3 : 0, Math.min(100, m.tier2SubPct))}%` }}
+                          />
+                          <span
+                            title="Tier 1 milestone: 500 subscribers"
+                            className="absolute top-0 bottom-0 left-1/2 w-px bg-white/35"
+                          />
+                        </div>
+                        <div className="flex items-center justify-between font-mono-num text-[10px] text-[var(--text-muted)]">
+                          <span>{m.subsRemainingForFull.toLocaleString()} to go</span>
+                          <span>
+                            {m.estDaysTo1000Subs !== undefined
+                              ? m.estDaysTo1000Subs === 0
+                                ? "Target met"
+                                : `~${m.subsPerDay}/day (~${m.estDaysTo1000Subs}d)`
+                              : "Sync daily for ETA"}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Shorts Views 90d (10M target with 3M Tier 1 tick) */}
+                      <div className="space-y-1">
+                        <div className="flex items-baseline justify-between gap-2 font-mono-num text-[11px]">
+                          <span className={m.tier2BestPath === "shorts_views" ? "font-medium text-sky-300" : "text-[var(--text-secondary)]"}>
+                            Shorts Views (90d)
+                          </span>
+                          <span>
+                            <strong className="text-[var(--text-primary)]">{formatCompactCount(m.shortsViews90d)}</strong>
+                            <span className="text-[var(--text-muted)]"> / 10M ({m.tier2ShortsViewsPct}%)</span>
+                          </span>
+                        </div>
+                        <div className="relative h-2 w-full overflow-hidden rounded-full bg-black/35">
+                          <div
+                            className="h-full rounded-full bg-sky-500 transition-all"
+                            style={{ width: `${Math.max(m.shortsViews90d > 0 ? 2 : 0, Math.min(100, m.tier2ShortsViewsPct))}%` }}
+                          />
+                          <span
+                            title="Tier 1 milestone: 3M Shorts views in 90d"
+                            className="absolute top-0 bottom-0 left-[30%] w-px bg-white/35"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Watch Hours 365d (4,000 target with 3,000 Tier 1 tick) */}
+                      <div className="space-y-1">
+                        <div className="flex items-baseline justify-between gap-2 font-mono-num text-[11px]">
+                          <span className={m.tier2BestPath === "watch_hours" ? "font-medium text-emerald-300" : "text-[var(--text-secondary)]"}>
+                            Watch Hours (365d)
+                          </span>
+                          <span>
+                            {m.watchHours365d !== undefined ? (
+                              <>
+                                <strong className="text-[var(--text-primary)]">{m.watchHours365d.toLocaleString()}</strong>
+                                <span className="text-[var(--text-muted)]"> / 4,000 ({m.tier2WatchHoursPct}%)</span>
+                              </>
+                            ) : (
+                              <span className="text-[var(--text-muted)]">Sync Studio Earn</span>
+                            )}
+                          </span>
+                        </div>
+                        <div className="relative h-2 w-full overflow-hidden rounded-full bg-black/35">
+                          <div
+                            className="h-full rounded-full bg-emerald-500 transition-all"
+                            style={{
+                              width: `${m.watchHours365d && m.watchHours365d > 0 ? Math.max(2, Math.min(100, m.tier2WatchHoursPct)) : 0}%`,
+                            }}
+                          />
+                          <span
+                            title="Tier 1 milestone: 3,000 watch hours in 365d"
+                            className="absolute top-0 bottom-0 left-[75%] w-px bg-white/35"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2 font-mono-num text-[10px] text-[var(--text-muted)]">
+                        <span>
+                          Uploads (90d):{" "}
+                          <strong className={m.uploads90d >= 3 ? "text-emerald-400" : "text-[var(--text-primary)]"}>
+                            {m.uploads90d}/3
+                          </strong>
+                        </span>
+                        <div className="flex items-center gap-2">
+                          {m.twoStepEnabled !== undefined && (
+                            <span className={m.twoStepEnabled ? "text-emerald-400" : "text-amber-400"}>
+                              2FA {m.twoStepEnabled ? "On" : "Off"}
+                            </span>
+                          )}
+                          {m.noActiveStrikes !== undefined && (
+                            <span className={m.noActiveStrikes ? "text-emerald-400" : "text-rose-400"}>
+                              {m.noActiveStrikes ? "0 Strikes" : "Strike"}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Row 2c: Series Cohort Comparison (V2 vs V3 vs V4) */}
+          {visibleCohorts.length > 0 && (
+            <section className="vsp-card space-y-2.5 rounded-xl p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                  <Layers className="h-4 w-4 text-sky-400" />
+                  Series Cohort Performance (YouTube)
+                </h3>
+                <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                  Compare production batches across V2, V3, and V4
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                {visibleCohorts.map(c => {
+                  const chName = data.channels.find(ch => ch.id === c.channelId)?.name ?? c.channelId;
+                  return (
+                    <div key={`${c.channelId}:${c.cohort}`} className="vsp-subcard space-y-1.5 rounded-lg p-3 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[var(--text-primary)]">
+                          {activeChannelId === "all" ? `${chName} · ${c.cohort}` : c.cohort}
+                        </span>
+                        <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--text-muted)]">
+                          {c.episodeCount} eps
+                        </span>
+                      </div>
+                      <div className="flex items-baseline justify-between font-mono-num">
+                        <span className="text-lg font-semibold text-[var(--text-primary)]">
+                          {c.avgViews.toLocaleString()}
+                        </span>
+                        <span className="text-[10px] text-[var(--text-muted)]">avg views</span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-1 font-mono-num text-[10px] text-[var(--text-secondary)]">
+                        <span>Med: {c.medianViews.toLocaleString()}</span>
+                        <span>Eng: {c.avgEngagementRate}%</span>
+                        {c.avgViewedVsSwipedPct !== undefined && <span>Stayed: {c.avgViewedVsSwipedPct}%</span>}
+                      </div>
+                      <div className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                        {c.firstDate} → {c.lastDate}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
 
           {/* Row 3: Concise Channel Scorecard */}
           <section className="space-y-3">

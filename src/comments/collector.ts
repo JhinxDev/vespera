@@ -927,15 +927,24 @@ export async function syncChannelComments(
   const nowIso = new Date().toISOString();
 
   const recordDrafts = async (channel: ChannelConfig, platform: string, drafts: ExtractedCommentDraft[]) => {
+    const conn = channel.connections.find(c => c.platform === platform);
     for (const draft of drafts) {
+      const isSelfAuthored = isAuthorMatchingChannelOwner({
+        authorName: draft.authorName,
+        authorHandle: draft.authorHandle,
+        expectedHandle: conn?.handle,
+        expectedChannelName: channel.name,
+      });
       const { comment, created } = store.upsertChannelComment({
         channelId: channel.id,
         platform,
         ...draft,
+        isHandled: isSelfAuthored ? true : undefined,
+        isRead: isSelfAuthored ? true : undefined,
         syncedAt: nowIso,
       });
       synced += 1;
-      if (created) {
+      if (created && !comment.isHandled) {
         newComments += 1;
         await dispatchWebhookEvent(store, "comment.received", {
           channelId: channel.id,

@@ -98,6 +98,12 @@ function statusDotClass(status: PublishJob["status"]): string {
   }
 }
 
+function formatCompactCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.00$/, "")}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
+  return n.toLocaleString();
+}
+
 function formatShortMonthDay(isoDate: string): string {
   const [y, m, d] = isoDate.split("-").map(Number);
   const dt = new Date(Date.UTC(y || 1970, (m || 1) - 1, d || 1));
@@ -339,8 +345,20 @@ export function OverviewView({
   const emptyQueueChannels = useMemo(
     () =>
       data.channels.filter(ch => {
+        if (ch.cadenceMode === "ad_hoc") return false;
         if (activeChannelId !== "all" && ch.id !== activeChannelId) return false;
         return (runwayByChannel.get(ch.id)?.days ?? 0) === 0;
+      }),
+    [data.channels, activeChannelId, runwayByChannel],
+  );
+
+  const lowRunwayChannels = useMemo(
+    () =>
+      data.channels.filter(ch => {
+        if (ch.cadenceMode === "ad_hoc") return false;
+        if (activeChannelId !== "all" && ch.id !== activeChannelId) return false;
+        const days = runwayByChannel.get(ch.id)?.days ?? 0;
+        return days > 0 && days <= 5;
       }),
     [data.channels, activeChannelId, runwayByChannel],
   );
@@ -471,18 +489,21 @@ export function OverviewView({
 
   const commentSummary = data.comments?.summary ?? {
     unreadCount: 0,
+    unreadNeedsReplyCount: 0,
     needsReplyCount: 0,
     handledCount: 0,
     dismissedCount: 0,
     totalCount: 0,
   };
+  const unreadCommentsCount = commentSummary.unreadCount;
+  const unreadNeedsReplyCount = commentSummary.unreadNeedsReplyCount ?? commentSummary.unreadCount;
   const brokenAccountsCount = heroTotals.totalConns - heroTotals.signedIn;
   const hasNeedsAttention =
-    commentSummary.needsReplyCount > 0 ||
-    commentSummary.unreadCount > 0 ||
+    unreadCommentsCount > 0 ||
     brokenAccountsCount > 0 ||
     heroTotals.attentionCount > 0 ||
-    emptyQueueChannels.length > 0;
+    emptyQueueChannels.length > 0 ||
+    lowRunwayChannels.length > 0;
 
   const buckets = timeSeries.buckets;
   const activeBucket =
@@ -560,16 +581,16 @@ export function OverviewView({
               <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
               Needs Attention
             </span>
-            {(commentSummary.needsReplyCount > 0 || commentSummary.unreadCount > 0) && (
+            {unreadCommentsCount > 0 && (
               <button
                 type="button"
                 onClick={() => onNavigateComments()}
                 className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/35 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-medium text-sky-300 hover:bg-sky-500/20"
               >
                 <MessageSquare className="h-3 w-3" />
-                {commentSummary.needsReplyCount > 0
-                  ? `${commentSummary.needsReplyCount} comment${commentSummary.needsReplyCount === 1 ? "" : "s"} awaiting reply`
-                  : `${commentSummary.unreadCount} unread comment${commentSummary.unreadCount === 1 ? "" : "s"}`}
+                {unreadNeedsReplyCount > 0
+                  ? `${unreadNeedsReplyCount} new comment${unreadNeedsReplyCount === 1 ? "" : "s"} awaiting reply`
+                  : `${unreadCommentsCount} unread comment${unreadCommentsCount === 1 ? "" : "s"}`}
               </button>
             )}
             {brokenAccountsCount > 0 && (
@@ -600,11 +621,22 @@ export function OverviewView({
                 {emptyQueueChannels.map(c => c.name).join(", ")}: no queue scheduled
               </button>
             )}
+            {lowRunwayChannels.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onOpenNewPost()}
+                className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20"
+              >
+                {lowRunwayChannels
+                  .map(c => `${c.name} (${runwayByChannel.get(c.id)?.days ?? 0}d left)`)
+                  .join(" · ")}
+              </button>
+            )}
           </div>
           <button
             type="button"
             onClick={() => {
-              if (commentSummary.needsReplyCount > 0 || commentSummary.unreadCount > 0) onNavigateComments();
+              if (unreadCommentsCount > 0) onNavigateComments();
               else if (brokenAccountsCount > 0) onNavigateChannels();
               else if (heroTotals.attentionCount > 0) onNavigateQueue();
               else onOpenNewPost();
@@ -1117,10 +1149,15 @@ export function OverviewView({
               const queuedPosts = grp?.queuedJobs ?? 0;
               const publishedPosts = grp?.publishedJobs ?? 0;
               const unreadCount = unreadCommentsByChannel.get(ch.id) ?? 0;
-              const nextLine = formatNextSlot(grp?.nextPublishAt, todayIso);
+              const isAdHoc = ch.cadenceMode === "ad_hoc";
+              const nextLine = isAdHoc
+                ? (grp?.nextPublishAt ? formatNextSlot(grp.nextPublishAt, todayIso) : "Posted on demand")
+                : formatNextSlot(grp?.nextPublishAt, todayIso);
+              const ypp = intel.monetization?.find(m => m.channelId === ch.id);
 
-              const runwayBarColor =
-                runway.days >= 5
+              const runwayBarColor = isAdHoc
+                ? "bg-zinc-500/60"
+                : runway.days >= 5
                   ? "bg-emerald-500"
                   : runway.days >= 1
                     ? "bg-amber-400"
@@ -1161,56 +1198,96 @@ export function OverviewView({
                           : `${publishedPosts} live`}
                       </div>
                       <div className="mt-0.5 font-mono-num text-[10px] text-[var(--text-muted)]">
-                        Daily {formatTime12h(ch.defaultPostTime)} · {nextLine}
+                        {isAdHoc ? `Ad-hoc · ${nextLine}` : `Daily ${formatTime12h(ch.defaultPostTime)} · ${nextLine}`}
                       </div>
-                    </div>
-
-                    <span
-                      className={`shrink-0 rounded-full border px-2 py-0.5 font-mono-num text-[10px] font-semibold ${
-                        signedInCount === enabled.length
-                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
-                          : "border-rose-500/35 bg-rose-500/12 text-rose-400"
-                      }`}
-                    >
-                      {signedInCount}/{enabled.length} signed in
-                    </span>
-                  </div>
-
-                  {/* Queue Runway Bar (14-day target) */}
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between gap-2 text-[10px]">
-                      {runway.days === 0 ? (
-                        <span className="font-semibold text-rose-400">No queue scheduled</span>
-                      ) : runway.days < 5 ? (
-                        <span className="font-semibold text-amber-400">
-                          Low runway: {runway.days} day{runway.days === 1 ? "" : "s"} (through {formatShortMonthDay(runway.lastDate!)})
-                        </span>
-                      ) : (
-                        <span className="font-mono-num text-[var(--text-secondary)]">
-                          {runway.days} days runway (through {formatShortMonthDay(runway.lastDate!)})
-                        </span>
-                      )}
-                      {runway.days === 0 && (
+                      {ypp && (
                         <button
                           type="button"
                           onClick={() => {
                             onSelectChannel(ch.id);
-                            onOpenNewPost();
+                            onNavigateAnalytics();
                           }}
-                          className="inline-flex items-center gap-0.5 font-semibold text-[var(--accent-primary)] hover:underline"
+                          className="mt-1 inline-flex items-center gap-1.5 rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--text-secondary)] hover:text-[var(--accent-primary)]"
                         >
-                          <Plus className="h-2.5 w-2.5" />
-                          Schedule
+                          <span className="font-semibold text-[var(--accent-primary)]">YPP</span>
+                          <span>
+                            {ypp.subscribers.toLocaleString()}/1,000 subs ({ypp.tier2SubPct}%) ·{" "}
+                            {formatCompactCount(ypp.shortsViews90d)}/10M Shorts
+                          </span>
                         </button>
                       )}
                     </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/30">
-                      <div
-                        className={`h-full rounded-full ${runwayBarColor}`}
-                        style={{ width: `${runway.days > 0 ? Math.max(8, runwayPct) : 4}%` }}
-                      />
+
+                    <div className="flex shrink-0 flex-col items-end gap-1">
+                      <span
+                        className={`rounded-full border px-2 py-0.5 font-mono-num text-[10px] font-semibold ${
+                          signedInCount === enabled.length
+                            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                            : "border-rose-500/35 bg-rose-500/12 text-rose-400"
+                        }`}
+                      >
+                        {signedInCount}/{enabled.length} signed in
+                      </span>
+                      {isAdHoc && (
+                        <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono-num text-[9px] font-medium text-[var(--text-muted)]">
+                          Ad-hoc
+                        </span>
+                      )}
                     </div>
                   </div>
+
+                  {/* Queue Runway Bar (14-day target, or neutral Ad-hoc status) */}
+                  {isAdHoc ? (
+                    <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-1.5 text-[10px]">
+                      <span className="text-[var(--text-muted)]">Ad-hoc channel · posted on demand</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectChannel(ch.id);
+                          onOpenNewPost();
+                        }}
+                        className="inline-flex items-center gap-0.5 font-semibold text-[var(--accent-primary)] hover:underline"
+                      >
+                        <Plus className="h-2.5 w-2.5" />
+                        Post
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                        {runway.days === 0 ? (
+                          <span className="font-semibold text-rose-400">No queue scheduled</span>
+                        ) : runway.days <= 5 ? (
+                          <span className="font-semibold text-amber-400">
+                            Low runway: {runway.days} day{runway.days === 1 ? "" : "s"} (through {formatShortMonthDay(runway.lastDate!)})
+                          </span>
+                        ) : (
+                          <span className="font-mono-num text-[var(--text-secondary)]">
+                            {runway.days} days runway (through {formatShortMonthDay(runway.lastDate!)})
+                          </span>
+                        )}
+                        {runway.days === 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectChannel(ch.id);
+                              onOpenNewPost();
+                            }}
+                            className="inline-flex items-center gap-0.5 font-semibold text-[var(--accent-primary)] hover:underline"
+                          >
+                            <Plus className="h-2.5 w-2.5" />
+                            Schedule
+                          </button>
+                        )}
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/30">
+                        <div
+                          className={`h-full rounded-full ${runwayBarColor}`}
+                          style={{ width: `${runway.days > 0 ? Math.max(8, runwayPct) : 4}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}

@@ -4,6 +4,14 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.9.0 - 2026-12-15
+
+- **YouTube Monetization (YPP) Tracker & Studio Earn Sync**: scrape YouTube Studio `/monetization` (`parseYouTubeEarnPageText`) alongside live subscriber/90d-Shorts/365d-watch-hour progress, compute Tier 1 (500 subs, 3K watch hrs or 3M Shorts) and Full YPP (1,000 subs, 4K watch hrs or 10M Shorts) completion percentages and pace ETAs in `buildVideoIntelligence`, and render per-channel YPP progress cards in Analytics + Readiness chips on Overview.
+- **YouTube Shorts Retention & Lifetime Views Fixes**: query YouTube Studio Explore analytics (`SHORTS_ENGAGED_VIEWS_RATE`, `AVERAGE_WATCH_PERCENTAGE`, `AVERAGE_WATCH_TIME`) with Shorts-tab and per-video reach fallbacks (`parseYouTubeRetentionRows`) so `Stayed / Avg` populates reliably, and keep lifetime `totalViews` from being overwritten by 28-day Studio summaries.
+- **Series Cohort Performance Comparison**: group published YouTube episodes by series cohort (`V2`, `V3`, `V4`) with average/median views, engagement, and retention deltas, plus automatic early-warning takeaways when a new batch drops below prior cohorts.
+- **Ad-Hoc Channel Cadence & Clean Notifications**: add per-channel `cadenceMode` (`scheduled` vs `ad_hoc`) via `PATCH /api/channels/:id` and UI toggle so on-demand channels like `jhinx.dev` suppress false empty-queue alerts, track `unreadNeedsReplyCount` separately from seen comments so marked-read comments clear from Overview & Notification Center, and automatically mark self-authored channel comments as handled.
+- **Unlisted & Private YouTube Posting + Upload Blockage Guardrails**: add `visibility` (`public`, `unlisted`, `private`) across `NewPostModal`, `JobInspectorDrawer`, `POST /api/jobs`, manifest import, MCP `vespera_schedule_post`, and `EdgeStudioAdapter` (handling `"Save anyway"` confirmations, `90s` processing wait, and non-scheduled timing for unlisted/private uploads), plus `detectYouTubeUploadBlockage` and non-retryable worker guards for daily upload limits, phone verification gates, copyright blocks, policy blocks, and duplicate/abandoned uploads.
+
 ## 1.8.3 - 2026-12-13
 
 - **YouTube Studio Unheart Click Target**: prioritize `#creator-heart-button` ahead of the inner `ytcp-icon-button` when toggling Creator Heart so removing an existing heart is not intercepted by the `#hearted-thumbnail` avatar overlay.

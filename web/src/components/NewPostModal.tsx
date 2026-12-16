@@ -1,7 +1,7 @@
 import { CalendarClock, Film, Image as ImageIcon, Upload, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api, buildChannelZonedIso, formatBytesCompact } from "../api";
-import type { BootstrapPayload, PostingSet } from "../types";
+import type { BootstrapPayload, PostingSet, YouTubeVisibility } from "../types";
 
 interface Props {
   open: boolean;
@@ -68,6 +68,7 @@ export function NewPostModal({ open, defaultDate, activeChannelId, data, onClose
   const [youtubeTags, setYoutubeTags] = useState("");
   const [youtubeCategory, setYoutubeCategory] = useState("");
   const [youtubeLanguage, setYoutubeLanguage] = useState("English");
+  const [youtubeVisibility, setYoutubeVisibility] = useState<YouTubeVisibility>("public");
   const [subreddit, setSubreddit] = useState("");
   const [targetDate, setTargetDate] = useState(defaultDate ?? new Date().toISOString().slice(0, 10));
   const [postTime, setPostTime] = useState(selectedChannel?.defaultPostTime ?? "10:00");
@@ -243,6 +244,7 @@ export function NewPostModal({ open, defaultDate, activeChannelId, data, onClose
         tags: parsedYtTags.length > 0 ? parsedYtTags : undefined,
         category: youtubeCategory.trim() || undefined,
         videoLanguage: youtubeLanguage.trim() || undefined,
+        visibility: selectedPlatforms.includes("youtube") ? youtubeVisibility : undefined,
         captionsPath: captionsPath.trim() || undefined,
         subreddit: subreddit.trim() || undefined,
         targetDate,
@@ -261,6 +263,7 @@ export function NewPostModal({ open, defaultDate, activeChannelId, data, onClose
       setTitle("");
       setCaption("");
       setYoutubeTags("");
+      setYoutubeVisibility("public");
       setPlatformOverrides({});
       setVideoPath("");
       setVideoSha256(undefined);
@@ -593,7 +596,7 @@ export function NewPostModal({ open, defaultDate, activeChannelId, data, onClose
                 />
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
               <div>
                 <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">YouTube Category</label>
                 <input
@@ -612,7 +615,25 @@ export function NewPostModal({ open, defaultDate, activeChannelId, data, onClose
                   className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
                 />
               </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">Visibility</label>
+                <select
+                  aria-label="YouTube visibility"
+                  value={youtubeVisibility}
+                  onChange={e => setYoutubeVisibility(e.target.value as YouTubeVisibility)}
+                  className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                >
+                  <option value="public">Public</option>
+                  <option value="unlisted">Unlisted</option>
+                  <option value="private">Private</option>
+                </select>
+              </div>
             </div>
+            {youtubeVisibility !== "public" && (
+              <p className="text-[11px] text-amber-300/90">
+                Saved directly as {youtubeVisibility} on YouTube Studio (YouTube Schedule only supports Public).
+              </p>
+            )}
           </div>
         )}
 

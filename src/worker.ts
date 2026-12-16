@@ -12,7 +12,7 @@ export const AUTO_RETRY_BACKOFF_MINUTES = [5, 15, 30] as const;
 export function isTransientRetryableError(message: string): boolean {
   if (!message) return false;
   if (
-    /missing video file|sha-256 mismatch|unknown channel|missing or disabled|connection '.*' is disabled|already said|rejected post|unsupported|wrong youtube channel|wrong_account|does not match expected/i.test(
+    /missing video file|sha-256 mismatch|unknown channel|missing or disabled|connection '.*' is disabled|already said|rejected post|unsupported|wrong youtube channel|wrong_account|does not match expected|daily upload limit|verify your phone|copyright.*block|duplicate upload|processing abandoned|violates/i.test(
       message,
     )
   ) {
