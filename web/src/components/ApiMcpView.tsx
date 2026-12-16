@@ -83,7 +83,7 @@ export function ApiMcpView({ data, onNotify, onRefresh }: Props) {
             <div key={k.id} className="vsp-subcard flex items-center justify-between rounded-lg px-3 py-2 text-xs">
               <div>
                 <div className="font-semibold">{k.name}</div>
-                <div className="font-mono text-[11px] text-[var(--text-muted)]">{k.keyPrefix}... · {k.createdAt.slice(0, 10)}</div>
+                <div className="tabular-nums text-xs text-[var(--text-muted)]">{k.keyPrefix}... · {k.createdAt.slice(0, 10)}</div>
               </div>
               <button
                 type="button"
@@ -128,7 +128,7 @@ export function ApiMcpView({ data, onNotify, onRefresh }: Props) {
 
         <div className="vsp-card space-y-2 rounded-xl p-4 text-xs">
           <h3 className="text-sm font-semibold">REST API Reference</h3>
-          <div className="space-y-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
+          <div className="space-y-2 tabular-nums text-[13px] text-[var(--text-secondary)]">
             <div><span className="text-emerald-400">GET</span> /api/bootstrap</div>
             <div><span className="text-emerald-400">GET</span> /api/analytics/intelligence</div>
             <div><span className="text-sky-400">POST</span> /api/jobs (cross-post array)</div>

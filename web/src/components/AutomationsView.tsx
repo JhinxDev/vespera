@@ -717,7 +717,7 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
               <div key={feed.id} className="vsp-card flex items-center justify-between rounded-xl px-4 py-3 text-xs">
                 <div className="min-w-0">
                   <div className="font-semibold">{feed.name}</div>
-                  <div className="truncate font-mono text-[11px] text-[var(--text-muted)]">{feed.feedUrl}</div>
+                  <div className="truncate tabular-nums text-xs text-[var(--text-muted)]">{feed.feedUrl}</div>
                   {feed.lastError && <div className="text-[11px] text-rose-400">{feed.lastError}</div>}
                 </div>
                 <div className="flex items-center gap-2">
@@ -808,8 +808,8 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
                       </span>
                     )}
                   </div>
-                  <div className="truncate font-mono text-[11px] text-[var(--text-muted)]">{w.targetUrl}</div>
-                  <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px] text-[var(--text-secondary)]">
+                  <div className="truncate tabular-nums text-xs text-[var(--text-muted)]">{w.targetUrl}</div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-2 tabular-nums text-xs text-[var(--text-secondary)]">
                     <span>Events: {w.events.join(", ")}</span>
                     {w.lastDeliveredAt && <span>· Last sent {formatRelativeTime(w.lastDeliveredAt)}</span>}
                   </div>

@@ -149,9 +149,9 @@ export function NotificationCenter({
       >
         <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
           <div className="flex items-center gap-2">
-            <span className="text-xs font-semibold text-[var(--text-primary)]">Notifications</span>
+            <span className="text-sm font-semibold text-[var(--text-primary)]">Notifications</span>
             {summary.unreadCount > 0 && (
-              <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--accent-primary)]">
+              <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 font-mono-num text-xs font-semibold text-[var(--accent-primary)]">
                 {summary.unreadCount} new
               </span>
             )}
@@ -225,22 +225,22 @@ export function NotificationCenter({
                     className="min-w-0 flex-1 text-left"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                        {!c.isRead && <span className="mr-1.5 inline-block h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)]" />}
+                      <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                        {!c.isRead && <span className="mr-1.5 inline-block h-2 w-2 rounded-full bg-[var(--accent-primary)]" />}
                         {c.authorName}
                       </span>
-                      <span className="shrink-0 font-mono-num text-[10px] text-[var(--text-muted)]">
+                      <span className="shrink-0 font-mono-num text-xs text-[var(--text-muted)]">
                         {c.publishedLabel || formatRelativeTime(c.firstSeenAt)}
                       </span>
                     </div>
-                    <p className="mt-0.5 line-clamp-2 text-xs text-[var(--text-secondary)]">
+                    <p className="mt-1 line-clamp-2 text-[13px] text-[var(--text-secondary)]">
                       {c.text}
                     </p>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5 truncate font-mono-num text-[10px] text-[var(--text-muted)]">
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 truncate font-mono-num text-xs text-[var(--text-muted)]">
                       <span>{chName}{c.videoTitle ? ` · ${c.videoTitle}` : ""}</span>
                       {!c.repliedByOwner && !c.isHandled && (
                         <span
-                          className={`rounded px-1 py-0.2 text-[9px] font-semibold ${
+                          className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${
                             (c.replies ?? []).some(r => !r.isOwnerReply)
                               ? "bg-sky-500/12 text-sky-400"
                               : "bg-amber-500/12 text-amber-400"

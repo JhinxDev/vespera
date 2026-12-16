@@ -4,7 +4,7 @@ Updated: 2026-12-16
 
 ## 1. Visual Direction & Brand Identity
 
-**Vespera** uses a matte **Obsidian Studio** dark design system built for dense, high-clarity daily creator publishing operations. It pairs crisp `12px`/`9px` architectural cards, `1px` inner-lit hairline borders, indigo-violet active highlights (`#6366F1` / `#818CF8`), emerald performance metrics (`#10B981`), authentic multi-color social vector icons, bunched multi-platform episode grouping, and compact `9:16` portrait video thumbnails centered in a `1340px` workspace frame.
+**Vespera** uses a matte **Obsidian Studio** dark design system built for readable, high-clarity daily creator publishing operations. It pairs crisp `12px`/`9px` architectural cards, `1px` inner-lit hairline borders, indigo-violet active highlights (`#6366F1` / `#818CF8`), emerald performance metrics (`#10B981`), authentic multi-color social vector icons, bunched multi-platform episode grouping, and crisp `9:16` portrait video thumbnails in a fluid full-width (`w-full`) workspace frame.
 
 ### Brand Mark & Typography Lockup
 - **Logo Mark (V4 Architectural 3-Slice V):** Rounded dark surface square (`#1B202C` -> `#10131B`) housing three tapered diagonal slices forming a layered geometric **V**: primary cobalt-blue descending left slice (`#60A5FA` -> `#2563EB`), recessed inner slate slice (`#7B9ACC` -> `#4A6593`), crisp white ascending center slice (`#FFFFFF` -> `#E2E8F0`), and outer silver-blue slice (`#A8C1E8` -> `#647EB0`). Canonical assets: `web/public/vespera-icon.svg` and `docs/vespera-logo.svg`.
@@ -48,17 +48,17 @@ Updated: 2026-12-16
 ## 3. Typography & Numeric Discipline
 
 - **Wordmark:** `"Plus Jakarta Sans", "Inter", system-ui, sans-serif`
-- **UI Sans:** `"Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`
-- **Monospace / Telemetry:** `"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace`
-- Apply `font-variant-numeric: tabular-nums` across KPI readouts, timestamps, file sizes, bar values, and tables.
+- **UI Sans & Numeric Telemetry:** `"Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif` (NEVER `JetBrains Mono` or monospace on UI text, KPIs, dates, handles, YPP stats, or badges; apply `font-variant-numeric: tabular-nums` via `.font-mono-num` / `.tabular-nums` cleanly).
+- **Literal Code Blocks Only (`<pre><code>`):** `ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`.
+- **Readable Sizing:** Primary episode/card titles and body text `14px`-`15px`; dates, handles, counts, pills, and captions `12px`-`13px`.
 
 ## 4. Bento Architecture & Views
 
-- **Grouped Navigation Rail (`208px` expanded, `68px` collapsed, slide-in drawer below `md`):**
+- **Grouped Navigation Rail (`228px` expanded, `68px` collapsed, slide-in drawer below `md`):**
   - `MAIN MENU`: Overview, Calendar, Queue, Analytics, Comments
   - `CHANNELS`: Channels & Connect
   - `SYSTEM`: Automations, API & MCP
-  - Slim top bar with `⌘K` / `Ctrl+K` grouped-video Command Search Modal, workspace scope switcher, theme switch, Notification Center bell popover, and refresh control. Main canvas is centered at `max-w-[1340px]`.
+  - Slim top bar with `⌘K` / `Ctrl+K` grouped-video Command Search Modal, workspace scope switcher, theme switch, Notification Center bell popover, and refresh control. Main canvas fills full fluid width (`w-full`) so wide monitors are used cleanly and collapsing the sidebar immediately widens all views.
 - **Queue (`/queue`) & Calendar (`/calendar`) Grouped Video Architecture:**
   - Every queued/published video is grouped once across platforms (10 queued, 45 published instead of 30 / 127 per-platform job duplicates), showing bunched clickable platform icons with live status dots and opening a sibling Platform Switcher inside `JobInspectorDrawer`.
   - Queue eliminates redundant KPI cards, wide dead-space table strips, and file-size noise in favor of a 2-column split panel (`Up Next · Queued` on left, `Published` with views & retention on right in `All`, or a 2-column compact grid on filtered tabs).

@@ -458,27 +458,27 @@ export function AnalyticsPlaybookTab({
             {filteredLearnings.map(l => {
               const chName = channels.find(c => c.id === l.channelId)?.name ?? l.channelId;
               return (
-                <details key={l.id} className="vsp-details vsp-subcard rounded-lg px-3 py-2.5 text-xs">
+                <details key={l.id} className="vsp-details vsp-subcard rounded-lg px-3.5 py-3 text-[13px]">
                   <summary className="justify-between">
                     <span className="flex min-w-0 flex-1 items-center gap-2">
-                      <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono-num text-[10px] font-semibold uppercase text-[var(--accent-primary)]">
+                      <span className="shrink-0 rounded bg-[var(--accent-soft)] px-2 py-0.5 font-mono-num text-[11px] font-semibold uppercase text-[var(--accent-primary)]">
                         {l.category}
                       </span>
                       <span className="truncate font-semibold text-[var(--text-primary)]">{l.title}</span>
                     </span>
-                    <span className="shrink-0 font-mono-num text-[10px] text-[var(--text-muted)]">
+                    <span className="shrink-0 font-mono-num text-xs text-[var(--text-muted)]">
                       {activeChannelId === "all" ? `${chName} · ` : ""}{l.confidence}
                     </span>
                   </summary>
                   <div className="mt-2.5 space-y-2 border-t border-[var(--border-subtle)] pt-2">
                     <p className="leading-relaxed text-[var(--text-secondary)]">{l.insight}</p>
                     {l.evidence && (
-                      <div className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                      <div className="font-mono-num text-xs text-[var(--text-muted)]">
                         Evidence: {l.evidence}
                       </div>
                     )}
                     {l.actionRule && (
-                      <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-2.5 py-1.5 text-[11px] text-[var(--text-primary)]">
+                      <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3 py-2 text-xs text-[var(--text-primary)]">
                         <span className="font-semibold text-[var(--status-amber)]">Rule: </span>
                         {l.actionRule}
                       </div>
@@ -487,7 +487,7 @@ export function AnalyticsPlaybookTab({
                       <button
                         type="button"
                         onClick={() => void handleCycleLearningStatus(l)}
-                        className={`rounded px-2 py-0.5 font-mono-num text-[10px] ${
+                        className={`rounded px-2.5 py-1 font-mono-num text-xs ${
                           l.status === "active"
                             ? "border border-emerald-500/35 text-[var(--status-green)]"
                             : l.status === "testing"

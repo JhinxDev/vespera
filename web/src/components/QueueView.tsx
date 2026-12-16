@@ -298,34 +298,34 @@ export function QueueView({
       <div
         key={group.key}
         onClick={() => onSelectJob(group.primaryJob)}
-        className={`vsp-transition flex cursor-pointer items-center justify-between gap-2.5 px-3 py-2 hover:bg-[var(--bg-hover)] ${
+        className={`vsp-transition flex cursor-pointer items-center justify-between gap-3 px-4 py-2.5 hover:bg-[var(--bg-hover)] ${
           isSelected ? "bg-[var(--accent-soft)]/45" : ""
         }`}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-3">
           <input
             type="checkbox"
             aria-label={`Select ${group.title}`}
             checked={isSelected}
             onClick={e => e.stopPropagation()}
             onChange={() => toggleRow(group.key)}
-            className="h-3.5 w-3.5 shrink-0 rounded accent-[var(--accent-primary)]"
+            className="h-4 w-4 shrink-0 rounded accent-[var(--accent-primary)]"
           />
-          <div className="flex h-8 w-5 shrink-0 items-center justify-center overflow-hidden rounded border border-[var(--border-subtle)] bg-black/40">
+          <div className="flex h-12 w-8 shrink-0 items-center justify-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-black/40">
             {group.primaryJob.coverPath ? (
               <img src={`/api/media/thumb/${group.primaryJob.id}`} alt="" className="h-full w-full object-cover" />
             ) : (
-              <Film className="h-3 w-3 text-[var(--text-muted)]" />
+              <Film className="h-4 w-4 text-[var(--text-muted)]" />
             )}
           </div>
           <div className="min-w-0 flex-1">
-            <div className="truncate text-xs font-medium text-[var(--text-primary)]">{group.title}</div>
-            <div className="flex items-center gap-1 font-mono-num text-[10px] text-[var(--text-muted)] truncate">
-              <span className="font-sans font-medium text-[var(--accent-hover)]">{chName}</span>
+            <div className="truncate text-sm font-semibold text-[var(--text-primary)]">{group.title}</div>
+            <div className="mt-0.5 flex items-center gap-1.5 font-mono-num text-xs text-[var(--text-muted)] truncate">
+              <span className="font-semibold text-[var(--accent-hover)]">{chName}</span>
               {group.episode && <span>· {group.episode}</span>}
               <span>· {formatRelativeDateLabel(group.targetDate, todayIso)} {formatTime12h(group.publishAt)}</span>
               {group.isOverdue && (
-                <span className="rounded bg-amber-500/15 px-1 text-[9px] font-semibold uppercase text-amber-300">
+                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-semibold uppercase text-amber-300">
                   Overdue
                 </span>
               )}
@@ -338,13 +338,13 @@ export function QueueView({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5" onClick={e => e.stopPropagation()}>
+        <div className="flex shrink-0 items-center gap-2" onClick={e => e.stopPropagation()}>
           {perf && (perf.views > 0 || group.status === "published") && (
             <span
               title={perfTooltip}
-              className="inline-flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-emerald-300"
+              className="inline-flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono-num text-xs font-semibold text-emerald-300"
             >
-              <Eye className="h-2.5 w-2.5" />
+              <Eye className="h-3.5 w-3.5" />
               <span>{formatCompactMetric(perf.views)}</span>
               {perf.retentionPct !== undefined && (
                 <span className="hidden sm:inline text-[var(--text-muted)] font-normal">· {Math.round(perf.retentionPct)}%</span>
@@ -352,7 +352,7 @@ export function QueueView({
             </span>
           )}
 
-          <div className="flex items-center gap-0.5">
+          <div className="flex items-center gap-1">
             {visiblePlatforms.map(j => {
               const pDef = platformById.get(j.platform);
               return (
@@ -363,9 +363,9 @@ export function QueueView({
                   title={`${pDef?.name ?? j.platform} (${j.handle}) · ${j.status.replace(/_/g, " ")}`}
                   className="vsp-transition relative rounded p-0.5 hover:bg-[var(--bg-elevated)]"
                 >
-                  <PlatformIcon platformId={j.platform} platform={pDef} size="xs" />
+                  <PlatformIcon platformId={j.platform} platform={pDef} size="sm" />
                   <span
-                    className={`absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full ring-1 ring-[var(--bg-surface)] ${statusDotClass(j.status)}`}
+                    className={`absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-1 ring-[var(--bg-surface)] ${statusDotClass(j.status)}`}
                   />
                 </button>
               );
@@ -373,7 +373,7 @@ export function QueueView({
           </div>
 
           {group.nextRetryAt && (
-            <span className="hidden sm:inline rounded-full border border-indigo-500/35 bg-indigo-500/12 px-1.5 py-0.5 text-[9px] font-medium text-indigo-300 font-mono-num">
+            <span className="hidden sm:inline rounded-full border border-indigo-500/35 bg-indigo-500/12 px-2 py-0.5 text-[11px] font-medium text-indigo-300 font-mono-num">
               Retry {formatRelativeTime(group.nextRetryAt)}
             </span>
           )}
@@ -382,9 +382,9 @@ export function QueueView({
               type="button"
               disabled={rowBusyId === issueJob.id}
               onClick={() => void handleGroupFixLogin(issueJob)}
-              className="inline-flex items-center gap-1 rounded bg-rose-500 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-400 disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded bg-rose-500 px-2 py-1 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50"
             >
-              <Monitor className="h-2.5 w-2.5" />
+              <Monitor className="h-3 w-3" />
               Fix
             </button>
           )}
@@ -393,16 +393,16 @@ export function QueueView({
               type="button"
               disabled={rowBusyId === group.key}
               onClick={() => void handleGroupRetry(group)}
-              className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
             >
-              <RefreshCw className={`h-2.5 w-2.5 ${rowBusyId === group.key ? "animate-spin" : ""}`} />
+              <RefreshCw className={`h-3 w-3 ${rowBusyId === group.key ? "animate-spin" : ""}`} />
             </button>
           )}
 
           <button
             type="button"
             onClick={() => onSelectJob(group.primaryJob)}
-            className={`rounded-full border px-1.5 py-0.5 text-[9px] font-semibold uppercase ${statusColorClasses(group.status)}`}
+            className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold uppercase ${statusColorClasses(group.status)}`}
           >
             {badgePrefix}
             {group.status === "published" ? "Live" : group.status.replace(/_/g, " ")}
@@ -431,10 +431,10 @@ export function QueueView({
   ];
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-3.5">
       {/* Unified Compact Toolbar */}
-      <div className="vsp-card flex flex-wrap items-center justify-between gap-2 p-2.5">
-        <div className="flex flex-wrap items-center gap-1.5">
+      <div className="vsp-card flex flex-wrap items-center justify-between gap-2.5 p-3">
+        <div className="flex flex-wrap items-center gap-2">
           {filterTabs.map(pill => {
             const active = statusFilter === pill.id;
             return (
@@ -445,7 +445,7 @@ export function QueueView({
                   setStatusFilter(pill.id);
                   setSelectedGroupKeys([]);
                 }}
-                className={`vsp-transition vsp-press inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
+                className={`vsp-transition vsp-press inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[13px] font-medium ${
                   active
                     ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-hover)] font-semibold"
                     : "border-transparent bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -453,7 +453,7 @@ export function QueueView({
               >
                 <span>{pill.label}</span>
                 <span
-                  className={`rounded px-1 font-mono-num text-[10px] font-semibold ${
+                  className={`rounded px-1.5 py-0.5 font-mono-num text-xs font-semibold ${
                     pill.id === "attention" && pill.count > 0
                       ? "bg-rose-500/20 text-rose-400"
                       : "text-[var(--text-muted)]"
@@ -466,7 +466,7 @@ export function QueueView({
           })}
 
           {queueCounts.nextSlot && (
-            <span className="hidden md:inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2 py-1 font-mono-num text-[10px] text-[var(--text-muted)]">
+            <span className="hidden md:inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2.5 py-1.5 font-mono-num text-xs text-[var(--text-muted)]">
               Next: <strong className="text-[var(--text-primary)]">{formatRelativeDateLabel(queueCounts.nextSlot.slice(0, 10), todayIso)} {formatTime12h(queueCounts.nextSlot)}</strong>
             </span>
           )}
@@ -605,31 +605,31 @@ export function QueueView({
       )}
 
       {statusFilter === "all" ? (
-        <div className="grid grid-cols-1 gap-3 xl:grid-cols-2 items-start">
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2 items-start">
           {/* Left Panel: Up Next / Queued */}
           <section className="vsp-card overflow-hidden">
-            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-2">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-4 py-2.5">
               <div className="flex items-center gap-2">
                 <input
                   type="checkbox"
                   aria-label="Select all upcoming queued videos"
                   checked={upcomingRows.length > 0 && upcomingRows.every(r => selectedSet.has(r.key))}
                   onChange={() => toggleKeysBatch(upcomingRows.map(r => r.key))}
-                  className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
+                  className="h-4 w-4 rounded accent-[var(--accent-primary)]"
                 />
-                <h2 className="text-xs font-semibold text-[var(--text-primary)]">Up Next · Queued</h2>
-                <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--accent-hover)]">
+                <h2 className="text-sm font-semibold text-[var(--text-primary)]">Up Next · Queued</h2>
+                <span className="rounded bg-[var(--accent-soft)] px-2 py-0.5 font-mono-num text-xs font-semibold text-[var(--accent-hover)]">
                   {upcomingRows.length}
                 </span>
               </div>
               {queueCounts.nextSlot && (
-                <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                <span className="font-mono-num text-xs text-[var(--text-muted)]">
                   Next {formatRelativeDateLabel(queueCounts.nextSlot.slice(0, 10), todayIso)} · {formatTime12h(queueCounts.nextSlot)}
                 </span>
               )}
             </div>
             {upcomingRows.length === 0 ? (
-              <div className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+              <div className="px-4 py-8 text-center text-sm text-[var(--text-muted)]">
                 No queued or scheduled videos.
               </div>
             ) : (
@@ -641,26 +641,26 @@ export function QueueView({
 
           {/* Right Panel: Recently Published + Views */}
           <section className="vsp-card overflow-hidden">
-            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-2">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-4 py-2.5">
               <div className="flex items-center gap-2">
                 <input
                   type="checkbox"
                   aria-label="Select visible published videos"
                   checked={visiblePublishedSplit.length > 0 && visiblePublishedSplit.every(r => selectedSet.has(r.key))}
                   onChange={() => toggleKeysBatch(visiblePublishedSplit.map(r => r.key))}
-                  className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
+                  className="h-4 w-4 rounded accent-[var(--accent-primary)]"
                 />
-                <h2 className="text-xs font-semibold text-[var(--text-primary)]">Published</h2>
-                <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-emerald-300">
+                <h2 className="text-sm font-semibold text-[var(--text-primary)]">Published</h2>
+                <span className="rounded bg-emerald-500/12 px-2 py-0.5 font-mono-num text-xs font-semibold text-emerald-300">
                   {publishedRows.length}
                 </span>
               </div>
-              <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+              <span className="font-mono-num text-xs text-[var(--text-muted)]">
                 Views &amp; Retention
               </span>
             </div>
             {visiblePublishedSplit.length === 0 ? (
-              <div className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+              <div className="px-4 py-8 text-center text-sm text-[var(--text-muted)]">
                 No published videos match this filter.
               </div>
             ) : (
@@ -669,11 +669,11 @@ export function QueueView({
                   {visiblePublishedSplit.map(g => renderVideoRow(g))}
                 </div>
                 {publishedRows.length > 14 && (
-                  <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3 py-1.5 text-center">
+                  <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-2 text-center">
                     <button
                       type="button"
                       onClick={() => setShowAllPublishedSplit(v => !v)}
-                      className="text-[11px] font-medium text-[var(--accent-hover)] hover:underline"
+                      className="text-xs font-medium text-[var(--accent-hover)] hover:underline"
                     >
                       {showAllPublishedSplit
                         ? "Show top 14 recent published"
@@ -687,25 +687,25 @@ export function QueueView({
         </div>
       ) : (
         <section className="vsp-card overflow-hidden">
-          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-2">
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-4 py-2.5">
             <div className="flex items-center gap-2">
               <input
                 type="checkbox"
                 aria-label="Select all visible videos"
                 checked={allVisibleSelected}
                 onChange={() => toggleKeysBatch(rows.map(r => r.key))}
-                className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
+                className="h-4 w-4 rounded accent-[var(--accent-primary)]"
               />
-              <span className="text-xs font-semibold capitalize text-[var(--text-primary)]">
+              <span className="text-sm font-semibold capitalize text-[var(--text-primary)]">
                 {statusFilter.replace(/_/g, " ")} ({rows.length})
               </span>
             </div>
-            <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+            <span className="font-mono-num text-xs text-[var(--text-muted)]">
               2-column compact view
             </span>
           </div>
           {rows.length === 0 ? (
-            <div className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+            <div className="px-4 py-8 text-center text-sm text-[var(--text-muted)]">
               No matching videos.
             </div>
           ) : (

@@ -309,7 +309,7 @@ export function JobInspectorDrawer({
               rel="noreferrer"
               className="flex items-center justify-between rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400 hover:bg-emerald-500/15"
             >
-              <span className="truncate font-mono">{job.remoteUrl}</span>
+              <span className="truncate tabular-nums">{job.remoteUrl}</span>
               <ExternalLink className="h-3.5 w-3.5 shrink-0 ml-2" />
             </a>
           )}

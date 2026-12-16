@@ -4,6 +4,12 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.9.4 - 2026-12-16
+
+- **Clean Sans-Serif Typography Everywhere**: completely removed `JetBrains Mono` from `web/index.html`, `web/src/styles.css`, and SVG charts, updating `.font-mono-num` to inherit clean `"Inter"` sans-serif with `tabular-nums` alignment across KPI readouts, YPP monetization cards, timestamps, badges, and tables (reserving monospace strictly for literal `<pre><code>` blocks).
+- **Fluid Full-Width Workspace**: removed the `max-w-[1340px]` wrapper cap in `App.tsx` so content expands cleanly across wide/ultrawide displays and grows wider immediately when collapsing the sidebar.
+- **Upscaled Readable Typography & Thumbnails**: increased sidebar rail (`228px`), header titles, video titles (`14px`), thumbnails (`32x48px`), metadata labels (`12px`-`13px`), platform badges, status pills, YPP cards, and Comments reader pane typography across every page for comfortable reading.
+
 ## 1.9.3 - 2026-12-16
 
 - **2-Column Split Calendar & Queue Architecture**: split `CalendarView` Week Agenda into two independent vertical columns (`Mon` through `Thu` left, `Fri` through `Sun` right) so every day sits half-width with zero stretched empty voids, and reworked `QueueView` into a 2-column split panel (`Up Next` left, `Published` with synced views & retention right in `All`, or a compact 2-column grid per status tab).

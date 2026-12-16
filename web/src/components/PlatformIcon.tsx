@@ -225,7 +225,7 @@ export function PlatformIcon({
 
   return (
     <span
-      className={`inline-flex shrink-0 items-center justify-center font-mono font-bold text-white shadow-sm ${boxClass}`}
+      className={`inline-flex shrink-0 items-center justify-center font-sans font-bold text-white shadow-sm ${boxClass}`}
       style={{
         backgroundColor: accent,
         fontSize: Math.max(9, Math.round(svgSize * 0.56)),

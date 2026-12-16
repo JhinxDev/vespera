@@ -635,7 +635,7 @@ export function OverviewView({
                   </span>
                 )}
 
-                <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 font-mono-num text-[11px] font-semibold text-sky-400">
+                <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-3 py-1 font-mono-num text-xs font-semibold text-sky-400">
                   {heroTotals.followers.toLocaleString()} followers
                   {timeSeries.followersGained !== 0 && (
                     <span className={timeSeries.followersGained > 0 ? "text-emerald-400" : "text-rose-400"}>
@@ -644,12 +644,12 @@ export function OverviewView({
                   )}
                 </span>
 
-                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-400 tabular-nums">
+                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-3 py-1 text-xs font-semibold text-emerald-400 tabular-nums">
                   {heroTotals.scheduledCount} queued · {heroTotals.publishedCount} published
                 </span>
               </div>
 
-              <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-num text-xs text-[var(--text-muted)]">
+              <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-num text-[13px] text-[var(--text-muted)]">
                 {range !== "all" && timeSeries.viewsGained > 0 ? (
                   <span>
                     {heroTotals.views.toLocaleString()} lifetime views · ~{timeSeries.viewsPerDay.toLocaleString()} views/day
@@ -693,14 +693,14 @@ export function OverviewView({
           <div className="border-t border-[var(--border-subtle)] pt-4">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-xs font-semibold text-[var(--text-primary)]">Active Platforms</h2>
-                <div className="flex flex-wrap items-center gap-1">
+                <h2 className="text-sm font-semibold text-[var(--text-primary)]">Active Platforms</h2>
+                <div className="flex flex-wrap items-center gap-1.5">
                   {data.channels.map(ch => (
                     <button
                       key={ch.id}
                       type="button"
                       onClick={() => setPlatformChannelId(ch.id)}
-                      className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium ${
                         cardDisplayChannel?.id === ch.id
                           ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold"
                           : "bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
@@ -714,14 +714,14 @@ export function OverviewView({
               <button
                 type="button"
                 onClick={onNavigateChannels}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
-                <Plus className="h-3 w-3" />
+                <Plus className="h-3.5 w-3.5" />
                 {pausedWalletCount > 0 ? `+${pausedWalletCount} Paused · Manage` : "Manage"}
               </button>
             </div>
 
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {activeWalletConns.map(conn => {
                 const def = platformById.get(conn.platform);
                 const metrics = cardChannelGroup?.platforms.find(p => p.platform === conn.platform);
@@ -750,30 +750,30 @@ export function OverviewView({
                     type="button"
                     disabled={!cardDisplayChannel || Boolean(busy)}
                     onClick={() => cardDisplayChannel && void handleQuickConnect(cardDisplayChannel.id, conn.platform)}
-                    className="vsp-subcard vsp-transition group flex items-start justify-between gap-2 p-3 text-left hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-60"
+                    className="vsp-subcard vsp-transition group flex items-start justify-between gap-2.5 p-3.5 text-left hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-60"
                     title={`Launch Edge Connect for ${def?.name ?? conn.platform}`}
                   >
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      <PlatformIcon platformId={conn.platform} platform={def} size="sm" />
+                    <div className="flex items-start gap-3 min-w-0">
+                      <PlatformIcon platformId={conn.platform} platform={def} size="md" />
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                          <span className="truncate text-sm font-semibold text-[var(--text-primary)]">
                             {def?.name ?? conn.platform}
                           </span>
-                          <span className={`text-[10px] font-semibold ${badgeClass}`}>
+                          <span className={`text-xs font-semibold ${badgeClass}`}>
                             {busy ? "Launching..." : stateLabel}
                           </span>
                         </div>
-                        <div className="mt-0.5 truncate font-mono-num text-[11px] text-[var(--text-muted)]">
+                        <div className="mt-0.5 truncate font-mono-num text-xs text-[var(--text-muted)]">
                           {conn.handle}
                         </div>
-                        <div className="mt-1 font-mono-num text-[11px] text-[var(--text-secondary)]">
+                        <div className="mt-1 font-mono-num text-xs text-[var(--text-secondary)]">
                           {metrics?.followers !== undefined ? `${metrics.followers.toLocaleString()} followers` : "0 followers"} ·{" "}
                           {(metrics?.views ?? 0).toLocaleString()} views
                         </div>
                       </div>
                     </div>
-                    <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] opacity-60 transition group-hover:opacity-100 group-hover:text-[var(--accent-primary)]" />
+                    <ArrowUpRight className="h-4 w-4 shrink-0 text-[var(--text-muted)] opacity-60 transition group-hover:opacity-100 group-hover:text-[var(--accent-primary)]" />
                   </button>
                 );
               })}
@@ -885,7 +885,7 @@ export function OverviewView({
                           return (
                             <g key={frac}>
                               <line x1={padL} y1={yy} x2={w - padR} y2={yy} stroke="currentColor" strokeOpacity="0.09" strokeDasharray={frac > 0 ? "3 3" : undefined} />
-                              <text x={padL - 7} y={yy + 3} textAnchor="end" fill="currentColor" fillOpacity="0.45" fontSize="10" fontFamily="JetBrains Mono, monospace">
+                              <text x={padL - 7} y={yy + 3} textAnchor="end" fill="currentColor" fillOpacity="0.45" fontSize="11" fontFamily="Inter, system-ui, sans-serif">
                                 {lbl}
                               </text>
                             </g>
@@ -925,7 +925,7 @@ export function OverviewView({
                                 </title>
                               </rect>
                               {showLabel && (
-                                <text x={cx} y={h - 4} textAnchor="middle" fill="currentColor" fillOpacity={isHot ? 0.9 : 0.48} fontSize="10" fontFamily="JetBrains Mono, monospace">
+                                <text x={cx} y={h - 4} textAnchor="middle" fill="currentColor" fillOpacity={isHot ? 0.9 : 0.48} fontSize="11" fontFamily="Inter, system-ui, sans-serif">
                                   {b.label}
                                 </text>
                               )}
@@ -1132,12 +1132,12 @@ export function OverviewView({
                         <button
                           type="button"
                           onClick={() => onSelectChannel(ch.id)}
-                          className="truncate text-xs font-semibold text-[var(--text-primary)] hover:text-[var(--accent-primary)]"
+                          className="truncate text-sm font-semibold text-[var(--text-primary)] hover:text-[var(--accent-primary)]"
                         >
                           {ch.name}
                         </button>
                         {delta && delta.viewsGained > 0 && (
-                          <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--status-green)]">
+                          <span className="rounded bg-emerald-500/12 px-2 py-0.5 font-mono-num text-xs font-semibold text-[var(--status-green)]">
                             +{delta.viewsGained.toLocaleString()} views ({range.toUpperCase()})
                           </span>
                         )}
@@ -1145,14 +1145,14 @@ export function OverviewView({
                           <button
                             type="button"
                             onClick={() => onNavigateComments(ch.id)}
-                            className="inline-flex items-center gap-1 rounded bg-sky-500/12 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-sky-400 hover:bg-sky-500/20"
+                            className="inline-flex items-center gap-1 rounded bg-sky-500/12 px-2 py-0.5 font-mono-num text-xs font-semibold text-sky-400 hover:bg-sky-500/20"
                           >
-                            <MessageSquare className="h-2.5 w-2.5" />
+                            <MessageSquare className="h-3 w-3" />
                             {unreadCount} unread
                           </button>
                         )}
                       </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono-num text-[11px] text-[var(--text-secondary)]">
+                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono-num text-[13px] text-[var(--text-secondary)]">
                         <span>{(grp?.totalViews ?? 0).toLocaleString()} views</span>
                         <span className="text-[var(--text-muted)]">·</span>
                         <span>{(grp?.totalFollowers ?? 0).toLocaleString()} subs</span>
@@ -1163,7 +1163,7 @@ export function OverviewView({
                             : `${publishedEps} live`}
                         </span>
                       </div>
-                      <div className="mt-0.5 font-mono-num text-[10px] text-[var(--text-muted)]">
+                      <div className="mt-0.5 font-mono-num text-xs text-[var(--text-muted)]">
                         {isAdHoc ? `Ad-hoc · ${nextLine}` : `Daily ${formatTime12h(ch.defaultPostTime)} · ${nextLine}`}
                       </div>
                       {ypp && (
@@ -1173,7 +1173,7 @@ export function OverviewView({
                             onSelectChannel(ch.id);
                             onNavigateAnalytics();
                           }}
-                          className="mt-1 inline-flex items-center gap-1.5 rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--text-secondary)] hover:text-[var(--accent-primary)]"
+                          className="mt-1.5 inline-flex items-center gap-1.5 rounded bg-[var(--bg-surface)] px-2 py-1 font-mono-num text-xs text-[var(--text-secondary)] hover:text-[var(--accent-primary)]"
                         >
                           <span className="font-semibold text-[var(--accent-primary)]">YPP</span>
                           <span>
@@ -1184,9 +1184,9 @@ export function OverviewView({
                       )}
                     </div>
 
-                    <div className="flex shrink-0 flex-col items-end gap-1">
+                    <div className="flex shrink-0 flex-col items-end gap-1.5">
                       <span
-                        className={`rounded-full border px-2 py-0.5 font-mono-num text-[10px] font-semibold ${
+                        className={`rounded-full border px-2.5 py-0.5 font-mono-num text-xs font-semibold ${
                           signedInCount === enabled.length
                             ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
                             : "border-rose-500/35 bg-rose-500/12 text-rose-400"
@@ -1195,7 +1195,7 @@ export function OverviewView({
                         {signedInCount}/{enabled.length} signed in
                       </span>
                       {isAdHoc && (
-                        <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono-num text-[9px] font-medium text-[var(--text-muted)]">
+                        <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-0.5 font-mono-num text-[11px] font-medium text-[var(--text-muted)]">
                           Ad-hoc
                         </span>
                       )}
@@ -1204,7 +1204,7 @@ export function OverviewView({
 
                   {/* Queue Runway Bar (14-day target, or neutral Ad-hoc status) */}
                   {isAdHoc ? (
-                    <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-1.5 text-[10px]">
+                    <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2 text-xs">
                       <span className="text-[var(--text-muted)]">Ad-hoc channel · posted on demand</span>
                       <button
                         type="button"
@@ -1212,15 +1212,15 @@ export function OverviewView({
                           onSelectChannel(ch.id);
                           onOpenNewPost();
                         }}
-                        className="inline-flex items-center gap-0.5 font-semibold text-[var(--accent-primary)] hover:underline"
+                        className="inline-flex items-center gap-1 font-semibold text-[var(--accent-primary)] hover:underline"
                       >
-                        <Plus className="h-2.5 w-2.5" />
+                        <Plus className="h-3 w-3" />
                         Post
                       </button>
                     </div>
                   ) : (
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
                         {runway.days === 0 ? (
                           <span className="font-semibold text-rose-400">No queue scheduled</span>
                         ) : runway.days <= 5 ? (
@@ -1322,7 +1322,7 @@ export function OverviewView({
                     onClick={() => onSelectJob(primaryJob)}
                     className="flex min-w-0 flex-1 items-center gap-3 text-left"
                   >
-                    <div className="flex h-12 w-7 shrink-0 items-center justify-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-black/50">
+                    <div className="flex h-12 w-8 shrink-0 items-center justify-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-black/50">
                       {primaryJob.coverPath ? (
                         <img
                           src={`/api/media/thumb/${primaryJob.id}`}
@@ -1330,15 +1330,15 @@ export function OverviewView({
                           className="h-full w-full object-cover"
                         />
                       ) : (
-                        <Film className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                        <Film className="h-4 w-4 text-[var(--text-muted)]" />
                       )}
                     </div>
                     <div className="min-w-0">
-                      <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                      <div className="truncate text-sm font-semibold text-[var(--text-primary)]">
                         {primaryJob.title}
                       </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono-num text-[11px] text-[var(--text-muted)]">
-                        <span className="font-sans font-medium text-[var(--text-secondary)]">{channelDisplayName}</span>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono-num text-xs text-[var(--text-muted)]">
+                        <span className="font-medium text-[var(--text-secondary)]">{channelDisplayName}</span>
                         <span>·</span>
                         <span className={relativeDay === "Today" ? "text-[var(--accent-primary)] font-semibold" : ""}>
                           {relativeDay} · {formatTime12h(primaryJob.publishAt)}
@@ -1356,10 +1356,10 @@ export function OverviewView({
                             key={j.id}
                             type="button"
                             onClick={() => onSelectJob(j)}
-                            title={`${pDef?.name ?? j.platform}: ${j.status.replace(/_/g, " ")}${j.lastError ? ` — ${formatFriendlyError(j.lastError)}` : ""}`}
+                            title={`${pDef?.name ?? j.platform}: ${j.status.replace(/_/g, " ")}${j.lastError ? ` · ${formatFriendlyError(j.lastError)}` : ""}`}
                             className="relative rounded-md p-0.5 hover:bg-[var(--bg-surface)]"
                           >
-                            <PlatformIcon platformId={j.platform} platform={pDef} size="xs" />
+                            <PlatformIcon platformId={j.platform} platform={pDef} size="sm" />
                             <span
                               className={`absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-1 ring-[var(--bg-elevated)] ${statusDotClass(j.status)}`}
                             />
@@ -1373,16 +1373,16 @@ export function OverviewView({
                         disabled={connectBusy === `job:${issueJobs[0].id}`}
                         onClick={() => void handleQuickFixJob(issueJobs[0])}
                         title={formatFriendlyError(issueJobs[0].lastError) || "Fix issue"}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
                       >
                         {issueJobs[0].status === "needs_login" || issueJobs[0].status === "needs_human_action" ? (
                           <>
-                            <Monitor className="h-3 w-3 text-rose-400" />
+                            <Monitor className="h-3.5 w-3.5 text-rose-400" />
                             Fix Login
                           </>
                         ) : (
                           <>
-                            <RefreshCw className={`h-3 w-3 text-amber-400 ${connectBusy === `job:${issueJobs[0].id}` ? "animate-spin" : ""}`} />
+                            <RefreshCw className={`h-3.5 w-3.5 text-amber-400 ${connectBusy === `job:${issueJobs[0].id}` ? "animate-spin" : ""}`} />
                             Retry
                           </>
                         )}
@@ -1391,7 +1391,7 @@ export function OverviewView({
                     <button
                       type="button"
                       onClick={() => onSelectJob(primaryJob)}
-                      className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold uppercase ${statusColorClasses(badgeStatus)}`}
+                      className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold uppercase ${statusColorClasses(badgeStatus)}`}
                     >
                       {badgePrefix}
                       {badgeStatus.replace(/_/g, " ")}

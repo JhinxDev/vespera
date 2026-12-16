@@ -331,17 +331,17 @@ export function AnalyticsBenchmarksTab({
                   </div>
 
                   {/* Compact Peer Metrics Strip */}
-                  <div className="grid grid-cols-3 gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 font-mono-num text-xs">
+                  <div className="grid grid-cols-3 gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 font-mono-num text-[13px]">
                     <div>
-                      <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Subscribers</div>
+                      <div className="text-[11px] uppercase tracking-wider text-[var(--text-muted)]">Subscribers</div>
                       <div className="font-semibold text-[var(--text-primary)]">{formatCompact(b.subscribers)}</div>
                     </div>
                     <div>
-                      <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Median Short</div>
+                      <div className="text-[11px] uppercase tracking-wider text-[var(--text-muted)]">Median Short</div>
                       <div className="font-semibold text-[var(--status-sky)]">{formatCompact(b.avgRecentViews)}</div>
                     </div>
                     <div>
-                      <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Total Views</div>
+                      <div className="text-[11px] uppercase tracking-wider text-[var(--text-muted)]">Total Views</div>
                       <div className="font-semibold text-[var(--text-primary)]">{formatCompact(b.totalViews)}</div>
                     </div>
                   </div>
@@ -349,21 +349,21 @@ export function AnalyticsBenchmarksTab({
                   {/* Top Outlier Shorts/Videos */}
                   {b.topVideos.length > 0 && (
                     <div className="space-y-1.5">
-                      <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      <div className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                         Top Outlier Hooks
                       </div>
-                      <div className="space-y-1">
+                      <div className="space-y-1.5">
                         {b.topVideos.slice(0, 3).map(vid => (
                           <a
                             key={vid.id}
                             href={vid.url}
                             target="_blank"
                             rel="noreferrer"
-                            className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 px-2.5 py-1.5 text-xs hover:bg-[var(--bg-hover)]"
+                            className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 px-3 py-2 text-[13px] hover:bg-[var(--bg-hover)]"
                           >
                             <span className="min-w-0 truncate text-[var(--text-primary)]">{vid.title}</span>
                             <div className="flex shrink-0 items-center gap-1.5 font-mono-num">
-                              <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                              <span className="rounded bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
                                 {vid.hookStyle}
                               </span>
                               <span className="font-semibold text-[var(--status-green)]">{formatCompact(vid.views)}</span>

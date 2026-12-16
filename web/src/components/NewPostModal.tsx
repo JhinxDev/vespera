@@ -501,7 +501,7 @@ export function NewPostModal({ open, defaultDate, activeChannelId, data, onClose
                 setVideoBytes(undefined);
               }}
               placeholder="/data/media/video.mp4"
-              className="vsp-input w-full rounded-lg px-2.5 py-1 text-xs font-mono"
+              className="vsp-input w-full rounded-lg px-3 py-1.5 text-[13px]"
             />
             {videoBytes !== undefined && (
               <div className="mt-1 text-[10px] text-emerald-400">Uploaded ({formatBytesCompact(videoBytes)})</div>
@@ -556,7 +556,7 @@ export function NewPostModal({ open, defaultDate, activeChannelId, data, onClose
                 setCoverSha256(undefined);
               }}
               placeholder="/data/media/thumb.jpg"
-              className="vsp-input w-full rounded-lg px-2.5 py-1 text-xs font-mono"
+              className="vsp-input w-full rounded-lg px-3 py-1.5 text-[13px]"
             />
           </div>
         </div>
@@ -592,7 +592,7 @@ export function NewPostModal({ open, defaultDate, activeChannelId, data, onClose
                   value={captionsPath}
                   onChange={e => setCaptionsPath(e.target.value)}
                   placeholder="/data/media/captions.srt"
-                  className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                  className="vsp-input w-full rounded-lg px-3 py-1.5 text-[13px]"
                 />
               </div>
             </div>
