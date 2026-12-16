@@ -4,6 +4,12 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.9.3 - 2026-12-16
+
+- **2-Column Split Calendar & Queue Architecture**: split `CalendarView` Week Agenda into two independent vertical columns (`Mon` through `Thu` left, `Fri` through `Sun` right) so every day sits half-width with zero stretched empty voids, and reworked `QueueView` into a 2-column split panel (`Up Next` left, `Published` with synced views & retention right in `All`, or a compact 2-column grid per status tab).
+- **Master-Detail Comments Split Inbox**: replaced variable-height comment grid cards with a scrollable uniform inbox rail paired with a sticky right-hand Thread, Reactions, Nested Replies, and Always-Ready Reply / AI Draft workspace.
+- **Browser Surface & Typography Polish**: added `overflow-x: clip`, themed text selection, accent caret color, thin custom scrollbars, tactile press feedback, and tightened `Channel Release Readiness` subtitle wrapping on `Overview`.
+
 ## 1.9.2 - 2026-12-16
 
 - **Views Growth Re-Baselining & Clean Shorts Metrics**: detect metric-scope switches between legacy 28-day YouTube summaries and lifetime totals in `buildAnalyticsTimeSeries` so Dec 16 does not show an artificial one-day spike, replace the ascending `LIMIT 200` snapshot history truncation with newest-5000 retention, stop populating `viewedVsSwipedPct` from YouTube Studio Explore channel view-share percentages, and add a one-time cleanup migration for `viewed_vs_swiped_pct`.

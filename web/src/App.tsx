@@ -580,7 +580,7 @@ export function App() {
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                 {data?.mode === "docker" ? "Docker Node" : "Local Node"}
               </span>
-              <span className="font-mono-num">v{data?.version ?? "1.9.2"}</span>
+              <span className="font-mono-num">v{data?.version ?? "1.9.3"}</span>
             </div>
           )}
         </div>

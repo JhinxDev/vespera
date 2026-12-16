@@ -137,6 +137,166 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
 
   const isCurrentPeriod = viewMode === "agenda" ? weekOffset === 0 : monthOffset === 0;
 
+  function renderDayCard(date: string) {
+    const { dow, label } = formatDayHeading(date);
+    const dayVideos = episodesByDate.get(date) ?? [];
+    const isToday = date === todayIso;
+    const perfByKey = new Map(
+      dayVideos.map(g => [g.key, resolveGroupPerformance(g, metricIndex)]),
+    );
+    let dayTotalViews = 0;
+    let dayHasSyncedMetrics = false;
+    for (const g of dayVideos) {
+      const p = perfByKey.get(g.key);
+      if (p) {
+        dayTotalViews += p.views;
+        dayHasSyncedMetrics = true;
+      }
+    }
+
+    return (
+      <section
+        key={date}
+        id={`cal-day-${date}`}
+        className={`vsp-card overflow-hidden ${isToday ? "border-[var(--accent-primary)]/60" : ""}`}
+      >
+        <div className="flex items-center justify-between gap-2 bg-[var(--bg-elevated)]/70 px-3 py-1.5 border-b border-[var(--border-subtle)]">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            <span
+              className={`rounded px-1.5 py-0.5 font-mono-num text-[10px] font-semibold uppercase ${
+                isToday ? "bg-[var(--accent-primary)] text-white" : "bg-[var(--accent-soft)] text-[var(--accent-hover)]"
+              }`}
+            >
+              {dow}
+            </span>
+            <h3 className="text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+              {label}{isToday ? " · Today" : ""}
+            </h3>
+            <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+              {dayVideos.length === 0 ? "Empty" : `${dayVideos.length} vid`}
+            </span>
+            {dayHasSyncedMetrics && (
+              <span className="inline-flex items-center gap-1 rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-emerald-300">
+                <Eye className="h-2.5 w-2.5" />
+                {dayTotalViews.toLocaleString()} views
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenNewPost(date)}
+            className="vsp-press inline-flex items-center gap-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          >
+            <Plus className="h-2.5 w-2.5" />
+            Add
+          </button>
+        </div>
+
+        {dayVideos.length > 0 && (
+          <div className="divide-y divide-[var(--border-subtle)]">
+            {dayVideos.map(group => {
+              const perf = perfByKey.get(group.key);
+              const visiblePlatforms = showCancelled ? group.jobs : group.activeJobs;
+              const perfTitle = perf
+                ? perf.breakdown
+                    .map(
+                      b =>
+                        `${platformById.get(b.platform)?.name ?? b.platform}: ${b.views.toLocaleString()} views, ${b.likes} likes${b.retentionPct !== undefined ? `, ${b.retentionPct}% avg viewed` : ""}`,
+                    )
+                    .join(" · ")
+                : "";
+              return (
+                <div
+                  key={group.key}
+                  onClick={() => onSelectJob(group.primaryJob)}
+                  className="vsp-transition flex cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 hover:bg-[var(--bg-hover)]"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <div className="flex h-8 w-5 shrink-0 items-center justify-center overflow-hidden rounded border border-[var(--border-subtle)] bg-black/50">
+                      {group.primaryJob.coverPath ? (
+                        <img
+                          src={`/api/media/thumb/${group.primaryJob.id}`}
+                          alt=""
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <Film className="h-3 w-3 text-[var(--text-muted)]" />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-xs font-medium text-[var(--text-primary)]">
+                        {group.title}
+                      </div>
+                      <div className="flex items-center gap-1 font-mono-num text-[10px] text-[var(--text-muted)] truncate">
+                        <span className="font-sans font-semibold text-[var(--accent-hover)]">
+                          {channelNameById.get(group.channelId) ?? group.channelId}
+                        </span>
+                        {group.episode && <span>· {group.episode}</span>}
+                        <span>· {formatTime12h(group.publishAt)}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div
+                    className="flex shrink-0 items-center gap-1.5"
+                    onClick={e => e.stopPropagation()}
+                  >
+                    {perf && (perf.views > 0 || group.status === "published") && (
+                      <div
+                        title={perfTitle}
+                        className="flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono-num text-[10px]"
+                      >
+                        <Eye className="h-2.5 w-2.5 text-emerald-400" />
+                        <span className="font-semibold text-emerald-300">
+                          {formatCompactMetric(perf.views)}
+                        </span>
+                        {perf.retentionPct !== undefined && (
+                          <span className="hidden sm:inline text-[var(--text-muted)]">· {Math.round(perf.retentionPct)}%</span>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-0.5">
+                      {visiblePlatforms.map(job => {
+                        const pDef = platformById.get(job.platform);
+                        return (
+                          <button
+                            key={job.id}
+                            type="button"
+                            onClick={() => onSelectJob(job)}
+                            title={`${pDef?.name ?? job.platform} (${job.handle}) · ${job.status.replace(/_/g, " ")}`}
+                            className="relative rounded p-0.5 hover:bg-[var(--bg-elevated)]"
+                          >
+                            <PlatformIcon platformId={job.platform} platform={pDef} size="xs" />
+                            <span
+                              className={`absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full ring-1 ring-[var(--bg-surface)] ${statusDotClass(job.status)}`}
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onSelectJob(group.primaryJob)}
+                      className={`rounded-full border px-1.5 py-0.5 text-[9px] font-semibold uppercase ${statusColorClasses(group.status)}`}
+                    >
+                      {group.isOverdue
+                        ? "Overdue"
+                        : group.status === "published"
+                          ? "Live"
+                          : group.status.replace(/_/g, " ")}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    );
+  }
+
   return (
     <div className="space-y-2.5">
       {/* Slim Toolbar */}
@@ -261,168 +421,13 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
       </div>
 
       {viewMode === "agenda" ? (
-        <div className="space-y-1.5">
-          {weekDates.map(date => {
-            const { dow, label } = formatDayHeading(date);
-            const dayVideos = episodesByDate.get(date) ?? [];
-            const isToday = date === todayIso;
-            const perfByKey = new Map(
-              dayVideos.map(g => [g.key, resolveGroupPerformance(g, metricIndex)]),
-            );
-            let dayTotalViews = 0;
-            let dayHasSyncedMetrics = false;
-            for (const g of dayVideos) {
-              const p = perfByKey.get(g.key);
-              if (p) {
-                dayTotalViews += p.views;
-                dayHasSyncedMetrics = true;
-              }
-            }
-
-            return (
-              <section
-                key={date}
-                id={`cal-day-${date}`}
-                className={`vsp-card overflow-hidden ${isToday ? "border-[var(--accent-primary)]/60" : ""}`}
-              >
-                <div className="flex items-center justify-between gap-2 bg-[var(--bg-elevated)]/60 px-3 py-1.5 border-b border-[var(--border-subtle)]">
-                  <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <span
-                      className={`rounded px-1.5 py-0.5 font-mono-num text-[10px] font-semibold uppercase ${
-                        isToday ? "bg-[var(--accent-primary)] text-white" : "bg-[var(--accent-soft)] text-[var(--accent-hover)]"
-                      }`}
-                    >
-                      {dow}
-                    </span>
-                    <h3 className="text-xs font-semibold text-[var(--text-primary)] tabular-nums">
-                      {label}{isToday ? " · Today" : ""}
-                    </h3>
-                    <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
-                      {dayVideos.length === 0 ? "No videos" : `${dayVideos.length} video${dayVideos.length === 1 ? "" : "s"}`}
-                    </span>
-                    {dayHasSyncedMetrics && (
-                      <span className="inline-flex items-center gap-1 rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-emerald-300">
-                        <Eye className="h-2.5 w-2.5" />
-                        {dayTotalViews.toLocaleString()} views
-                      </span>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onOpenNewPost(date)}
-                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  >
-                    <Plus className="h-2.5 w-2.5" />
-                    Add
-                  </button>
-                </div>
-
-                {dayVideos.length > 0 && (
-                  <div className="divide-y divide-[var(--border-subtle)]">
-                    {dayVideos.map(group => {
-                      const perf = perfByKey.get(group.key);
-                      const visiblePlatforms = showCancelled ? group.jobs : group.activeJobs;
-                      const perfTitle = perf
-                        ? perf.breakdown
-                            .map(
-                              b =>
-                                `${platformById.get(b.platform)?.name ?? b.platform}: ${b.views.toLocaleString()} views, ${b.likes} likes${b.retentionPct !== undefined ? `, ${b.retentionPct}% avg viewed` : ""}`,
-                            )
-                            .join(" · ")
-                        : "";
-                      return (
-                        <div
-                          key={group.key}
-                          onClick={() => onSelectJob(group.primaryJob)}
-                          className="vsp-transition flex cursor-pointer items-center justify-between gap-3 px-3 py-1.5 hover:bg-[var(--bg-hover)]"
-                        >
-                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                            <div className="flex h-8 w-5 shrink-0 items-center justify-center overflow-hidden rounded border border-[var(--border-subtle)] bg-black/50">
-                              {group.primaryJob.coverPath ? (
-                                <img
-                                  src={`/api/media/thumb/${group.primaryJob.id}`}
-                                  alt=""
-                                  className="h-full w-full object-cover"
-                                />
-                              ) : (
-                                <Film className="h-3 w-3 text-[var(--text-muted)]" />
-                              )}
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate text-xs font-medium text-[var(--text-primary)]">
-                                {group.title}
-                              </div>
-                              <div className="flex items-center gap-1.5 font-mono-num text-[10px] text-[var(--text-muted)]">
-                                <span className="font-sans font-semibold text-[var(--accent-hover)]">
-                                  {channelNameById.get(group.channelId) ?? group.channelId}
-                                </span>
-                                {group.episode && <span>· {group.episode}</span>}
-                                <span>· {formatTime12h(group.publishAt)}</span>
-                              </div>
-                            </div>
-                          </div>
-
-                          <div
-                            className="flex shrink-0 items-center gap-2.5"
-                            onClick={e => e.stopPropagation()}
-                          >
-                            {perf && (perf.views > 0 || group.status === "published") && (
-                              <div
-                                title={perfTitle}
-                                className="hidden sm:flex items-center gap-1.5 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono-num text-[10px]"
-                              >
-                                <Eye className="h-2.5 w-2.5 text-emerald-400" />
-                                <span className="font-semibold text-emerald-300">
-                                  {perf.views.toLocaleString()}
-                                </span>
-                                {perf.retentionPct !== undefined ? (
-                                  <span className="text-[var(--text-muted)]">· {perf.retentionPct}%</span>
-                                ) : perf.likes > 0 ? (
-                                  <span className="text-[var(--text-muted)]">· {perf.likes}♥</span>
-                                ) : null}
-                              </div>
-                            )}
-
-                            <div className="flex items-center gap-1">
-                              {visiblePlatforms.map(job => {
-                                const pDef = platformById.get(job.platform);
-                                return (
-                                  <button
-                                    key={job.id}
-                                    type="button"
-                                    onClick={() => onSelectJob(job)}
-                                    title={`${pDef?.name ?? job.platform} (${job.handle}) · ${job.status.replace(/_/g, " ")}`}
-                                    className="relative rounded p-0.5 hover:bg-[var(--bg-elevated)]"
-                                  >
-                                    <PlatformIcon platformId={job.platform} platform={pDef} size="xs" />
-                                    <span
-                                      className={`absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full ring-1 ring-[var(--bg-surface)] ${statusDotClass(job.status)}`}
-                                    />
-                                  </button>
-                                );
-                              })}
-                            </div>
-
-                            <button
-                              type="button"
-                              onClick={() => onSelectJob(group.primaryJob)}
-                              className={`rounded-full border px-2 py-0.5 text-[9px] font-semibold uppercase ${statusColorClasses(group.status)}`}
-                            >
-                              {group.isOverdue
-                                ? "Overdue"
-                                : group.status === "published"
-                                  ? "Live"
-                                  : group.status.replace(/_/g, " ")}
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </section>
-            );
-          })}
+        <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2 items-start">
+          <div className="flex flex-col gap-2 min-w-0">
+            {weekDates.slice(0, 4).map(date => renderDayCard(date))}
+          </div>
+          <div className="flex flex-col gap-2 min-w-0">
+            {weekDates.slice(4, 7).map(date => renderDayCard(date))}
+          </div>
         </div>
       ) : (
         <div className="vsp-card p-3">
