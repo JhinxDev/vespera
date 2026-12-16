@@ -28,6 +28,7 @@ function makeTestChannels(): ChannelConfig[] {
       name: "Channel Alpha",
       timezone: "America/New_York",
       defaultPostTime: "10:00",
+      cadenceMode: "scheduled",
       profileDir: "alpha",
       connections: [
         {

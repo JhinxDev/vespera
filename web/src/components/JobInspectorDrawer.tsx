@@ -1,7 +1,7 @@
 import { CheckCircle2, ChevronDown, ChevronRight, ExternalLink, Monitor, Play, RefreshCw, ShieldAlert, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, formatBytesCompact, formatFriendlyError, formatRelativeTime, statusColorClasses } from "../api";
-import type { JobStatus, LiveBrowserSession, PlatformDefinition, PublishAttempt, PublishJob } from "../types";
+import type { JobStatus, LiveBrowserSession, PlatformDefinition, PublishAttempt, PublishJob, YouTubeVisibility } from "../types";
 import { PlatformBadge } from "./PlatformPill";
 import type { NotifyFn } from "./ToastStack";
 
@@ -37,6 +37,7 @@ export function JobInspectorDrawer({ job, platformDef, onClose, onOpenLiveBrowse
   const [tags, setTags] = useState("");
   const [category, setCategory] = useState("");
   const [videoLanguage, setVideoLanguage] = useState("");
+  const [visibility, setVisibility] = useState<YouTubeVisibility>("public");
   const [subreddit, setSubreddit] = useState("");
   const [status, setStatus] = useState<JobStatus>("queued");
   const [targetDate, setTargetDate] = useState("");
@@ -62,6 +63,7 @@ export function JobInspectorDrawer({ job, platformDef, onClose, onOpenLiveBrowse
     setTags((job.payload.tags ?? []).join(", "));
     setCategory(job.payload.category ?? "");
     setVideoLanguage(job.payload.videoLanguage ?? "");
+    setVisibility(job.payload.visibility ?? "public");
     setSubreddit(job.payload.subreddit ?? "");
     setStatus(job.status);
     setTargetDate(job.targetDate);
@@ -122,6 +124,7 @@ export function JobInspectorDrawer({ job, platformDef, onClose, onOpenLiveBrowse
                 tags: parsedTags,
                 category: category.trim() || undefined,
                 videoLanguage: videoLanguage.trim() || undefined,
+                visibility,
               }
             : {}),
           subreddit: subreddit.trim() || undefined,
@@ -214,6 +217,11 @@ export function JobInspectorDrawer({ job, platformDef, onClose, onOpenLiveBrowse
                 <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusColorClasses(job.status)}`}>
                   {job.status.replace(/_/g, " ")}
                 </span>
+                {job.platform === "youtube" && job.payload.visibility && job.payload.visibility !== "public" && (
+                  <span className="rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
+                    {job.payload.visibility}
+                  </span>
+                )}
               </div>
               <p className="text-xs text-[var(--text-muted)] font-mono-num">
                 {job.channelId} · {job.episode} · {formatBytesCompact(job.videoBytes)}
@@ -400,7 +408,7 @@ export function JobInspectorDrawer({ job, platformDef, onClose, onOpenLiveBrowse
                     className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
                   />
                 </div>
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                   <div>
                     <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">Category</label>
                     <input
@@ -420,6 +428,19 @@ export function JobInspectorDrawer({ job, platformDef, onClose, onOpenLiveBrowse
                       onChange={e => setVideoLanguage(e.target.value)}
                       className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
                     />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">Visibility</label>
+                    <select
+                      aria-label="YouTube visibility"
+                      value={visibility}
+                      onChange={e => setVisibility(e.target.value as YouTubeVisibility)}
+                      className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                    >
+                      <option value="public">Public</option>
+                      <option value="unlisted">Unlisted</option>
+                      <option value="private">Private</option>
+                    </select>
                   </div>
                 </div>
               </div>

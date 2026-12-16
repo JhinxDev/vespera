@@ -14,6 +14,7 @@ import type {
   BenchmarkVideoSample,
   ChannelAnalyticsSnapshot,
   ChannelBenchmark,
+  ChannelCadenceMode,
   ChannelComment,
   ChannelConfig,
   ChannelConnection,
@@ -89,6 +90,7 @@ export interface UpsertChannelInput {
   groupId?: string;
   timezone?: string;
   defaultPostTime?: string;
+  cadenceMode?: ChannelCadenceMode;
   profileDir?: string;
 }
 
@@ -180,6 +182,7 @@ export class VesperaStore {
         group_id TEXT,
         timezone TEXT NOT NULL,
         default_post_time TEXT NOT NULL,
+        cadence_mode TEXT NOT NULL DEFAULT 'scheduled',
         profile_dir TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -497,6 +500,11 @@ export class VesperaStore {
       CREATE INDEX IF NOT EXISTS idx_channel_comments_channel ON channel_comments(channel_id, platform, last_synced_at DESC);
     `);
 
+    const channelColumns = this.db.prepare("PRAGMA table_info(channels)").all() as Array<{ name?: string }>;
+    if (!channelColumns.some(col => col.name === "cadence_mode")) {
+      this.db.exec("ALTER TABLE channels ADD COLUMN cadence_mode TEXT NOT NULL DEFAULT 'scheduled';");
+    }
+
     const jobColumns = this.db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name?: string }>;
     if (!jobColumns.some(col => col.name === "next_retry_at")) {
       this.db.exec("ALTER TABLE jobs ADD COLUMN next_retry_at TEXT;");
@@ -514,6 +522,8 @@ export class VesperaStore {
     if (!commentColumns.some(col => col.name === "replies_json")) {
       this.db.exec("ALTER TABLE channel_comments ADD COLUMN replies_json TEXT NOT NULL DEFAULT '[]';");
     }
+
+    this.markSelfAuthoredCommentsHandled();
   }
 
   // ---------------- Platforms ----------------
@@ -723,6 +733,7 @@ export class VesperaStore {
       groupId: row.group_id ? String(row.group_id) : undefined,
       timezone: String(row.timezone),
       defaultPostTime: String(row.default_post_time),
+      cadenceMode: String(row.cadence_mode ?? "scheduled") === "ad_hoc" ? "ad_hoc" : "scheduled",
       profileDir: String(row.profile_dir),
       connections: connByChannel.get(String(row.id)) ?? [],
       createdAt: String(row.created_at),
@@ -746,15 +757,20 @@ export class VesperaStore {
     const existing = this.getChannel(cleanId);
     const now = new Date().toISOString();
     const profileDir = input.profileDir?.trim() || existing?.profileDir || join(this.profilesDir, cleanId);
+    const cadenceMode: ChannelCadenceMode =
+      input.cadenceMode === "ad_hoc" || input.cadenceMode === "scheduled"
+        ? input.cadenceMode
+        : existing?.cadenceMode ?? "scheduled";
 
     this.db.prepare(`
-      INSERT INTO channels (id, name, group_id, timezone, default_post_time, profile_dir, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO channels (id, name, group_id, timezone, default_post_time, cadence_mode, profile_dir, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         group_id = excluded.group_id,
         timezone = excluded.timezone,
         default_post_time = excluded.default_post_time,
+        cadence_mode = excluded.cadence_mode,
         profile_dir = excluded.profile_dir,
         updated_at = excluded.updated_at
     `).run(
@@ -763,12 +779,53 @@ export class VesperaStore {
       input.groupId ?? existing?.groupId ?? null,
       input.timezone ?? existing?.timezone ?? "America/New_York",
       input.defaultPostTime ?? existing?.defaultPostTime ?? "10:00",
+      cadenceMode,
       profileDir,
       existing?.createdAt ?? now,
       now,
     );
 
     return this.getChannel(cleanId)!;
+  }
+
+  updateChannelFields(
+    id: string,
+    patch: Partial<{
+      name: string;
+      groupId: string | null;
+      timezone: string;
+      defaultPostTime: string;
+      cadenceMode: ChannelCadenceMode;
+    }>,
+  ): ChannelConfig | undefined {
+    const existing = this.getChannel(id);
+    if (!existing) return undefined;
+    const now = new Date().toISOString();
+    const nextCadence: ChannelCadenceMode =
+      patch.cadenceMode === "ad_hoc" || patch.cadenceMode === "scheduled"
+        ? patch.cadenceMode
+        : existing.cadenceMode;
+    this.db
+      .prepare(`
+        UPDATE channels SET
+          name = ?,
+          group_id = ?,
+          timezone = ?,
+          default_post_time = ?,
+          cadence_mode = ?,
+          updated_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
+        patch.groupId === undefined ? existing.groupId ?? null : patch.groupId,
+        patch.timezone !== undefined ? patch.timezone.trim() || existing.timezone : existing.timezone,
+        patch.defaultPostTime !== undefined ? patch.defaultPostTime.trim() || existing.defaultPostTime : existing.defaultPostTime,
+        nextCadence,
+        now,
+        existing.id,
+      );
+    return this.getChannel(existing.id);
   }
 
   deleteChannel(id: string): boolean {
@@ -1454,6 +1511,7 @@ export class VesperaStore {
         groupId: ch.groupId,
         timezone: ch.timezone,
         defaultPostTime: ch.defaultPostTime,
+        cadenceMode: ch.cadenceMode,
         profileDir: ch.profileDir,
       });
       for (const conn of ch.connections ?? []) {
@@ -1472,6 +1530,7 @@ export class VesperaStore {
         connCount += 1;
       }
     }
+    this.markSelfAuthoredCommentsHandled();
     return { channels: doc.channels?.length ?? 0, connections: connCount };
   }
 
@@ -1525,6 +1584,10 @@ export class VesperaStore {
             caption: target.caption,
             postText: target.postText,
             hashtags: target.hashtags,
+            tags: target.tags,
+            category: target.category,
+            videoLanguage: target.videoLanguage,
+            visibility: target.visibility,
             subreddit: target.subreddit,
             madeForKids: target.madeForKids ?? false,
             aiDisclosure:
@@ -2735,6 +2798,8 @@ export class VesperaStore {
     ownerRepliedAt?: string;
     replies?: CommentReplyItem[];
     authoritativeReplyState?: boolean;
+    isRead?: boolean;
+    isHandled?: boolean;
     syncedAt?: string;
   }): { comment: ChannelComment; created: boolean } {
     const platform = input.platform.trim().toLowerCase();
@@ -2803,6 +2868,15 @@ export class VesperaStore {
       ? Boolean(input.repliedByOwner || ownerReplyText || mergedReplies.some(r => r.isOwnerReply))
       : Boolean(existing?.repliedByOwner || input.repliedByOwner || mergedReplies.some(r => r.isOwnerReply));
 
+    const channelForOwner = this.getChannel(input.channelId);
+    const isSelfAuthor = this.isCommentAuthoredByChannel(
+      input.authorName,
+      input.authorHandle,
+      channelForOwner,
+    );
+    const nextIsRead = Boolean(existing?.isRead || input.isRead || isSelfAuthor);
+    const nextIsHandled = Boolean(existing?.isHandled || input.isHandled || isSelfAuthor);
+
     const record: ChannelComment = {
       id: existing?.id ?? randomUUID(),
       channelId: input.channelId,
@@ -2825,9 +2899,9 @@ export class VesperaStore {
       repliedByOwner,
       ownerReplyText,
       ownerRepliedAt,
-      isRead: existing?.isRead ?? false,
+      isRead: nextIsRead,
       isDismissed: existing?.isDismissed ?? false,
-      isHandled: existing?.isHandled ?? false,
+      isHandled: nextIsHandled,
       replies: mergedReplies,
       firstSeenAt: existing?.firstSeenAt ?? now,
       lastSyncedAt: now,
@@ -2859,6 +2933,8 @@ export class VesperaStore {
           replied_by_owner = excluded.replied_by_owner,
           owner_reply_text = CASE WHEN channel_comments.owner_reply_text != '' THEN channel_comments.owner_reply_text ELSE excluded.owner_reply_text END,
           owner_replied_at = COALESCE(channel_comments.owner_replied_at, excluded.owner_replied_at),
+          is_read = CASE WHEN excluded.is_read = 1 THEN 1 ELSE channel_comments.is_read END,
+          is_handled = CASE WHEN excluded.is_handled = 1 THEN 1 ELSE channel_comments.is_handled END,
           replies_json = excluded.replies_json,
           last_synced_at = excluded.last_synced_at
       `)
@@ -3014,20 +3090,65 @@ export class VesperaStore {
     };
   }
 
+  private isCommentAuthoredByChannel(
+    authorName: string,
+    authorHandle: string | undefined,
+    channel: ChannelConfig | undefined,
+  ): boolean {
+    if (!channel) return false;
+    const norm = (raw?: string) => (raw ?? "").trim().replace(/^@+|^u\//i, "").toLowerCase().replace(/\s+/g, " ");
+    const slug = (raw?: string) => norm(raw).replace(/[^a-z0-9]/g, "");
+    const authorTokens = [norm(authorHandle), norm(authorName)].filter(Boolean);
+    const ownerTokens = [
+      norm(channel.name),
+      ...channel.connections.map(c => norm(c.handle)),
+    ].filter(Boolean);
+    for (const a of authorTokens) {
+      for (const o of ownerTokens) {
+        if (a === o) return true;
+        const aSlug = slug(a);
+        const oSlug = slug(o);
+        if (aSlug.length >= 4 && aSlug === oSlug) return true;
+      }
+    }
+    return false;
+  }
+
+  markSelfAuthoredCommentsHandled(): number {
+    const channelsById = new Map(this.listChannels().map(ch => [ch.id, ch]));
+    const rows = this.db
+      .prepare("SELECT id, channel_id, author_name, author_handle FROM channel_comments WHERE is_handled = 0 OR is_read = 0")
+      .all() as Array<{ id: string; channel_id: string; author_name: string; author_handle: string }>;
+    let updated = 0;
+    const stmt = this.db.prepare("UPDATE channel_comments SET is_handled = 1, is_read = 1 WHERE id = ?");
+    for (const row of rows) {
+      const ch = channelsById.get(String(row.channel_id));
+      if (this.isCommentAuthoredByChannel(String(row.author_name ?? ""), String(row.author_handle ?? ""), ch)) {
+        stmt.run(row.id);
+        updated += 1;
+      }
+    }
+    return updated;
+  }
+
   commentSummary(channelId?: string): CommentInboxSummary {
     const scoped = channelId && channelId !== "all";
     const whereActive = scoped ? "WHERE is_dismissed = 0 AND channel_id = ?" : "WHERE is_dismissed = 0";
     const whereDismissed = scoped ? "WHERE is_dismissed = 1 AND channel_id = ?" : "WHERE is_dismissed = 1";
+    const selectCols = `
+      COUNT(*) AS totalCount,
+      SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unreadCount,
+      SUM(CASE WHEN is_read = 0 AND replied_by_owner = 0 AND is_handled = 0 THEN 1 ELSE 0 END) AS unreadNeedsReplyCount,
+      SUM(CASE WHEN replied_by_owner = 0 AND is_handled = 0 THEN 1 ELSE 0 END) AS needsReplyCount,
+      SUM(CASE WHEN is_handled = 1 THEN 1 ELSE 0 END) AS handledCount,
+      MAX(last_synced_at) AS lastSyncedAt
+    `;
     const row = (scoped
       ? this.db
-          .prepare(
-            `SELECT COUNT(*) AS totalCount, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unreadCount, SUM(CASE WHEN replied_by_owner = 0 AND is_handled = 0 THEN 1 ELSE 0 END) AS needsReplyCount, SUM(CASE WHEN is_handled = 1 THEN 1 ELSE 0 END) AS handledCount, MAX(last_synced_at) AS lastSyncedAt FROM channel_comments ${whereActive}`,
-          )
+          .prepare(`SELECT ${selectCols} FROM channel_comments ${whereActive}`)
           .get(channelId)
       : this.db
-          .prepare(
-            `SELECT COUNT(*) AS totalCount, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unreadCount, SUM(CASE WHEN replied_by_owner = 0 AND is_handled = 0 THEN 1 ELSE 0 END) AS needsReplyCount, SUM(CASE WHEN is_handled = 1 THEN 1 ELSE 0 END) AS handledCount, MAX(last_synced_at) AS lastSyncedAt FROM channel_comments ${whereActive}`,
-          )
+          .prepare(`SELECT ${selectCols} FROM channel_comments ${whereActive}`)
           .get()) as Record<string, unknown>;
     const disRow = (scoped
       ? this.db.prepare(`SELECT COUNT(*) AS dismissedCount FROM channel_comments ${whereDismissed}`).get(channelId)
@@ -3035,6 +3156,7 @@ export class VesperaStore {
     return {
       totalCount: Number(row?.totalCount ?? 0),
       unreadCount: Number(row?.unreadCount ?? 0),
+      unreadNeedsReplyCount: Number(row?.unreadNeedsReplyCount ?? 0),
       needsReplyCount: Number(row?.needsReplyCount ?? 0),
       handledCount: Number(row?.handledCount ?? 0),
       dismissedCount: Number(disRow?.dismissedCount ?? 0),

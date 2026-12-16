@@ -5,8 +5,11 @@ import type {
   ChannelAnalyticsGroup,
   ChannelPlatformAnalytics,
   RecentPublishedPerformance,
+  SeriesCohortSummary,
   VideoAnalyticsMetric,
   VideoIntelligenceReport,
+  YouTubeMonetizationProgress,
+  YouTubeMonetizationSnapshot,
 } from "../types.js";
 import { buildAnalyticsTimeSeries } from "./timeseries.js";
 
@@ -121,6 +124,7 @@ export function buildVideoIntelligence(
       channelName: ch.name,
       timezone: ch.timezone,
       defaultPostTime: ch.defaultPostTime,
+      cadenceMode: ch.cadenceMode,
       totalFollowers,
       totalViews,
       totalLikes,
@@ -369,6 +373,234 @@ export function buildVideoIntelligence(
     takeaways.push(`${crossPlatformGaps.length} episode items are missing at least one active channel platform.`);
   }
 
+  // Build Series Cohort comparison (V2, V3, V4...) from published YouTube jobs + synced metrics.
+  const cohortBuckets = new Map<
+    string,
+    {
+      channelId: string;
+      cohort: string;
+      episodeCount: number;
+      viewsList: number[];
+      engList: number[];
+      vvsList: number[];
+      retList: number[];
+      firstDate: string;
+      lastDate: string;
+    }
+  >();
+  for (const j of jobs) {
+    if (j.status !== "published" || j.platform !== "youtube") continue;
+    const mCohort = /^(V\d+|EP\d+|S\d+)/i.exec((j.episode ?? "").trim());
+    if (!mCohort) continue;
+    const cohort = mCohort[1].toUpperCase();
+    const key = `${j.channelId}:${cohort}`;
+    const bucket = cohortBuckets.get(key) ?? {
+      channelId: j.channelId,
+      cohort,
+      episodeCount: 0,
+      viewsList: [],
+      engList: [],
+      vvsList: [],
+      retList: [],
+      firstDate: j.targetDate,
+      lastDate: j.targetDate,
+    };
+    bucket.episodeCount += 1;
+    if (j.targetDate < bucket.firstDate) bucket.firstDate = j.targetDate;
+    if (j.targetDate > bucket.lastDate) bucket.lastDate = j.targetDate;
+
+    const matched =
+      (j.remoteId ? metricByRemote.get(`${j.channelId}:youtube:${j.remoteId}`) : undefined) ??
+      metricByTitle.get(`${j.channelId}:youtube:${normalizeTitleKey(j.title)}`);
+    if (matched) {
+      bucket.viewsList.push(matched.views);
+      bucket.engList.push(matched.engagementRate);
+      if (typeof matched.viewedVsSwipedPct === "number") bucket.vvsList.push(matched.viewedVsSwipedPct);
+      if (typeof matched.retentionPct === "number") bucket.retList.push(matched.retentionPct);
+    }
+    cohortBuckets.set(key, bucket);
+  }
+
+  const cohorts: SeriesCohortSummary[] = Array.from(cohortBuckets.values())
+    .map(b => {
+      const sortedV = [...b.viewsList].sort((a, c) => a - c);
+      const totalV = sortedV.reduce((s, v) => s + v, 0);
+      const avgV = sortedV.length > 0 ? Math.round(totalV / sortedV.length) : 0;
+      const mid = Math.floor(sortedV.length / 2);
+      const medV = sortedV.length === 0
+        ? 0
+        : sortedV.length % 2 === 1
+          ? sortedV[mid]
+          : Math.round((sortedV[mid - 1] + sortedV[mid]) / 2);
+      const avgEng = b.engList.length > 0
+        ? Number((b.engList.reduce((s, e) => s + e, 0) / b.engList.length).toFixed(2))
+        : 0;
+      const avgVvs = b.vvsList.length > 0
+        ? Number((b.vvsList.reduce((s, x) => s + x, 0) / b.vvsList.length).toFixed(1))
+        : undefined;
+      const avgRet = b.retList.length > 0
+        ? Number((b.retList.reduce((s, x) => s + x, 0) / b.retList.length).toFixed(1))
+        : undefined;
+      return {
+        channelId: b.channelId,
+        cohort: b.cohort,
+        episodeCount: b.episodeCount,
+        measuredCount: b.viewsList.length,
+        totalViews: totalV,
+        avgViews: avgV,
+        medianViews: medV,
+        avgEngagementRate: avgEng,
+        avgViewedVsSwipedPct: avgVvs,
+        avgRetentionPct: avgRet,
+        firstDate: b.firstDate,
+        lastDate: b.lastDate,
+      };
+    })
+    .sort((a, b) => a.channelId.localeCompare(b.channelId) || a.firstDate.localeCompare(b.firstDate));
+
+  for (const ch of channels) {
+    const chCohorts = cohorts.filter(c => c.channelId === ch.id && c.measuredCount >= 3);
+    if (chCohorts.length >= 2) {
+      const prevC = chCohorts[chCohorts.length - 2];
+      const latestC = chCohorts[chCohorts.length - 1];
+      if (prevC.avgViews > 0 && latestC.avgViews < prevC.avgViews * 0.6) {
+        takeaways.push(
+          `${ch.name} ${latestC.cohort} cohort (${latestC.avgViews.toLocaleString()} avg views) is trailing ${prevC.cohort} (${prevC.avgViews.toLocaleString()} avg views) — audit hooks, pacing, and packaging before scheduling more.`,
+        );
+      }
+    }
+  }
+
+  // Build YouTube Partner Program (YPP) Monetization progress for every YouTube-enabled channel.
+  const cutoff90Iso = new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10);
+  const monetization: YouTubeMonetizationProgress[] = [];
+  for (const ch of channels) {
+    const ytConn = ch.connections.find(c => c.enabled && c.platform === "youtube");
+    if (!ytConn) continue;
+    const grp = channelBreakdown.find(g => g.channelId === ch.id);
+    const ytPlat = grp?.platforms.find(p => p.platform === "youtube");
+    const snap = snapshots.find(s => s.channelId === ch.id && s.platform === "youtube");
+    const rawMon = (snap?.rawJson?.monetization ?? undefined) as Partial<YouTubeMonetizationSnapshot> | undefined;
+
+    const ytJobs90d = jobs.filter(
+      j => j.channelId === ch.id && j.platform === "youtube" && j.status === "published" && j.targetDate >= cutoff90Iso,
+    );
+    let matchedViews90d = 0;
+    for (const j of ytJobs90d) {
+      const m =
+        (j.remoteId ? metricByRemote.get(`${ch.id}:youtube:${j.remoteId}`) : undefined) ??
+        metricByTitle.get(`${ch.id}:youtube:${normalizeTitleKey(j.title)}`);
+      if (m) matchedViews90d += m.views;
+    }
+
+    const ytHist = history
+      .filter(h => h.channelId === ch.id && h.platform === "youtube")
+      .sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
+    let ytSubsPerDay = 0;
+    let ytViewsPerDay = timeSeries.channelDeltas[ch.id]?.viewsPerDay ?? 0;
+    if (ytHist.length >= 2) {
+      const firstH = ytHist[0];
+      const lastH = ytHist[ytHist.length - 1];
+      const daysSpan = Math.max(
+        1,
+        (Date.parse(lastH.capturedAt) - Date.parse(firstH.capturedAt)) / 86_400_000,
+      );
+      if (typeof firstH.followers === "number" && typeof lastH.followers === "number") {
+        ytSubsPerDay = Number((Math.max(0, lastH.followers - firstH.followers) / daysSpan).toFixed(2));
+      }
+      if (typeof firstH.totalViews === "number" && typeof lastH.totalViews === "number" && ytViewsPerDay === 0) {
+        ytViewsPerDay = Math.round(Math.max(0, lastH.totalViews - firstH.totalViews) / daysSpan);
+      }
+    }
+
+    const subscribers = rawMon?.subscribers ?? ytPlat?.followers ?? 0;
+    const watchHours365d = rawMon?.watchHours365d;
+    const shortsViews90d = rawMon?.shortsViews90d ?? (matchedViews90d > 0 ? matchedViews90d : (ytPlat?.views ?? 0));
+    const uploads90d = rawMon?.uploads90d ?? Math.max(ytJobs90d.length, ytPlat?.videos ?? 0);
+
+    const tier1SubTarget = 500 as const;
+    const tier1WatchHoursTarget = 3000 as const;
+    const tier1ShortsViewsTarget = 3_000_000 as const;
+    const tier1UploadsTarget = 3 as const;
+    const tier2SubTarget = 1000 as const;
+    const tier2WatchHoursTarget = 4000 as const;
+    const tier2ShortsViewsTarget = 10_000_000 as const;
+
+    const pct = (val: number, target: number) =>
+      Number(Math.min(100, (Math.max(0, val) / target) * 100).toFixed(2));
+
+    const tier1SubPct = pct(subscribers, tier1SubTarget);
+    const tier1WatchPct = pct(watchHours365d ?? 0, tier1WatchHoursTarget);
+    const tier1ShortsPct = pct(shortsViews90d, tier1ShortsViewsTarget);
+    const tier1SecondaryPct = Math.max(tier1WatchPct, tier1ShortsPct);
+    const tier1Eligible =
+      subscribers >= tier1SubTarget &&
+      uploads90d >= tier1UploadsTarget &&
+      ((watchHours365d ?? 0) >= tier1WatchHoursTarget || shortsViews90d >= tier1ShortsViewsTarget);
+
+    const tier2SubPct = pct(subscribers, tier2SubTarget);
+    const tier2WatchHoursPct = pct(watchHours365d ?? 0, tier2WatchHoursTarget);
+    const tier2ShortsViewsPct = pct(shortsViews90d, tier2ShortsViewsTarget);
+    const tier2BestPath: "shorts_views" | "watch_hours" =
+      tier2WatchHoursPct > tier2ShortsViewsPct ? "watch_hours" : "shorts_views";
+    const tier2SecondaryPct = Math.max(tier2WatchHoursPct, tier2ShortsViewsPct);
+    const tier2Eligible =
+      subscribers >= tier2SubTarget &&
+      ((watchHours365d ?? 0) >= tier2WatchHoursTarget || shortsViews90d >= tier2ShortsViewsTarget);
+
+    const subsRemainingForFull = Math.max(0, tier2SubTarget - subscribers);
+    const shortsViewsRemainingForFull = Math.max(0, tier2ShortsViewsTarget - shortsViews90d);
+    const watchHoursRemainingForFull =
+      watchHours365d !== undefined ? Math.max(0, Number((tier2WatchHoursTarget - watchHours365d).toFixed(1))) : undefined;
+
+    monetization.push({
+      channelId: ch.id,
+      channelName: ch.name,
+      handle: ytConn.handle,
+      dataSource: rawMon?.source === "youtube_studio_earn" ? "youtube_studio_earn" : "estimated_from_sync",
+      lastSyncedAt: rawMon?.scrapedAt ?? ytPlat?.lastCapturedAt,
+      subscribers,
+      watchHours365d,
+      shortsViews90d,
+      uploads90d,
+      tier1SubTarget,
+      tier1WatchHoursTarget,
+      tier1ShortsViewsTarget,
+      tier1UploadsTarget,
+      tier1SubPct,
+      tier1SecondaryPct,
+      tier1Eligible,
+      tier2SubTarget,
+      tier2WatchHoursTarget,
+      tier2ShortsViewsTarget,
+      tier2SubPct,
+      tier2WatchHoursPct,
+      tier2ShortsViewsPct,
+      tier2SecondaryPct,
+      tier2BestPath,
+      tier2Eligible,
+      subsRemainingForFull,
+      shortsViewsRemainingForFull,
+      watchHoursRemainingForFull,
+      subsPerDay: ytSubsPerDay,
+      viewsPerDay: ytViewsPerDay,
+      estDaysTo1000Subs:
+        subsRemainingForFull === 0
+          ? 0
+          : ytSubsPerDay > 0
+            ? Math.ceil(subsRemainingForFull / ytSubsPerDay)
+            : undefined,
+      estDaysTo10MShorts:
+        shortsViewsRemainingForFull === 0
+          ? 0
+          : ytViewsPerDay > 0
+            ? Math.ceil(shortsViewsRemainingForFull / ytViewsPerDay)
+            : undefined,
+      twoStepEnabled: rawMon?.twoStepEnabled,
+      noActiveStrikes: rawMon?.noActiveStrikes,
+    });
+  }
+
   const briefLines = [
     "# Vespera Channel-First Intelligence Brief",
     `Generated: ${now}`,
@@ -444,6 +676,24 @@ export function buildVideoIntelligence(
           ]),
         ]
       : []),
+    ...(monetization.length > 0
+      ? [
+          "## YouTube Partner Program (YPP) Monetization Progress",
+          ...monetization.map(
+            m => `- ${m.channelName} (${m.handle}, ${m.dataSource === "youtube_studio_earn" ? "Studio Earn" : "Synced Estimate"}): ${m.subscribers.toLocaleString()}/1,000 subs (${m.tier2SubPct}%) · ${m.shortsViews90d.toLocaleString()}/10,000,000 Shorts views 90d (${m.tier2ShortsViewsPct}%)${m.watchHours365d !== undefined ? ` · ${m.watchHours365d.toLocaleString()}/4,000 watch hrs 365d (${m.tier2WatchHoursPct}%)` : ""} · ${m.uploads90d}/3 uploads (90d)`,
+          ),
+          "",
+        ]
+      : []),
+    ...(cohorts.length > 0
+      ? [
+          "## Series Cohort Performance (YouTube)",
+          ...cohorts.map(
+            c => `- [${c.channelId} · ${c.cohort}] ${c.episodeCount} eps (${c.firstDate}..${c.lastDate}): ${c.avgViews.toLocaleString()} avg views, ${c.medianViews.toLocaleString()} median, ${c.avgEngagementRate}% eng${c.avgViewedVsSwipedPct !== undefined ? `, ${c.avgViewedVsSwipedPct}% stayed` : ""}`,
+          ),
+          "",
+        ]
+      : []),
     "## Key Takeaways",
     ...takeaways.map(t => `- ${t}`),
   ];
@@ -472,6 +722,8 @@ export function buildVideoIntelligence(
     learnings,
     timeSeries,
     benchmarks,
+    monetization,
+    cohorts,
     markdownBrief: briefLines.join("\n"),
   };
 }

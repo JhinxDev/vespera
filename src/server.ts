@@ -639,18 +639,42 @@ export function createVesperaServer(deps: ServerDependencies): Server {
 
       if (pathname === "/api/channels" && method === "POST") {
         const body = await readBodyJson<Record<string, unknown>>(req);
+        const rawCadence = body.cadenceMode !== undefined ? String(body.cadenceMode).trim().toLowerCase() : undefined;
+        if (rawCadence !== undefined && rawCadence !== "scheduled" && rawCadence !== "ad_hoc") {
+          sendJson(res, 400, { ok: false, error: "cadenceMode must be 'scheduled' or 'ad_hoc'." });
+          return;
+        }
         const ch = store.upsertChannel({
           id: String(body.id ?? body.name ?? ""),
           name: String(body.name ?? ""),
           groupId: body.groupId ? String(body.groupId) : undefined,
           timezone: body.timezone ? String(body.timezone) : undefined,
           defaultPostTime: body.defaultPostTime ? String(body.defaultPostTime) : undefined,
+          cadenceMode: rawCadence,
         });
         sendJson(res, 201, { ok: true, channel: ch });
         return;
       }
 
       const channelItemMatch = /^\/api\/channels\/([a-zA-Z0-9_-]+)$/.exec(pathname);
+      if (channelItemMatch && method === "PATCH") {
+        const body = await readBodyJson<Record<string, unknown>>(req);
+        const rawCadence = body.cadenceMode !== undefined ? String(body.cadenceMode).trim().toLowerCase() : undefined;
+        if (rawCadence !== undefined && rawCadence !== "scheduled" && rawCadence !== "ad_hoc") {
+          sendJson(res, 400, { ok: false, error: "cadenceMode must be 'scheduled' or 'ad_hoc'." });
+          return;
+        }
+        const updated = store.updateChannelFields(channelItemMatch[1], {
+          name: body.name !== undefined ? String(body.name) : undefined,
+          groupId: body.groupId === null ? null : body.groupId !== undefined ? String(body.groupId) : undefined,
+          timezone: body.timezone !== undefined ? String(body.timezone) : undefined,
+          defaultPostTime: body.defaultPostTime !== undefined ? String(body.defaultPostTime) : undefined,
+          cadenceMode: rawCadence,
+        });
+        sendJson(res, updated ? 200 : 404, { ok: Boolean(updated), channel: updated });
+        return;
+      }
+
       if (channelItemMatch && method === "DELETE") {
         const deleted = store.deleteChannel(channelItemMatch[1]);
         sendJson(res, deleted ? 200 : 404, { ok: deleted });
@@ -1013,6 +1037,13 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           return;
         }
 
+        const rawVisibility = body.visibility !== undefined ? String(body.visibility).trim().toLowerCase() : undefined;
+        if (rawVisibility !== undefined && rawVisibility !== "public" && rawVisibility !== "unlisted" && rawVisibility !== "private") {
+          sendJson(res, 400, { ok: false, error: "visibility must be 'public', 'unlisted', or 'private'." });
+          return;
+        }
+        const visibility = rawVisibility === "unlisted" || rawVisibility === "private" || rawVisibility === "public" ? rawVisibility : undefined;
+
         const videoId = body.videoId ? String(body.videoId) : `post-${Date.now()}`;
         const targetDate = String(body.targetDate ?? new Date().toISOString().slice(0, 10));
         const publishAt = String(body.publishAt ?? `${targetDate}T10:00:00`);
@@ -1056,6 +1087,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
               tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
               category: body.category ? String(body.category) : undefined,
               videoLanguage: body.videoLanguage ? String(body.videoLanguage) : undefined,
+              visibility,
               subreddit: body.subreddit ? String(body.subreddit) : undefined,
               captionsPath: body.captionsPath ? String(body.captionsPath) : undefined,
               aiDisclosure: body.aiDisclosure !== false,

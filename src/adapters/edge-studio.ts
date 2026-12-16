@@ -12,8 +12,10 @@ import type {
   ExecutionResult,
   PlatformDefinition,
   PublishJob,
+  PublishJobPayload,
   SessionCheckResult,
   SessionState,
+  YouTubeVisibility,
 } from "../types.js";
 
 export const LINUX_CHROME_USER_AGENT =
@@ -262,6 +264,87 @@ export const YOUTUBE_CAPTIONS_DONE_SELECTOR =
 export const YOUTUBE_STRAY_MODAL_CLOSE_SELECTOR =
   'ytve-captions-editor-modal #close-button:visible, ytve-captions-editor-modal button[aria-label="Close" i]:visible, ytve-captions-editor-modal ytcp-icon-button[aria-label="Close" i]:visible, ytcp-video-pick-dialog #close-button:visible, ytcp-video-pick-dialog button[aria-label="Close" i]:visible, ytcp-captions-editor #close-button:visible, ytcp-captions-upload-dialog #close-button:visible';
 
+export function resolveYouTubeVisibility(payload?: PublishJobPayload): YouTubeVisibility {
+  const raw = String(payload?.visibility ?? "public").trim().toLowerCase();
+  if (raw === "unlisted") return "unlisted";
+  if (raw === "private") return "private";
+  return "public";
+}
+
+export function youtubeVisibilityRadioSelector(visibility: YouTubeVisibility): string {
+  if (visibility === "unlisted") return 'tp-yt-paper-radio-button[name="UNLISTED"]';
+  if (visibility === "private") return 'tp-yt-paper-radio-button[name="PRIVATE"]';
+  return 'tp-yt-paper-radio-button[name="PUBLIC"]';
+}
+
+export function detectYouTubeUploadBlockage(bodyText: string): {
+  kind: "copyright_block" | "daily_limit" | "verification_required" | "processing_error" | "policy_violation";
+  reason: string;
+  retryable: boolean;
+} | null {
+  const lower = (bodyText ?? "").toLowerCase();
+  if (!lower.trim()) return null;
+
+  if (
+    lower.includes("daily upload limit reached") ||
+    lower.includes("reached the daily upload limit") ||
+    lower.includes("upload limit reached")
+  ) {
+    return {
+      kind: "daily_limit",
+      reason: "YouTube daily upload limit reached for this channel. Verify channel features or wait 24 hours before retrying.",
+      retryable: false,
+    };
+  }
+  if (
+    lower.includes("verify your phone number") ||
+    lower.includes("longer than 15 minutes") ||
+    lower.includes("gain access to use this feature") ||
+    lower.includes("verify to upload")
+  ) {
+    return {
+      kind: "verification_required",
+      reason: "YouTube requires phone/feature verification before publishing this video. Open Live Browser to complete verification once.",
+      retryable: false,
+    };
+  }
+  if (
+    lower.includes("blocked in all territories") ||
+    lower.includes("visibility: blocked") ||
+    (lower.includes("copyright") && (lower.includes("cannot be seen") || lower.includes("video is blocked")))
+  ) {
+    return {
+      kind: "copyright_block",
+      reason: "YouTube Checks flagged a copyright block on this video (blocked from public viewing). Review or replace the audio/visual asset.",
+      retryable: false,
+    };
+  }
+  if (
+    lower.includes("this video violates") ||
+    lower.includes("video removed") ||
+    lower.includes("cannot be published") ||
+    lower.includes("account has been suspended")
+  ) {
+    return {
+      kind: "policy_violation",
+      reason: "YouTube Studio blocked this upload due to a policy/Community Guidelines restriction.",
+      retryable: false,
+    };
+  }
+  if (
+    lower.includes("duplicate upload") ||
+    lower.includes("this video is a duplicate") ||
+    lower.includes("processing abandoned")
+  ) {
+    return {
+      kind: "processing_error",
+      reason: "YouTube Studio rejected the upload as a duplicate or abandoned processing.",
+      retryable: false,
+    };
+  }
+  return null;
+}
+
 export function detectYouTubeStudioBrokenState(bodyText: string): boolean {
   const lower = bodyText.toLowerCase();
   return lower.includes("oops, something went wrong") || lower.includes("we have encountered unexpected problems");
@@ -291,6 +374,15 @@ export function formatFriendlyError(raw?: string): string {
   }
   if (lower.includes("intercepts pointer events")) {
     return "An unexpected YouTube Studio popup blocked the upload button (auto-dismissed in v1.3.1+ — click Retry).";
+  }
+  if (
+    lower.includes("daily upload limit") ||
+    lower.includes("verify your phone") ||
+    lower.includes("copyright block") ||
+    lower.includes("duplicate") ||
+    lower.includes("policy/community guidelines")
+  ) {
+    return trimmed.split(/\r?\n/)[0]?.slice(0, 220) ?? trimmed;
   }
   if (lower.includes("timeout") && lower.includes("exceeded")) {
     const firstLine = trimmed.split(/\r?\n/)[0] ?? trimmed;
@@ -403,7 +495,7 @@ export function extractTimeHHMM(publishAt: string, fallback = "10:00"): string {
 }
 
 export function decidePublishTiming(
-  job: Pick<PublishJob, "platform" | "publishAt" | "publishNowIfPastSlot">,
+  job: Pick<PublishJob, "platform" | "publishAt" | "publishNowIfPastSlot"> & { payload?: PublishJobPayload },
   nowMs = Date.now(),
 ): { mode: "publish_now" | "schedule_future" | "too_early" | "past_slot_blocked"; reason?: string } {
   const targetMs = Date.parse(job.publishAt);
@@ -421,8 +513,20 @@ export function decidePublishTiming(
       reason: `Scheduled slot (${job.publishAt}) has passed and 'publishNowIfPastSlot' is disabled. Enable it or reschedule.`,
     };
   }
-  if (job.platform === "youtube" && targetMs >= nowMs + twentyMin) {
-    return { mode: "schedule_future" };
+  if (job.platform === "youtube") {
+    const visibility = resolveYouTubeVisibility(job.payload);
+    if (visibility !== "public") {
+      if (targetMs >= nowMs + twentyMin) {
+        return {
+          mode: "too_early",
+          reason: `Unlisted/Private YouTube upload waits until its scheduled slot (${job.publishAt}) or click Run Now to save immediately.`,
+        };
+      }
+      return { mode: "publish_now" };
+    }
+    if (targetMs >= nowMs + twentyMin) {
+      return { mode: "schedule_future" };
+    }
   }
   return {
     mode: "too_early",
@@ -1567,6 +1671,14 @@ export class EdgeStudioAdapter implements PublishAdapter {
         await page.waitForTimeout(400);
         continue;
       }
+      const promoConfirm = page
+        .locator('ytcp-feature-discovery-dialog button:visible, ytcp-confirmation-dialog button:visible:has-text("Got it"), ytcp-confirmation-dialog ytcp-button:visible:has-text("Got it")')
+        .first();
+      if (await promoConfirm.isVisible().catch(() => false)) {
+        await promoConfirm.click().catch(() => {});
+        await page.waitForTimeout(300);
+        continue;
+      }
       break;
     }
   }
@@ -1581,6 +1693,15 @@ export class EdgeStudioAdapter implements PublishAdapter {
         screenshotFile: shot,
         message:
           "Google requested 'Verify it's you' in YouTube Studio. Open Live Browser for this channel to verify once, then retry the job.",
+      };
+    }
+    const blockage = detectYouTubeUploadBlockage(bodyText);
+    if (blockage) {
+      const shot = await this.saveShot(page, `${channel.id}-youtube-${blockage.kind}`);
+      return {
+        status: blockage.retryable ? "failed" : "needs_human_action",
+        screenshotFile: shot,
+        message: blockage.reason,
       };
     }
     return null;
@@ -1829,6 +1950,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
       }
     }
 
+    const visibility = resolveYouTubeVisibility(job.payload);
     const timing = decidePublishTiming(job);
     if (timing.mode === "too_early") {
       return { status: "queued", message: timing.reason ?? "Scheduled slot is still in the future." };
@@ -1837,13 +1959,29 @@ export class EdgeStudioAdapter implements PublishAdapter {
       return { status: "needs_human_action", message: timing.reason ?? "Past slot requires approval or reschedule." };
     }
 
-    const shouldPublishNow = timing.mode === "publish_now";
+    const checksChallenge = await this.checkYouTubeChallenge(page, channel);
+    if (checksChallenge) return checksChallenge;
+
+    const shouldPublishNow = timing.mode === "publish_now" || visibility !== "public";
     const scheduledTime12h = formatTime12h(extractTimeHHMM(job.publishAt, channel.defaultPostTime));
 
     if (shouldPublishNow) {
-      const publicRadio = page.locator('tp-yt-paper-radio-button[name="PUBLIC"]').first();
-      await publicRadio.waitFor({ state: "visible", timeout: 20_000 });
-      await publicRadio.click();
+      const saveOrPublishRadio = page
+        .locator('#privacy-radios tp-yt-paper-radio-button[name="PUBLIC"], #save-or-publish-radio-button')
+        .first();
+      if (visibility !== "public" && (await saveOrPublishRadio.isVisible().catch(() => false))) {
+        const targetRadio = page.locator(youtubeVisibilityRadioSelector(visibility)).first();
+        if (!(await targetRadio.isVisible().catch(() => false))) {
+          await saveOrPublishRadio.click().catch(() => {});
+          await page.waitForTimeout(300);
+        }
+      }
+      const visRadio = page.locator(youtubeVisibilityRadioSelector(visibility)).first();
+      await visRadio.waitFor({ state: "visible", timeout: 20_000 });
+      await visRadio.click();
+      if (visibility !== "public") {
+        appliedExtras.push(`visibility=${visibility}`);
+      }
     } else {
       const { monthName, day, year } = formatMonthDayYear(job.targetDate);
       const scheduleRadio = page.locator('#schedule-radio-button, tp-yt-paper-radio-button[name="SCHEDULE"]').first();
@@ -1875,7 +2013,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
         return Boolean(el && !el.hasAttribute("disabled") && el.getAttribute("aria-disabled") !== "true");
       },
       undefined,
-      { timeout: 45_000 },
+      { timeout: 90_000 },
     ).catch(() => {});
     await page.waitForTimeout(1000);
     await doneBtn.click();
@@ -1886,9 +2024,12 @@ export class EdgeStudioAdapter implements PublishAdapter {
       return postChallenge;
     }
 
-    const publishAnywayBtn = page.getByRole("button", { name: /publish anyway/i }).first();
-    if (await publishAnywayBtn.isVisible({ timeout: 3500 }).catch(() => false)) {
-      await publishAnywayBtn.click();
+    const confirmAnywayBtn = page
+      .getByRole("button", { name: /publish anyway|save anyway/i })
+      .or(page.locator('ytcp-button:visible:has-text("Save anyway"), ytcp-button:visible:has-text("Publish anyway")'))
+      .first();
+    if (await confirmAnywayBtn.isVisible({ timeout: 3500 }).catch(() => false)) {
+      await confirmAnywayBtn.click();
       await page.waitForTimeout(2500);
     }
 
@@ -1908,7 +2049,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
         remoteId = shareLink.split("/").pop()?.split("?")[0];
       }
     }
-    if (remoteId && shouldPublishNow && chapterMeta.chapterCount >= 3 && chapterMeta.warnings.length === 0) {
+    if (remoteId && shouldPublishNow && visibility !== "private" && chapterMeta.chapterCount >= 3 && chapterMeta.warnings.length === 0) {
       try {
         const res = await fetch(`https://www.youtube.com/watch?v=${encodeURIComponent(remoteId)}`, {
           headers: { "Accept-Language": "en-US,en;q=0.9" },
@@ -1928,6 +2069,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
     const summaryParts = [...appliedExtras, ...(captionsNote ? [captionsNote] : [])];
     const summarySuffix = summaryParts.length > 0 ? ` [${summaryParts.join(", ")}]` : "";
     const shot = await this.saveShot(page, `${channel.id}-youtube-done`);
+    const visibilityLabel = visibility === "unlisted" ? "Unlisted" : visibility === "private" ? "Private" : undefined;
     return {
       status: shouldPublishNow ? "published" : "scheduled",
       remoteUrl: shareLink ?? undefined,
@@ -1935,7 +2077,9 @@ export class EdgeStudioAdapter implements PublishAdapter {
       screenshotFile: shot,
       message: `${
         shouldPublishNow
-          ? `Published YouTube video (${shareLink ?? job.handle}).`
+          ? visibilityLabel
+            ? `Saved ${visibilityLabel} YouTube video (${shareLink ?? job.handle}).`
+            : `Published YouTube video (${shareLink ?? job.handle}).`
           : `Scheduled YouTube video for ${job.targetDate} ${channel.defaultPostTime}.`
       }${summarySuffix}`,
     };

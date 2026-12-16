@@ -62,6 +62,10 @@ export interface GroupConfig {
 
 export type AuthMethod = "live_browser" | "oauth" | "cookie_sync" | "unknown";
 
+export type ChannelCadenceMode = "scheduled" | "ad_hoc";
+
+export type YouTubeVisibility = "public" | "unlisted" | "private";
+
 export interface ChannelConnection {
   id: string;
   channelId: string;
@@ -106,6 +110,7 @@ export interface ChannelConfig {
   groupId?: string;
   timezone: string;
   defaultPostTime: string;
+  cadenceMode: ChannelCadenceMode;
   profileDir: string;
   connections: ChannelConnection[];
   createdAt: string;
@@ -121,6 +126,7 @@ export interface PublishJobPayload {
   tags?: string[];
   category?: string;
   videoLanguage?: string;
+  visibility?: YouTubeVisibility;
   subreddit?: string;
   thumbnailPath?: string;
   captionsPath?: string;
@@ -393,6 +399,7 @@ export interface ChannelAnalyticsGroup {
   channelName: string;
   timezone: string;
   defaultPostTime: string;
+  cadenceMode: ChannelCadenceMode;
   totalFollowers: number;
   totalViews: number;
   totalLikes: number;
@@ -523,8 +530,72 @@ export interface ChannelComment {
   lastSyncedAt: string;
 }
 
+export interface YouTubeMonetizationSnapshot {
+  source: "youtube_studio_earn" | "estimated_from_sync";
+  subscribers?: number;
+  watchHours365d?: number;
+  shortsViews90d?: number;
+  uploads90d?: number;
+  twoStepEnabled?: boolean;
+  noActiveStrikes?: boolean;
+  scrapedAt?: string;
+}
+
+export interface YouTubeMonetizationProgress {
+  channelId: string;
+  channelName: string;
+  handle: string;
+  dataSource: "youtube_studio_earn" | "estimated_from_sync";
+  lastSyncedAt?: string;
+  subscribers: number;
+  watchHours365d?: number;
+  shortsViews90d: number;
+  uploads90d: number;
+  tier1SubTarget: 500;
+  tier1WatchHoursTarget: 3000;
+  tier1ShortsViewsTarget: 3000000;
+  tier1UploadsTarget: 3;
+  tier1SubPct: number;
+  tier1SecondaryPct: number;
+  tier1Eligible: boolean;
+  tier2SubTarget: 1000;
+  tier2WatchHoursTarget: 4000;
+  tier2ShortsViewsTarget: 10000000;
+  tier2SubPct: number;
+  tier2WatchHoursPct: number;
+  tier2ShortsViewsPct: number;
+  tier2SecondaryPct: number;
+  tier2BestPath: "shorts_views" | "watch_hours";
+  tier2Eligible: boolean;
+  subsRemainingForFull: number;
+  shortsViewsRemainingForFull: number;
+  watchHoursRemainingForFull?: number;
+  subsPerDay: number;
+  viewsPerDay: number;
+  estDaysTo1000Subs?: number;
+  estDaysTo10MShorts?: number;
+  twoStepEnabled?: boolean;
+  noActiveStrikes?: boolean;
+}
+
+export interface SeriesCohortSummary {
+  channelId: string;
+  cohort: string;
+  episodeCount: number;
+  measuredCount: number;
+  totalViews: number;
+  avgViews: number;
+  medianViews: number;
+  avgEngagementRate: number;
+  avgViewedVsSwipedPct?: number;
+  avgRetentionPct?: number;
+  firstDate: string;
+  lastDate: string;
+}
+
 export interface CommentInboxSummary {
   unreadCount: number;
+  unreadNeedsReplyCount: number;
   needsReplyCount: number;
   handledCount: number;
   dismissedCount: number;
@@ -579,6 +650,8 @@ export interface VideoIntelligenceReport {
   learnings: ChannelLearning[];
   timeSeries: AnalyticsTimeSeries;
   benchmarks: ChannelBenchmark[];
+  monetization: YouTubeMonetizationProgress[];
+  cohorts: SeriesCohortSummary[];
   markdownBrief: string;
 }
 
@@ -626,6 +699,7 @@ export interface ChannelsFileDocument {
     groupId?: string;
     timezone?: string;
     defaultPostTime?: string;
+    cadenceMode?: ChannelCadenceMode;
     profileDir?: string;
     connections: Array<{
       platform: string;
@@ -653,6 +727,7 @@ export interface ManifestTarget {
   tags?: string[];
   category?: string;
   videoLanguage?: string;
+  visibility?: YouTubeVisibility;
   subreddit?: string;
   scheduleAt?: string;
   publishNowIfPastSlot?: boolean;

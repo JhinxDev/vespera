@@ -12,7 +12,12 @@ import {
   withChannelProfileLock,
 } from "../adapters/edge-studio.js";
 import type { VesperaStore } from "../db.js";
-import type { ChannelAnalyticsSnapshot, ChannelConfig, ChannelConnection } from "../types.js";
+import type {
+  ChannelAnalyticsSnapshot,
+  ChannelConfig,
+  ChannelConnection,
+  YouTubeMonetizationSnapshot,
+} from "../types.js";
 
 export function parseCompactMetric(raw?: string | null): number | undefined {
   if (!raw) return undefined;
@@ -100,6 +105,107 @@ export function parseYouTubeWatchPageStats(html: string): {
     likes: typeof likes === "number" && Number.isFinite(likes) ? likes : undefined,
     durationSeconds: Number.isFinite(durationSeconds) ? durationSeconds : undefined,
   };
+}
+
+/** Parse YouTube Studio Earn (/monetization) visible text into structured YPP eligibility progress. */
+export function parseYouTubeEarnPageText(bodyText: string): Partial<YouTubeMonetizationSnapshot> {
+  const cleaned = (bodyText ?? "").replace(/\u00a0/g, " ");
+  if (!cleaned.trim()) return {};
+
+  const parseDecimalCompact = (raw?: string | null): number | undefined => {
+    if (!raw) return undefined;
+    const norm = raw.trim().replace(/,/g, "");
+    const m = /^([0-9]+(?:\.[0-9]+)?)\s*([KMB])?$/i.exec(norm);
+    if (!m) return parseCompactMetric(norm);
+    const val = Number(m[1]);
+    if (!Number.isFinite(val)) return undefined;
+    const suffix = (m[2] ?? "").toUpperCase();
+    const mult = suffix === "K" ? 1_000 : suffix === "M" ? 1_000_000 : suffix === "B" ? 1_000_000_000 : 1;
+    const scaled = val * mult;
+    return suffix ? Math.round(scaled) : Number(scaled.toFixed(1));
+  };
+
+  const subRatioMatch =
+    /([0-9][0-9,.KMB]*)\s*(?:of|\/)\s*(?:500|1,000|1000)\s*(?:subscribers?|subs\b)/i.exec(cleaned) ??
+    /([0-9][0-9,.KMB]*)\s*[\r\n]+\s*(?:of|\/)\s*(?:500|1,000|1000)[\s\S]{0,40}?subscribers?/i.exec(cleaned) ??
+    /subscribers?[\s\S]{0,40}?([0-9][0-9,.KMB]*)\s*(?:of|\/)\s*(?:500|1,000|1000)/i.exec(cleaned);
+
+  const watchMatch =
+    /([0-9][0-9,.KMB]*)\s*(?:of|\/)\s*(?:3,000|3000|4,000|4000)[\s\S]{0,40}?(?:public\s+)?watch\s*hours?/i.exec(cleaned) ??
+    /([0-9][0-9,.KMB]*)\s*(?:public\s+)?watch\s*hours?\s*(?:\(|in\s+the\s+last|last\s+365)?/i.exec(cleaned) ??
+    /(?:public\s+)?watch\s*hours?[\s\S]{0,50}?([0-9][0-9,.KMB]*)\s*(?:of|\/)\s*(?:3,000|3000|4,000|4000)/i.exec(cleaned);
+
+  const shortsMatch =
+    /([0-9][0-9,.KMB]*)\s*(?:of|\/)\s*(?:3\s*M|10\s*M|3,000,000|10,000,000)[\s\S]{0,40}?(?:public\s+)?Shorts\s*views?/i.exec(cleaned) ??
+    /([0-9][0-9,.KMB]*)\s*(?:public\s+)?Shorts\s*views?\b/i.exec(cleaned) ??
+    /(?:public\s+)?Shorts\s*views?[\s\S]{0,50}?([0-9][0-9,.KMB]*)\s*(?:of|\/)\s*(?:3\s*M|10\s*M)/i.exec(cleaned);
+
+  const uploadsMatch =
+    /([0-9][0-9,.]*)\s*(?:of|\/)\s*3\s*(?:valid\s+)?(?:public\s+)?uploads?/i.exec(cleaned) ??
+    /([0-9][0-9,.]*)\s*(?:valid\s+)?(?:public\s+)?uploads?\s*(?:in\s+the\s+last\s+90|last\s+90)/i.exec(cleaned);
+
+  const twoStepTurnedOn = /2-step verification[\s\S]{0,60}?(?:turned on|active|completed|verified)/i.test(cleaned);
+  const twoStepOff = /2-step verification[\s\S]{0,60}?(?:\bturn\s+on\b|not\s+turned\s+on|\boff\b)/i.test(cleaned);
+  const noStrikes =
+    /community guidelines[\s\S]{0,60}?(?:0\s+active|no\s+active|follows|good standing)/i.test(cleaned);
+  const hasStrikes =
+    /community guidelines[\s\S]{0,60}?(?:[1-9]\d*\s+active\s+(?:community\s+guidelines\s+)?strikes?|(?<!\b(?:0|no)\s+)active\s+community\s+guidelines\s+strikes?)/i.test(cleaned);
+
+  const subscribers = parseCompactMetric(subRatioMatch?.[1]);
+  const watchHours365d = parseDecimalCompact(watchMatch?.[1]);
+  const shortsViews90d = parseCompactMetric(shortsMatch?.[1]);
+  const uploads90d = parseCompactMetric(uploadsMatch?.[1]);
+
+  const out: Partial<YouTubeMonetizationSnapshot> = {};
+  if (subscribers !== undefined) out.subscribers = subscribers;
+  if (watchHours365d !== undefined) out.watchHours365d = watchHours365d;
+  if (shortsViews90d !== undefined) out.shortsViews90d = shortsViews90d;
+  if (uploads90d !== undefined) out.uploads90d = uploads90d;
+  if (twoStepTurnedOn || twoStepOff) out.twoStepEnabled = twoStepTurnedOn && !twoStepOff;
+  if (noStrikes || hasStrikes) out.noActiveStrikes = noStrikes && !hasStrikes;
+  return out;
+}
+
+/** Parse scraped YouTube Studio analytics table rows into retention and watch-time metrics. */
+export function parseYouTubeRetentionRows(
+  rows: Array<{ id?: string; title: string; cells?: string[]; text: string }>,
+): Array<{
+  id?: string;
+  title: string;
+  viewedVsSwipedPct?: number;
+  retentionPct?: number;
+  avgWatchSeconds?: number;
+}> {
+  const out: Array<{
+    id?: string;
+    title: string;
+    viewedVsSwipedPct?: number;
+    retentionPct?: number;
+    avgWatchSeconds?: number;
+  }> = [];
+
+  for (const row of rows) {
+    const metricBlob =
+      row.cells && row.cells.length > 1
+        ? row.cells.slice(1).join("  ")
+        : row.text.replace(row.title, " ");
+    const pctVals = (metricBlob.match(/\d+(?:\.\d+)?\s*%/g) ?? [])
+      .map(p => parsePercentageMetric(p))
+      .filter((n): n is number => typeof n === "number" && n >= 0 && n <= 200);
+    const durSec = (metricBlob.match(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g) ?? [])
+      .map(d => parseDurationToSeconds(d))
+      .find((n): n is number => typeof n === "number" && n > 0);
+
+    if (pctVals.length === 0 && durSec === undefined) continue;
+    out.push({
+      id: row.id,
+      title: row.title,
+      viewedVsSwipedPct: pctVals.length >= 2 ? pctVals[0] : undefined,
+      retentionPct: pctVals.length >= 2 ? pctVals[1] : pctVals.length === 1 ? pctVals[0] : undefined,
+      avgWatchSeconds: durSec,
+    });
+  }
+  return out;
 }
 
 /** Parse public subscriber, video, and total view counts from YouTube channel HTML / ytInitialData JSON. */
@@ -598,60 +704,172 @@ async function scrapeYouTubeAnalytics(
 
   // Fail-soft YouTube Studio retention scrape (Viewed vs Swiped Away %, Avg % Viewed, Avg View Duration).
   let retentionRowsMatched = 0;
-  if (activeChanId) {
-    try {
-      await page.goto(`https://studio.youtube.com/channel/${activeChanId}/analytics/tab-content/period-default`, {
-        waitUntil: "domcontentloaded",
-        timeout: 30_000,
-      });
-      await page.waitForTimeout(2000);
-      const retentionRows = await page.evaluate(() => {
-        const out: Array<{ id?: string; title: string; pcts: string[]; durations: string[] }> = [];
-        const rows = Array.from(document.querySelectorAll("yta-table-row, ytcp-table-row, tr, [role='row']"));
-        for (const row of rows.slice(0, 40)) {
+  const applyParsedRetention = (
+    parsedRows: ReturnType<typeof parseYouTubeRetentionRows>,
+  ): number => {
+    let matchedCount = 0;
+    for (const rRow of parsedRows) {
+      const target =
+        (rRow.id ? dedupedRows.get(rRow.id) : undefined) ??
+        Array.from(dedupedRows.values()).find(
+          v => rRow.title && v.title.toLowerCase() === rRow.title.toLowerCase(),
+        );
+      if (!target) continue;
+      if (rRow.viewedVsSwipedPct !== undefined) target.viewedVsSwipedPct = rRow.viewedVsSwipedPct;
+      if (rRow.retentionPct !== undefined) target.retentionPct = rRow.retentionPct;
+      if (rRow.avgWatchSeconds !== undefined) target.avgWatchSeconds = rRow.avgWatchSeconds;
+      if (target.retentionPct !== undefined || target.viewedVsSwipedPct !== undefined || target.avgWatchSeconds !== undefined) {
+        matchedCount += 1;
+      }
+    }
+    return matchedCount;
+  };
+
+  const scrapeExploreOrTabRows = async () => {
+    return page
+      .evaluate(() => {
+        const out: Array<{ id?: string; title: string; cells: string[]; text: string }> = [];
+        const rows = Array.from(
+          document.querySelectorAll("yta-explore-table-row, yta-table-row, ytcp-table-row, tr, [role='row']"),
+        );
+        for (const row of rows.slice(0, 50)) {
           const text = (row.textContent ?? "").replace(/\s+/g, " ").trim();
           if (!text) continue;
           const link = row.querySelector('a[href*="/video/"]') as HTMLAnchorElement | null;
           const href = link?.getAttribute("href") ?? "";
-          const idMatch = /\/video\/([^/]+)/.exec(href);
-          const titleEl = row.querySelector("#video-title, .entity-title, a[href*='/video/']");
+          const idMatch = /\/video\/([^/?]+)/.exec(href);
+          const titleEl = row.querySelector("#video-title, .entity-title, .yta-entity-name, a[href*='/video/']");
           const title = (titleEl?.textContent ?? "").replace(/\s+/g, " ").trim();
           if (!idMatch && !title) continue;
-          const pcts = text.match(/\d+(?:\.\d+)?\s*%/g) ?? [];
-          const durations = text.match(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g) ?? [];
-          if (pcts.length > 0 || durations.length > 0) {
-            out.push({ id: idMatch?.[1], title, pcts, durations });
-          }
+          const cellEls = Array.from(
+            row.querySelectorAll("td, [role='cell'], [role='gridcell'], yta-table-cell, .cell-body"),
+          );
+          const cells = cellEls.map(c => (c.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
+          out.push({ id: idMatch?.[1], title, cells, text });
         }
         return out;
-      }).catch(() => []);
+      })
+      .catch(() => []);
+  };
 
-      for (const rRow of retentionRows) {
-        const target =
-          (rRow.id ? dedupedRows.get(rRow.id) : undefined) ??
-          Array.from(dedupedRows.values()).find(
-            v => rRow.title && v.title.toLowerCase() === rRow.title.toLowerCase(),
-          );
-        if (!target) continue;
-        const pctVals = rRow.pcts
-          .map(p => parsePercentageMetric(p))
-          .filter((n): n is number => typeof n === "number");
-        const durSec = rRow.durations.map(d => parseDurationToSeconds(d)).find(n => typeof n === "number");
-        if (pctVals.length >= 2) {
-          target.viewedVsSwipedPct = pctVals[0];
-          target.retentionPct = pctVals[1];
-        } else if (pctVals.length === 1) {
-          target.retentionPct = pctVals[0];
+  if (activeChanId) {
+    try {
+      const exploreUrl =
+        `https://studio.youtube.com/channel/${activeChanId}/analytics/tab-content/period-default/explore` +
+        `?entity_type=CHANNEL&entity_id=${activeChanId}&time_period=28_days&explore_type=TABLE_AND_CHART` +
+        `&metric=EXTERNAL_VIEWS&granularity=DAY&t_metrics=EXTERNAL_VIEWS` +
+        `&t_metrics=SHORTS_ENGAGED_VIEWS_RATE&t_metrics=AVERAGE_WATCH_PERCENTAGE&t_metrics=AVERAGE_WATCH_TIME` +
+        `&dimension=VIDEO&o_column=EXTERNAL_VIEWS&o_direction=ANALYTICS_ORDER_DIRECTION_DESC`;
+      await page.goto(exploreUrl, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
+      await page
+        .locator("yta-explore-table-row, yta-table-row, ytcp-table-row, [role='row'] a[href*='/video/']")
+        .first()
+        .waitFor({ state: "attached", timeout: 8_000 })
+        .catch(() => {});
+      await page.waitForTimeout(2000);
+      retentionRowsMatched = applyParsedRetention(parseYouTubeRetentionRows(await scrapeExploreOrTabRows()));
+
+      if (retentionRowsMatched === 0) {
+        await page
+          .goto(`https://studio.youtube.com/channel/${activeChanId}/analytics/tab-content/period-default`, {
+            waitUntil: "domcontentloaded",
+            timeout: 30_000,
+          })
+          .catch(() => {});
+        await page.waitForTimeout(1800);
+        const shortsChip = page
+          .locator('button:has-text("Shorts"), tp-yt-paper-tab:has-text("Shorts"), [role="tab"]:has-text("Shorts")')
+          .first();
+        if (await shortsChip.isVisible().catch(() => false)) {
+          await shortsChip.click({ timeout: 3_000 }).catch(() => {});
+          await page.waitForTimeout(1800);
         }
-        if (typeof durSec === "number") {
-          target.avgWatchSeconds = durSec;
-        }
-        if (target.retentionPct !== undefined || target.viewedVsSwipedPct !== undefined || target.avgWatchSeconds !== undefined) {
-          retentionRowsMatched += 1;
+        retentionRowsMatched = applyParsedRetention(parseYouTubeRetentionRows(await scrapeExploreOrTabRows()));
+      }
+
+      if (retentionRowsMatched === 0) {
+        // Fallback: probe up to 5 recent videos' overview/engagement cards directly.
+        const recentIds = Array.from(dedupedRows.values())
+          .filter(r => /^[A-Za-z0-9_-]{8,}$/.test(r.id) && r.views > 0)
+          .slice(0, 5);
+        for (const row of recentIds) {
+          await page
+            .goto(`https://studio.youtube.com/video/${row.id}/analytics/tab-reach_viewers/period-default`, {
+              waitUntil: "domcontentloaded",
+              timeout: 20_000,
+            })
+            .catch(() => {});
+          await page.waitForTimeout(1600);
+          const cardText = (await page.locator("body").innerText().catch(() => "")).slice(0, 12_000);
+          const stayedMatch =
+            /(?:stayed\s+to\s+watch|viewed\s+vs\.?\s*swiped\s*away)[\s\S]{0,80}?(\d+(?:\.\d+)?)\s*%/i.exec(cardText) ??
+            /(\d+(?:\.\d+)?)\s*%\s*(?:viewed|stayed\s+to\s+watch)/i.exec(cardText);
+          const avgPctMatch =
+            /(?:average\s+percentage\s+viewed|avg\.?\s*%\s*viewed)[\s\S]{0,80}?(\d+(?:\.\d+)?)\s*%/i.exec(cardText);
+          const avgDurMatch =
+            /(?:average\s+view\s+duration|avg\.?\s*view\s*duration)[\s\S]{0,60}?(\d{1,2}:\d{2}(?::\d{2})?)/i.exec(cardText);
+          const stayed = parsePercentageMetric(stayedMatch?.[1] ? `${stayedMatch[1]}%` : undefined);
+          const avgPct = parsePercentageMetric(avgPctMatch?.[1] ? `${avgPctMatch[1]}%` : undefined);
+          const avgSec = parseDurationToSeconds(avgDurMatch?.[1]);
+          if (stayed !== undefined) row.viewedVsSwipedPct = stayed;
+          if (avgPct !== undefined) row.retentionPct = avgPct;
+          if (avgSec !== undefined) row.avgWatchSeconds = avgSec;
+          if (stayed !== undefined || avgPct !== undefined || avgSec !== undefined) {
+            retentionRowsMatched += 1;
+          }
         }
       }
     } catch {
       // Fail-soft: retention DOM varies across Studio rollouts and must never fail channel sync.
+    }
+  }
+
+  // Fail-soft YouTube Studio Earn (/monetization) scrape for YPP tracking.
+  const prevSnap = store
+    .listLatestChannelSnapshots(channel.id)
+    .find(s => s.platform === "youtube");
+  const prevMonetization = (prevSnap?.rawJson?.monetization ?? undefined) as
+    | Partial<YouTubeMonetizationSnapshot>
+    | undefined;
+  let monetizationData: YouTubeMonetizationSnapshot | undefined = prevMonetization
+    ? { source: prevMonetization.source ?? "youtube_studio_earn", ...prevMonetization }
+    : undefined;
+
+  if (activeChanId) {
+    try {
+      await page
+        .goto(`https://studio.youtube.com/channel/${activeChanId}/monetization`, {
+          waitUntil: "domcontentloaded",
+          timeout: 30_000,
+        })
+        .catch(() => {});
+      await page
+        .locator('ytcp-monetization-page, ytcp-earn-page, main, [role="main"]')
+        .first()
+        .waitFor({ state: "attached", timeout: 8_000 })
+        .catch(() => {});
+      await page.waitForTimeout(1800);
+      const earnText = (await page.locator("body").innerText().catch(() => "")).slice(0, 15_000);
+      const parsedEarn = parseYouTubeEarnPageText(earnText);
+      const hasAnyEarn =
+        parsedEarn.subscribers !== undefined ||
+        parsedEarn.watchHours365d !== undefined ||
+        parsedEarn.shortsViews90d !== undefined ||
+        parsedEarn.uploads90d !== undefined;
+      if (hasAnyEarn) {
+        monetizationData = {
+          source: "youtube_studio_earn",
+          subscribers: parsedEarn.subscribers ?? prevMonetization?.subscribers,
+          watchHours365d: parsedEarn.watchHours365d ?? prevMonetization?.watchHours365d,
+          shortsViews90d: parsedEarn.shortsViews90d ?? prevMonetization?.shortsViews90d,
+          uploads90d: parsedEarn.uploads90d ?? prevMonetization?.uploads90d,
+          twoStepEnabled: parsedEarn.twoStepEnabled ?? prevMonetization?.twoStepEnabled,
+          noActiveStrikes: parsedEarn.noActiveStrikes ?? prevMonetization?.noActiveStrikes,
+          scrapedAt: capturedAt,
+        };
+      }
+    } catch {
+      // Fail-soft: Earn DOM unavailable must never fail analytics sync.
     }
   }
 
@@ -680,8 +898,14 @@ async function scrapeYouTubeAnalytics(
     videosUpserted += 1;
   }
 
-  const followers = parseCompactMetric(subMatch?.[1]) ?? publicStats.followers;
-  const totalViews = parseCompactMetric(viewSummaryMatch?.[1]) ?? (sumVideoViews > 0 ? sumVideoViews : publicStats.totalViews);
+  const followers = monetizationData?.subscribers ?? parseCompactMetric(subMatch?.[1]) ?? publicStats.followers;
+  const viewCandidates = [
+    publicStats.totalViews,
+    sumVideoViews > 0 ? sumVideoViews : undefined,
+    parseCompactMetric(viewSummaryMatch?.[1]),
+  ].filter((n): n is number => typeof n === "number" && Number.isFinite(n) && n > 0);
+  const totalViews = viewCandidates.length > 0 ? Math.max(...viewCandidates) : undefined;
+
   const snapshot = recordSnapshotWithCarryForward(store, {
     channelId: channel.id,
     platform: "youtube",
@@ -692,7 +916,12 @@ async function scrapeYouTubeAnalytics(
     totalVideos: videosUpserted > 0 ? videosUpserted : publicStats.totalVideos,
     note: `Synced via YouTube Studio (${conn.handle})`,
     syncOk: true,
-    rawJson: { url: page.url(), rowsFound: videosUpserted, retentionRowsMatched },
+    rawJson: {
+      url: page.url(),
+      rowsFound: videosUpserted,
+      retentionRowsMatched,
+      ...(monetizationData ? { monetization: monetizationData } : {}),
+    },
   });
 
   return { snapshot, videosUpserted };

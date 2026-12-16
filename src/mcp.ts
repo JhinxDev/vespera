@@ -62,6 +62,7 @@ const TOOLS = [
         description: { type: "string" },
         targetDate: { type: "string" },
         publishAt: { type: "string" },
+        visibility: { type: "string", enum: ["public", "unlisted", "private"] },
         videoPath: { type: "string" },
         coverPath: { type: "string" },
       },
@@ -329,17 +330,23 @@ export async function handleMcpRequest(
               title: String(args.title),
               caption: args.caption ? String(args.caption) : undefined,
               description: args.description ? String(args.description) : undefined,
+              visibility:
+                args.visibility === "unlisted" || args.visibility === "private" || args.visibility === "public"
+                  ? args.visibility
+                  : undefined,
             },
           }).job,
         );
         data = { created };
       } else if (name === "vespera_get_analytics") {
+        const channelId = args.channelId ? String(args.channelId) : undefined;
+        const platform = args.platform ? String(args.platform) : undefined;
+        const report = buildVideoIntelligence(store, { channelId, platform });
         data = {
-          snapshots: store.listLatestChannelSnapshots(args.channelId ? String(args.channelId) : undefined),
-          videos: store.listVideoMetrics({
-            channelId: args.channelId ? String(args.channelId) : undefined,
-            platform: args.platform ? String(args.platform) : undefined,
-          }),
+          snapshots: store.listLatestChannelSnapshots(channelId),
+          videos: store.listVideoMetrics({ channelId, platform }),
+          monetization: report.monetization,
+          cohorts: report.cohorts,
         };
       } else if (name === "vespera_video_intelligence") {
         data = buildVideoIntelligence(store, {

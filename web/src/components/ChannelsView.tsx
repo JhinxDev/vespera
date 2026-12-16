@@ -216,6 +216,22 @@ export function ChannelsView({ data, activeChannelId = "all", onSelectChannel, o
     }
   }
 
+  async function handleToggleCadenceMode(channel: ChannelConfig) {
+    const nextMode = channel.cadenceMode === "ad_hoc" ? "scheduled" : "ad_hoc";
+    try {
+      await api.patch(`/api/channels/${encodeURIComponent(channel.id)}`, {
+        cadenceMode: nextMode,
+      });
+      await onRefresh();
+      onNotify(
+        "success",
+        `${channel.name} set to ${nextMode === "ad_hoc" ? "Ad-hoc (on-demand, no empty-queue alerts)" : "Scheduled queue"}.`,
+      );
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function handleDeleteChannel(channelId: string) {
     try {
       await api.del(`/api/channels/${channelId}`);
@@ -411,9 +427,27 @@ export function ChannelsView({ data, activeChannelId = "all", onSelectChannel, o
                         {channel.groupId}
                       </span>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleCadenceMode(channel)}
+                      title={
+                        channel.cadenceMode === "ad_hoc"
+                          ? "Ad-hoc channel (on-demand posting, empty-queue alerts suppressed). Click to switch to Scheduled."
+                          : "Scheduled daily queue. Click to switch to Ad-hoc / On-demand."
+                      }
+                      className={`rounded-full border px-2 py-0.5 font-mono-num text-[10px] font-semibold transition ${
+                        channel.cadenceMode === "ad_hoc"
+                          ? "border-amber-500/35 bg-amber-500/12 text-amber-300 hover:bg-amber-500/20"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {channel.cadenceMode === "ad_hoc" ? "Ad-hoc" : "Scheduled"}
+                    </button>
                   </div>
                   <p className="mt-0.5 font-mono-num text-[11px] text-[var(--text-muted)]">
-                    Daily slot {formatTime12h(channel.defaultPostTime)} · {channel.timezone}
+                    {channel.cadenceMode === "ad_hoc"
+                      ? `Posted on demand · ${channel.timezone}`
+                      : `Daily slot ${formatTime12h(channel.defaultPostTime)} · ${channel.timezone}`}
                   </p>
                 </div>
 
