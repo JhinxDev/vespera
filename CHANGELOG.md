@@ -4,6 +4,10 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.9.1 - 2026-12-15
+
+- **YouTube Studio `hub_content` & `/monetization/overview` Alignment**: update YouTube analytics sync to target YouTube Studio's `hub_content` Shorts 90-day overview (`parseYouTubeShortsOverviewText` for `shortsViews90d` and `Stayed to watch %`), `hub_content/explore` column-mapped table (`Average percentage viewed`, `Average view duration`) with title-based row matching, and `/monetization/overview` with `countryNotSet` detection when Country of Residence has not been configured in Studio Earn.
+
 ## 1.9.0 - 2026-12-15
 
 - **YouTube Monetization (YPP) Tracker & Studio Earn Sync**: scrape YouTube Studio `/monetization` (`parseYouTubeEarnPageText`) alongside live subscriber/90d-Shorts/365d-watch-hour progress, compute Tier 1 (500 subs, 3K watch hrs or 3M Shorts) and Full YPP (1,000 subs, 4K watch hrs or 10M Shorts) completion percentages and pace ETAs in `buildVideoIntelligence`, and render per-channel YPP progress cards in Analytics + Readiness chips on Overview.

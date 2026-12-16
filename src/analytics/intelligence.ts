@@ -312,6 +312,18 @@ export function buildVideoIntelligence(
   const retMetrics = activeMetrics.filter(m => typeof m.retentionPct === "number");
   const swipedMetrics = activeMetrics.filter(m => typeof m.viewedVsSwipedPct === "number");
   const watchMetrics = activeMetrics.filter(m => typeof m.avgWatchSeconds === "number");
+  const stayedChannelValues = snapshots
+    .filter(s => s.platform === "youtube")
+    .map(s => {
+      const mon = s.rawJson?.monetization as { channelStayedToWatchPct?: unknown } | undefined;
+      return typeof mon?.channelStayedToWatchPct === "number" ? mon.channelStayedToWatchPct : undefined;
+    })
+    .filter((n): n is number => typeof n === "number");
+  const channelStayedToWatchPct =
+    stayedChannelValues.length > 0
+      ? Number((stayedChannelValues.reduce((a, b) => a + b, 0) / stayedChannelValues.length).toFixed(1))
+      : undefined;
+
   const retentionSummary = {
     measuredVideos: new Set([...retMetrics, ...swipedMetrics, ...watchMetrics].map(m => m.id)).size,
     avgRetentionPct:
@@ -326,6 +338,7 @@ export function buildVideoIntelligence(
       watchMetrics.length > 0
         ? Math.round(watchMetrics.reduce((s, m) => s + (m.avgWatchSeconds ?? 0), 0) / watchMetrics.length)
         : undefined,
+    channelStayedToWatchPct,
   };
 
   const takeaways: string[] = [];
@@ -598,6 +611,8 @@ export function buildVideoIntelligence(
             : undefined,
       twoStepEnabled: rawMon?.twoStepEnabled,
       noActiveStrikes: rawMon?.noActiveStrikes,
+      countryNotSet: rawMon?.countryNotSet,
+      channelStayedToWatchPct: rawMon?.channelStayedToWatchPct,
     });
   }
 
@@ -680,7 +695,7 @@ export function buildVideoIntelligence(
       ? [
           "## YouTube Partner Program (YPP) Monetization Progress",
           ...monetization.map(
-            m => `- ${m.channelName} (${m.handle}, ${m.dataSource === "youtube_studio_earn" ? "Studio Earn" : "Synced Estimate"}): ${m.subscribers.toLocaleString()}/1,000 subs (${m.tier2SubPct}%) · ${m.shortsViews90d.toLocaleString()}/10,000,000 Shorts views 90d (${m.tier2ShortsViewsPct}%)${m.watchHours365d !== undefined ? ` · ${m.watchHours365d.toLocaleString()}/4,000 watch hrs 365d (${m.tier2WatchHoursPct}%)` : ""} · ${m.uploads90d}/3 uploads (90d)`,
+            m => `- ${m.channelName} (${m.handle}, ${m.dataSource === "youtube_studio_earn" ? "Studio Earn" : "Synced Estimate"}): ${m.subscribers.toLocaleString()}/1,000 subs (${m.tier2SubPct}%) · ${m.shortsViews90d.toLocaleString()}/10,000,000 Shorts views 90d (${m.tier2ShortsViewsPct}%)${m.watchHours365d !== undefined ? ` · ${m.watchHours365d.toLocaleString()}/4,000 watch hrs 365d (${m.tier2WatchHoursPct}%)` : ""}${m.channelStayedToWatchPct !== undefined ? ` · ${m.channelStayedToWatchPct}% stayed to watch` : ""} · ${m.uploads90d}/3 uploads (90d)${m.countryNotSet ? " [Action: Set Country of Residence in YouTube Studio Earn]" : ""}`,
           ),
           "",
         ]

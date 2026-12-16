@@ -13,7 +13,11 @@ import {
 } from "../src/adapters/edge-studio.js";
 import { WebhookAdapter } from "../src/adapters/webhook.js";
 import { YouTubeApiAdapter } from "../src/adapters/youtube-api.js";
-import { parseYouTubeEarnPageText, parseYouTubeRetentionRows } from "../src/analytics/collector.js";
+import {
+  parseYouTubeEarnPageText,
+  parseYouTubeRetentionRows,
+  parseYouTubeShortsOverviewText,
+} from "../src/analytics/collector.js";
 import { buildVideoIntelligence } from "../src/analytics/intelligence.js";
 import { resolveRuntimeConfig } from "../src/config.js";
 import { VesperaStore } from "../src/db.js";
@@ -44,6 +48,37 @@ test("parseYouTubeEarnPageText parses Studio Earn subscriber, Shorts, watch hour
   assert.equal(partial.subscribers, 512);
   assert.equal(partial.shortsViews90d, 2_400_000);
   assert.equal(partial.watchHours365d, undefined);
+
+  const missingCountry = parseYouTubeEarnPageText(
+    "Earn on YouTube\nUpdate your country of residence\nYou have not set a Country of Residence yet, and we are unable to determine your monetization eligibility.",
+  );
+  assert.equal(missingCountry.countryNotSet, true);
+});
+
+test("parseYouTubeShortsOverviewText extracts 90d Shorts views and Stayed to watch %", () => {
+  const sample = `
+    Shorts
+    Key metrics
+    7 days
+    28 days
+    90 days
+    Views
+    7.2K
+    Sep 16, 2026
+    Dec 14, 2026
+    Engaged views
+    2.7K
+    How viewers engaged
+    Last 28 days
+    38.9%
+    Stayed to watch
+    61.1%
+    Swiped away
+  `;
+  const parsed = parseYouTubeShortsOverviewText(sample);
+  assert.equal(parsed.shortsViews90d, 7_200);
+  assert.equal(parsed.engagedViews90d, 2_700);
+  assert.equal(parsed.stayedToWatchPct, 38.9);
 });
 
 test("parseYouTubeRetentionRows extracts Viewed vs Swiped %, Avg % Viewed, and Avg Watch Duration cleanly", () => {
