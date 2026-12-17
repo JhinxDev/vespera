@@ -4,6 +4,10 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.9.8 - 2026-12-17
+
+- **X Text-First Entry & Resilient Editor Fallback**: expand `X_EDITOR_SELECTOR` with `[role="textbox"][contenteditable="true"]` and `[aria-label="Post text"]` fallbacks, enter post text before attaching tall vertical videos so the preview never hides the composer textbox, scroll controls into view, and include live DOM candidate diagnostics if the textbox is missing.
+
 ## 1.9.7 - 2026-12-17
 
 - **X Modal vs Inline Composer Scoping**: detect whether `div[role="dialog"]` holds the active X composer in `runXPost` and scope `fileInput`, `tweetTextarea_0`, and `tweetButton` consistently to that same composer container so an open modal and background `/home` composer never split media attachment and text entry.

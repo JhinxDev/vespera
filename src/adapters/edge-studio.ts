@@ -257,7 +257,8 @@ export function verifyNonYouTubeHandleIfObserved(
 
 export const X_COMPOSER_DIALOG_SELECTOR = 'div[role="dialog"]';
 export const X_FILE_INPUT_SELECTOR = 'input[type="file"][data-testid="fileInput"], input[type="file"]';
-export const X_EDITOR_SELECTOR = '[data-testid="tweetTextarea_0"]';
+export const X_EDITOR_SELECTOR =
+  '[data-testid="tweetTextarea_0"], [role="textbox"][contenteditable="true"], [aria-label="Post text"], [contenteditable="true"]';
 export const X_POST_BUTTON_DIALOG_SELECTOR = 'div[role="dialog"] [data-testid="tweetButton"]';
 export const X_POST_BUTTON_INLINE_SELECTOR = '[data-testid="tweetButtonInline"], [data-testid="tweetButton"]';
 
@@ -2158,35 +2159,46 @@ export class EdgeStudioAdapter implements PublishAdapter {
       .filter({ has: page.locator(`${X_EDITOR_SELECTOR}, ${X_FILE_INPUT_SELECTOR}`) })
       .first();
     let hasDialog = await composerDialog.isVisible({ timeout: 5_000 }).catch(() => false);
-    let scope: Page | Locator = hasDialog ? composerDialog : page;
-
-    if (job.videoPath) {
-      let fileInput = scope.locator(X_FILE_INPUT_SELECTOR).first();
-      const attachedDirect = await fileInput.waitFor({ state: "attached", timeout: 8_000 }).then(() => true).catch(() => false);
-      if (!attachedDirect) {
+    if (!hasDialog) {
+      const hasInline = await page.locator(X_EDITOR_SELECTOR).first().isVisible({ timeout: 2_000 }).catch(() => false);
+      if (!hasInline) {
         const composeBtn = page.locator('[data-testid="SideNav_NewTweet_Button"]').first();
         if (await composeBtn.isVisible().catch(() => false)) {
           await composeBtn.click().catch(() => {});
-        }
-        hasDialog = await composerDialog.isVisible({ timeout: 3_000 }).catch(() => false);
-        scope = hasDialog ? composerDialog : page;
-        fileInput = scope.locator(X_FILE_INPUT_SELECTOR).first();
-        const attachedRetry = await fileInput.waitFor({ state: "attached", timeout: 15_000 }).then(() => true).catch(() => false);
-        if (!attachedRetry) {
-          const curTitle = await page.title().catch(() => "");
-          return {
-            status: "failed",
-            screenshotFile: await this.saveShot(page, `${channel.id}-x-err`),
-            message: `X composer did not render its file upload input on ${page.url()} (${curTitle || "no title"}). Open X in Live Browser to verify.`,
-          };
+          hasDialog = await composerDialog.isVisible({ timeout: 3_000 }).catch(() => false);
         }
       }
-      await fileInput.setInputFiles(job.videoPath);
-      await page.waitForTimeout(4500);
     }
+    let scope: Page | Locator = hasDialog ? composerDialog : page;
 
-    const editor = scope.locator(X_EDITOR_SELECTOR).first();
-    await editor.waitFor({ state: "visible", timeout: 20_000 });
+    // Enter post text before attaching tall 9:16 video so the preview never pushes the textbox off-screen.
+    let editor = scope.locator(X_EDITOR_SELECTOR).locator("visible=true").first();
+    const editorReady = await editor.waitFor({ state: "visible", timeout: 15_000 }).then(() => true).catch(() => false);
+    if (!editorReady) {
+      const fallbackEditor = scope.locator(X_EDITOR_SELECTOR).first();
+      const fbReady = await fallbackEditor.waitFor({ state: "visible", timeout: 5_000 }).then(() => true).catch(() => false);
+      if (!fbReady) {
+        const domDiag = await scope
+          .locator('[contenteditable="true"], [role="textbox"]')
+          .evaluateAll(els =>
+            els.slice(0, 6).map(el => ({
+              tag: el.tagName,
+              testId: el.getAttribute("data-testid"),
+              role: el.getAttribute("role"),
+              ariaLabel: el.getAttribute("aria-label"),
+              rect: el.getBoundingClientRect().toJSON(),
+            })),
+          )
+          .catch(() => []);
+        return {
+          status: "failed",
+          screenshotFile: await this.saveShot(page, `${channel.id}-x-err`),
+          message: `X composer text box was not visible on ${page.url()} (hasDialog=${hasDialog}, candidates=${JSON.stringify(domDiag).slice(0, 260)}).`,
+        };
+      }
+      editor = fallbackEditor;
+    }
+    await editor.scrollIntoViewIfNeeded().catch(() => {});
     await editor.click();
     await page.keyboard.insertText(truncateAtWordBoundary(this.buildPostCopy(job), 280));
     // Dismiss hashtag/mention autocomplete listbox only if open; never press Escape twice or a Discard modal opens.
@@ -2196,8 +2208,24 @@ export class EdgeStudioAdapter implements PublishAdapter {
       await page.waitForTimeout(300);
     }
 
+    if (job.videoPath) {
+      let fileInput = scope.locator(X_FILE_INPUT_SELECTOR).first();
+      const attachedDirect = await fileInput.waitFor({ state: "attached", timeout: 12_000 }).then(() => true).catch(() => false);
+      if (!attachedDirect) {
+        const curTitle = await page.title().catch(() => "");
+        return {
+          status: "failed",
+          screenshotFile: await this.saveShot(page, `${channel.id}-x-err`),
+          message: `X composer did not render its file upload input on ${page.url()} (${curTitle || "no title"}). Open X in Live Browser to verify.`,
+        };
+      }
+      await fileInput.setInputFiles(job.videoPath);
+      await page.waitForTimeout(4500);
+    }
+
     const postBtnSelector = hasDialog ? X_POST_BUTTON_DIALOG_SELECTOR : X_POST_BUTTON_INLINE_SELECTOR;
     const postBtn = scope.locator(hasDialog ? '[data-testid="tweetButton"]' : X_POST_BUTTON_INLINE_SELECTOR).first();
+    await postBtn.scrollIntoViewIfNeeded().catch(() => {});
     await postBtn.waitFor({ state: "visible", timeout: 30_000 });
     await page.waitForFunction(
       (sel: string) => {
@@ -2207,6 +2235,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
       postBtnSelector,
       { timeout: 60_000 },
     );
+    await postBtn.scrollIntoViewIfNeeded().catch(() => {});
     await page.waitForTimeout(800);
     await postBtn.click();
 

@@ -442,7 +442,8 @@ test("YouTube subtitles selector excludes Shorts related-video Add button and fo
   );
   assert.equal(X_COMPOSER_DIALOG_SELECTOR, 'div[role="dialog"]');
   assert.match(X_FILE_INPUT_SELECTOR, /fileInput/);
-  assert.equal(X_EDITOR_SELECTOR, '[data-testid="tweetTextarea_0"]');
+  assert.match(X_EDITOR_SELECTOR, /tweetTextarea_0/);
+  assert.match(X_EDITOR_SELECTOR, /role="textbox"/);
   assert.match(X_POST_BUTTON_DIALOG_SELECTOR, /^div\[role="dialog"\]/);
   assert.match(X_POST_BUTTON_INLINE_SELECTOR, /tweetButtonInline/);
 });
