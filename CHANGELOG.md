@@ -4,6 +4,10 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.9.9 - 2026-12-17
+
+- **X New React/Tailwind Composer Support**: support X's updated frontend where composer elements omit `data-testid` attributes and use a native `<textarea aria-label="What's happening?">` and `<button type="button">Post</button>`, fill `<textarea>` inputs reliably with keyboard fallback, poll `isDisabled()`/`aria-disabled` up to 90s for vertical video processing, and prefer toast or own-handle `/status/` links when capturing published X URLs.
+
 ## 1.9.8 - 2026-12-17
 
 - **X Text-First Entry & Resilient Editor Fallback**: expand `X_EDITOR_SELECTOR` with `[role="textbox"][contenteditable="true"]` and `[aria-label="Post text"]` fallbacks, enter post text before attaching tall vertical videos so the preview never hides the composer textbox, scroll controls into view, and include live DOM candidate diagnostics if the textbox is missing.

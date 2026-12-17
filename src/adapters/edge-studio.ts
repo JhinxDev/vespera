@@ -258,7 +258,7 @@ export function verifyNonYouTubeHandleIfObserved(
 export const X_COMPOSER_DIALOG_SELECTOR = 'div[role="dialog"]';
 export const X_FILE_INPUT_SELECTOR = 'input[type="file"][data-testid="fileInput"], input[type="file"]';
 export const X_EDITOR_SELECTOR =
-  '[data-testid="tweetTextarea_0"], [role="textbox"][contenteditable="true"], [aria-label="Post text"], [contenteditable="true"]';
+  '[data-testid="tweetTextarea_0"], [role="textbox"][contenteditable="true"], [aria-label="Post text"], textarea[placeholder*="happening" i], textarea[aria-label*="happening" i], textarea, [contenteditable="true"]';
 export const X_POST_BUTTON_DIALOG_SELECTOR = 'div[role="dialog"] [data-testid="tweetButton"]';
 export const X_POST_BUTTON_INLINE_SELECTOR = '[data-testid="tweetButtonInline"], [data-testid="tweetButton"]';
 
@@ -904,7 +904,7 @@ async function waitForPlatformHydration(page: Page, platform: string): Promise<v
     youtube: "ytcp-entity-page, #create-icon, ytcp-home-page, input[type='email'], form",
     tiktok: "input[type='file'], [data-e2e], main, form",
     instagram: "svg[aria-label='New post'], main, form, input[name='username']",
-    x: "[data-testid='primaryColumn'], [data-testid='SideNav_NewTweet_Button'], input[autocomplete='username'], main",
+    x: "[data-testid='primaryColumn'], [data-testid='SideNav_NewTweet_Button'], textarea[aria-label*='happening' i], input[autocomplete='username'], main",
     facebook: "[role='main'], [aria-label='Facebook'], input[name='email']",
     reddit: "shreddit-app, main, input[name='username'], [name='title']",
     threads: "main, [role='main'], input, form",
@@ -1203,7 +1203,7 @@ async function inspectPlatformPage(
       if (!profileObserved) {
         const hasXLandmark = await page
           .locator(
-            '[data-testid="SideNav_AccountSwitcher_Button"], [data-testid="tweetTextarea_0"], [data-testid="AppTabBar_Home_Link"], [data-testid="SideNav_NewTweet_Button"]',
+            '[data-testid="SideNav_AccountSwitcher_Button"], [data-testid="tweetTextarea_0"], [data-testid="AppTabBar_Home_Link"], [data-testid="SideNav_NewTweet_Button"], textarea[aria-label*="happening" i], a[href="/compose/post"]',
           )
           .first()
           .isVisible()
@@ -2179,7 +2179,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
       const fbReady = await fallbackEditor.waitFor({ state: "visible", timeout: 5_000 }).then(() => true).catch(() => false);
       if (!fbReady) {
         const domDiag = await scope
-          .locator('[contenteditable="true"], [role="textbox"]')
+          .locator('[contenteditable="true"], [role="textbox"], textarea')
           .evaluateAll(els =>
             els.slice(0, 6).map(el => ({
               tag: el.tagName,
@@ -2198,9 +2198,20 @@ export class EdgeStudioAdapter implements PublishAdapter {
       }
       editor = fallbackEditor;
     }
+    const postText = truncateAtWordBoundary(this.buildPostCopy(job), 280);
     await editor.scrollIntoViewIfNeeded().catch(() => {});
-    await editor.click();
-    await page.keyboard.insertText(truncateAtWordBoundary(this.buildPostCopy(job), 280));
+    const editorTag = await editor.evaluate(el => el.tagName).catch(() => "");
+    if (editorTag === "TEXTAREA") {
+      await editor.fill(postText);
+      const filled = await editor.inputValue().catch(() => "");
+      if (!filled.trim()) {
+        await editor.click();
+        await page.keyboard.insertText(postText);
+      }
+    } else {
+      await editor.click();
+      await page.keyboard.insertText(postText);
+    }
     // Dismiss hashtag/mention autocomplete listbox only if open; never press Escape twice or a Discard modal opens.
     const acListbox = page.locator('[role="listbox"]').first();
     if (await acListbox.isVisible().catch(() => false)) {
@@ -2223,18 +2234,29 @@ export class EdgeStudioAdapter implements PublishAdapter {
       await page.waitForTimeout(4500);
     }
 
-    const postBtnSelector = hasDialog ? X_POST_BUTTON_DIALOG_SELECTOR : X_POST_BUTTON_INLINE_SELECTOR;
-    const postBtn = scope.locator(hasDialog ? '[data-testid="tweetButton"]' : X_POST_BUTTON_INLINE_SELECTOR).first();
+    const postBtn = scope
+      .locator(hasDialog ? '[data-testid="tweetButton"]' : X_POST_BUTTON_INLINE_SELECTOR)
+      .or(scope.getByRole("button", { name: /^post$/i }))
+      .first();
     await postBtn.scrollIntoViewIfNeeded().catch(() => {});
     await postBtn.waitFor({ state: "visible", timeout: 30_000 });
-    await page.waitForFunction(
-      (sel: string) => {
-        const el = document.querySelector(sel);
-        return Boolean(el && !el.hasAttribute("disabled") && el.getAttribute("aria-disabled") !== "true");
-      },
-      postBtnSelector,
-      { timeout: 60_000 },
-    );
+    const enableDeadline = Date.now() + 90_000;
+    while (Date.now() < enableDeadline) {
+      const disabled = await postBtn.isDisabled().catch(() => true);
+      const ariaDisabled = await postBtn.getAttribute("aria-disabled").catch(() => null);
+      if (!disabled && ariaDisabled !== "true") break;
+      await page.waitForTimeout(500);
+    }
+    const stillDisabled =
+      (await postBtn.isDisabled().catch(() => true)) ||
+      (await postBtn.getAttribute("aria-disabled").catch(() => null)) === "true";
+    if (stillDisabled) {
+      return {
+        status: "failed",
+        screenshotFile: await this.saveShot(page, `${channel.id}-x-err`),
+        message: `X Post button stayed disabled for 90s after attaching media on ${page.url()}.`,
+      };
+    }
     await postBtn.scrollIntoViewIfNeeded().catch(() => {});
     await page.waitForTimeout(800);
     await postBtn.click();
@@ -2254,10 +2276,22 @@ export class EdgeStudioAdapter implements PublishAdapter {
       };
     }
 
+    const expectedHandleSlug = normalizeHandle(job.handle);
     const statusHref = await page
-      .locator('a[href*="/status/"]')
-      .first()
-      .getAttribute("href")
+      .evaluate((handleSlug: string) => {
+        const toastLink = document
+          .querySelector('[role="alert"] a[href*="/status/"], [data-testid="toast"] a[href*="/status/"]')
+          ?.getAttribute("href");
+        if (toastLink) return toastLink;
+        const links = Array.from(document.querySelectorAll('a[href*="/status/"]'))
+          .map(a => a.getAttribute("href") || "")
+          .filter(Boolean);
+        if (handleSlug) {
+          const own = links.find(href => href.toLowerCase().includes(`/${handleSlug}/status/`));
+          if (own) return own;
+        }
+        return links[0] || undefined;
+      }, expectedHandleSlug)
       .catch(() => undefined);
     const remoteUrl = statusHref ? new URL(statusHref, "https://x.com").toString() : undefined;
     const remoteId = remoteUrl ? /\/status\/(\d+)/.exec(remoteUrl)?.[1] : undefined;
