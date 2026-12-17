@@ -2,7 +2,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { chromium, type BrowserContext, type Page } from "playwright";
+import { chromium, type BrowserContext, type Locator, type Page } from "playwright";
 
 const execFileAsync = promisify(execFile);
 import type { AdapterExecutionOptions, PublishAdapter } from "./types.js";
@@ -254,6 +254,12 @@ export function verifyNonYouTubeHandleIfObserved(
   }
   return { ok: true };
 }
+
+export const X_COMPOSER_DIALOG_SELECTOR = 'div[role="dialog"]';
+export const X_FILE_INPUT_SELECTOR = 'input[type="file"][data-testid="fileInput"], input[type="file"]';
+export const X_EDITOR_SELECTOR = '[data-testid="tweetTextarea_0"]';
+export const X_POST_BUTTON_DIALOG_SELECTOR = 'div[role="dialog"] [data-testid="tweetButton"]';
+export const X_POST_BUTTON_INLINE_SELECTOR = '[data-testid="tweetButtonInline"], [data-testid="tweetButton"]';
 
 export const YOUTUBE_SUBTITLES_BUTTON_SELECTOR =
   '#subtitles-button, ytcp-video-metadata-subtitles #subtitles-button, #subtitles-row #subtitles-button, ytcp-video-metadata-subtitles button:has-text("Add"), #subtitles-row button:has-text("Add")';
@@ -2147,14 +2153,24 @@ export class EdgeStudioAdapter implements PublishAdapter {
       };
     }
 
+    const composerDialog = page
+      .locator(X_COMPOSER_DIALOG_SELECTOR)
+      .filter({ has: page.locator(`${X_EDITOR_SELECTOR}, ${X_FILE_INPUT_SELECTOR}`) })
+      .first();
+    let hasDialog = await composerDialog.isVisible({ timeout: 5_000 }).catch(() => false);
+    let scope: Page | Locator = hasDialog ? composerDialog : page;
+
     if (job.videoPath) {
-      const fileInput = page.locator('input[type="file"][data-testid="fileInput"], input[type="file"]').first();
+      let fileInput = scope.locator(X_FILE_INPUT_SELECTOR).first();
       const attachedDirect = await fileInput.waitFor({ state: "attached", timeout: 8_000 }).then(() => true).catch(() => false);
       if (!attachedDirect) {
         const composeBtn = page.locator('[data-testid="SideNav_NewTweet_Button"]').first();
         if (await composeBtn.isVisible().catch(() => false)) {
           await composeBtn.click().catch(() => {});
         }
+        hasDialog = await composerDialog.isVisible({ timeout: 3_000 }).catch(() => false);
+        scope = hasDialog ? composerDialog : page;
+        fileInput = scope.locator(X_FILE_INPUT_SELECTOR).first();
         const attachedRetry = await fileInput.waitFor({ state: "attached", timeout: 15_000 }).then(() => true).catch(() => false);
         if (!attachedRetry) {
           const curTitle = await page.title().catch(() => "");
@@ -2169,7 +2185,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
       await page.waitForTimeout(4500);
     }
 
-    const editor = page.locator('[data-testid="tweetTextarea_0"]').first();
+    const editor = scope.locator(X_EDITOR_SELECTOR).first();
     await editor.waitFor({ state: "visible", timeout: 20_000 });
     await editor.click();
     await page.keyboard.insertText(truncateAtWordBoundary(this.buildPostCopy(job), 280));
@@ -2180,14 +2196,15 @@ export class EdgeStudioAdapter implements PublishAdapter {
       await page.waitForTimeout(300);
     }
 
-    const postBtn = page.locator('div[role="dialog"] [data-testid="tweetButton"], [data-testid="tweetButtonInline"]').first();
+    const postBtnSelector = hasDialog ? X_POST_BUTTON_DIALOG_SELECTOR : X_POST_BUTTON_INLINE_SELECTOR;
+    const postBtn = scope.locator(hasDialog ? '[data-testid="tweetButton"]' : X_POST_BUTTON_INLINE_SELECTOR).first();
     await postBtn.waitFor({ state: "visible", timeout: 30_000 });
     await page.waitForFunction(
-      () => {
-        const el = document.querySelector('div[role="dialog"] [data-testid="tweetButton"], [data-testid="tweetButtonInline"]');
+      (sel: string) => {
+        const el = document.querySelector(sel);
         return Boolean(el && !el.hasAttribute("disabled") && el.getAttribute("aria-disabled") !== "true");
       },
-      undefined,
+      postBtnSelector,
       { timeout: 60_000 },
     );
     await page.waitForTimeout(800);

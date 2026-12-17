@@ -4,6 +4,10 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.9.7 - 2026-12-17
+
+- **X Modal vs Inline Composer Scoping**: detect whether `div[role="dialog"]` holds the active X composer in `runXPost` and scope `fileInput`, `tweetTextarea_0`, and `tweetButton` consistently to that same composer container so an open modal and background `/home` composer never split media attachment and text entry.
+
 ## 1.9.6 - 2026-12-17
 
 - **Dec 16 Views Growth Intra-Day Re-Baselining**: update `buildAnalyticsTimeSeries` to track `firstSameBasisViews` per `(day, channel, platform)` so intra-day `legacy_28d -> lifetime` metric switches retain genuine same-day views gained on the new basis (`+619` on Dec 16) instead of zeroing the day.
