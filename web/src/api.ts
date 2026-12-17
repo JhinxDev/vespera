@@ -127,12 +127,190 @@ export function formatBytesCompact(bytes?: number): string {
   return `${mb.toFixed(1)} MB`;
 }
 
+export interface JobErrorDiagnosis {
+  headline: string;
+  detail: string;
+  nextSteps: string[];
+  suggestLiveBrowser: boolean;
+  suggestRetry: boolean;
+}
+
+function platformDisplayName(platform: string): string {
+  switch (platform.toLowerCase()) {
+    case "x":
+      return "X";
+    case "youtube":
+      return "YouTube";
+    case "tiktok":
+      return "TikTok";
+    case "instagram":
+      return "Instagram";
+    case "facebook":
+      return "Facebook";
+    case "reddit":
+      return "Reddit";
+    case "threads":
+      return "Threads";
+    default:
+      return platform.toUpperCase();
+  }
+}
+
+export function diagnoseJobError(job: {
+  platform: string;
+  handle?: string;
+  lastError?: string;
+  status?: string;
+}): JobErrorDiagnosis | null {
+  const raw = job.lastError?.trim() ?? "";
+  if (!raw && job.status !== "failed" && job.status !== "needs_login" && job.status !== "needs_human_action") {
+    return null;
+  }
+
+  const pName = platformDisplayName(job.platform);
+  const handleLabel = job.handle ? ` (${job.handle})` : "";
+  const lower = raw.toLowerCase();
+
+  if (
+    lower.includes("rendered a blank page") ||
+    lower.includes("home ui did not render") ||
+    (job.platform === "x" && (lower.includes("fileinput") || lower.includes("tweettextarea_0") || lower.includes("did not render its file upload input")))
+  ) {
+    return {
+      headline: `${pName} composer stayed blank and never loaded the uploader`,
+      detail: `${pName}${handleLabel} returned an empty page or blocked shell instead of the post composer, so Vespera could not attach the video.`,
+      nextSteps: [
+        "Check the failure screenshot below to confirm whether the page rendered blank or showed a sign-in gate.",
+        `Click Open ${pName} in Live Browser to reload the saved session (or sign in again if prompted).`,
+        `Once ${pName} loads normally, click Retry ${pName} Now, or Skip ${pName} Slot if other platforms are already live.`,
+      ],
+      suggestLiveBrowser: true,
+      suggestRetry: true,
+    };
+  }
+
+  if (
+    lower.includes("accounts.google.com") ||
+    lower.includes("accountchooser") ||
+    lower.includes("redirected to youtube sign-in") ||
+    (lower.includes("redirected to ") && lower.includes("sign-in")) ||
+    lower.includes("logged out") ||
+    job.status === "needs_login"
+  ) {
+    return {
+      headline: `${pName} session expired and needs sign-in`,
+      detail: `${pName}${handleLabel} redirected to a sign-in page instead of the creator studio.`,
+      nextSteps: [
+        `Click Open ${pName} in Live Browser to sign in once.`,
+        `Close Live Browser once signed in, then click Retry ${pName} Now.`,
+      ],
+      suggestLiveBrowser: true,
+      suggestRetry: true,
+    };
+  }
+
+  if (lower.includes("verify it's you") || lower.includes("confirm it's really you") || lower.includes("challenge")) {
+    return {
+      headline: `${pName} requested security verification`,
+      detail: `${pName}${handleLabel} paused for a 2FA or human verification prompt.`,
+      nextSteps: [
+        `Click Open ${pName} in Live Browser and complete the verification prompt.`,
+        `Click Retry ${pName} Now once verification clears.`,
+      ],
+      suggestLiveBrowser: true,
+      suggestRetry: true,
+    };
+  }
+
+  if (lower.includes("oops, something went wrong") || lower.includes("unexpected problems")) {
+    return {
+      headline: "YouTube Studio failed to load ('Oops, something went wrong')",
+      detail: "Usually caused by stale Google cookies or a temporary Studio glitch.",
+      nextSteps: [
+        "Click Retry YouTube Now first to see if Studio recovers on a fresh tab.",
+        "If it fails again, click Open YouTube in Live Browser and refresh the Google session.",
+      ],
+      suggestLiveBrowser: true,
+      suggestRetry: true,
+    };
+  }
+
+  if (lower.includes("locator('#textbox')") || (lower.includes("locator.waitfor") && lower.includes("textbox"))) {
+    return {
+      headline: "YouTube Studio upload dialog stayed blank before title entry",
+      detail: "The upload modal opened without rendering the title field, typically due to a stale Studio session.",
+      nextSteps: [
+        "Inspect the failure screenshot below to check Studio's state.",
+        "Click Open YouTube in Live Browser to verify the channel session, then retry.",
+      ],
+      suggestLiveBrowser: true,
+      suggestRetry: true,
+    };
+  }
+
+  if (lower.includes("wrong youtube channel") || lower.includes("wrong_account") || lower.includes("does not match expected")) {
+    return {
+      headline: `Wrong ${pName} account is active in the browser profile`,
+      detail: raw.split(/\r?\n/)[0]?.slice(0, 220) || `Expected ${job.handle ?? pName}.`,
+      nextSteps: [
+        `Click Open ${pName} in Live Browser and switch to ${job.handle || pName}.`,
+        `Click Retry ${pName} Now once the matching account is active.`,
+      ],
+      suggestLiveBrowser: true,
+      suggestRetry: true,
+    };
+  }
+
+  if (
+    lower.includes("daily upload limit") ||
+    lower.includes("verify your phone") ||
+    lower.includes("copyright block") ||
+    lower.includes("duplicate") ||
+    lower.includes("policy/community guidelines")
+  ) {
+    return {
+      headline: raw.split(/\r?\n/)[0]?.slice(0, 180) || `${pName} rejected the upload`,
+      detail: `${pName} returned a platform upload restriction that cannot be bypassed by auto-retrying.`,
+      nextSteps: [
+        "Review the screenshot below and platform restriction details.",
+        `Open ${pName} in Live Browser if phone verification or studio confirmation is required.`,
+      ],
+      suggestLiveBrowser: true,
+      suggestRetry: false,
+    };
+  }
+
+  if (lower.includes("timeout") && lower.includes("exceeded")) {
+    return {
+      headline: `${pName} page element timed out before finishing`,
+      detail: `Vespera waited for the ${pName} upload/post control, but the page did not finish loading in time.`,
+      nextSteps: [
+        "Check the failure screenshot below to see what the page rendered.",
+        `Click Open ${pName} in Live Browser to inspect the session, or Retry ${pName} Now.`,
+      ],
+      suggestLiveBrowser: true,
+      suggestRetry: true,
+    };
+  }
+
+  return {
+    headline: raw.split(/\r?\n/)[0]?.slice(0, 180) || `${pName} slot requires attention`,
+    detail: raw.split(/\r?\n/)[0]?.slice(0, 240) || `Review the ${pName} session and execution history below.`,
+    nextSteps: [
+      "Check the screenshot and execution history below.",
+      `Click Open ${pName} in Live Browser or Retry ${pName} Now.`,
+    ],
+    suggestLiveBrowser: true,
+    suggestRetry: true,
+  };
+}
+
 export function formatFriendlyError(raw?: string): string {
   if (!raw) return "";
   const trimmed = raw.trim();
   const lower = trimmed.toLowerCase();
   if (lower.includes("accounts.google.com") || lower.includes("accountchooser") || lower.includes("redirected to youtube sign-in")) {
-    return "YouTube session expired — click Fix Login to sign in once via Live Browser.";
+    return "YouTube session expired. Click Open Live Browser to sign in once.";
   }
   if (lower.includes("redirected to ") && lower.includes("sign-in")) {
     return trimmed.replace(/\s*\(https?:\/\/[^)]+\)/g, "");
@@ -143,18 +321,23 @@ export function formatFriendlyError(raw?: string): string {
   if (lower.includes("locator('#textbox')") || (lower.includes("locator.waitfor") && lower.includes("textbox"))) {
     return "YouTube Studio upload dialog stayed blank before title entry (likely stale session or Studio hiccup).";
   }
+  if (lower.includes("rendered a blank page") || lower.includes("home ui did not render")) {
+    return trimmed.split(/\r?\n/)[0]?.slice(0, 180) ?? trimmed;
+  }
+  if (lower.includes("fileinput") || lower.includes("tweettextarea_0")) {
+    return "X composer stayed blank (uploader never loaded). Open X in Live Browser to inspect or refresh session.";
+  }
   if (lower.includes("verify it's you") || lower.includes("confirm it's really you")) {
-    return "Google requested 'Verify it's you' 2FA confirmation — open Live Browser once to verify.";
+    return "Google requested 'Verify it's you' 2FA confirmation. Open Live Browser once to verify.";
   }
   if (lower.includes("wrong youtube channel") || lower.includes("wrong_account") || lower.includes("does not match expected")) {
     return trimmed.split(/\r?\n/)[0]?.slice(0, 180) ?? trimmed;
   }
   if (lower.includes("intercepts pointer events")) {
-    return "A YouTube Studio popup blocked the Next button — click Retry after updating.";
+    return "A YouTube Studio popup blocked the Next button. Click Retry after updating.";
   }
   if (lower.includes("timeout") && lower.includes("exceeded")) {
-    const firstLine = trimmed.split(/\r?\n/)[0] ?? trimmed;
-    return `Browser timed out waiting for page element (${firstLine.slice(0, 100)}).`;
+    return "Page control did not load in time. Inspect the screenshot or open Live Browser.";
   }
   return trimmed.split(/\r?\n/)[0]?.slice(0, 180) ?? trimmed;
 }

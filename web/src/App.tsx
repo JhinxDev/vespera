@@ -38,7 +38,7 @@ import { NewPostModal } from "./components/NewPostModal";
 import { NotificationCenter } from "./components/NotificationCenter";
 import { OverviewView } from "./components/OverviewView";
 import { PlatformIcon } from "./components/PlatformIcon";
-import { QueueView } from "./components/QueueView";
+import { QueueView, type QueueStatusFilter } from "./components/QueueView";
 import { ToastStack, type ToastItem, type ToastTone } from "./components/ToastStack";
 import { VesperaLogo } from "./components/VesperaLogo";
 import { getSiblingJobs, groupJobsByVideo } from "./jobGroups";
@@ -119,6 +119,7 @@ export function App() {
   const [newPostDate, setNewPostDate] = useState<string | undefined>(undefined);
   const [newChannelOpen, setNewChannelOpen] = useState(false);
   const [focusedCommentId, setFocusedCommentId] = useState<string | null>(null);
+  const [queueFilterOverride, setQueueFilterOverride] = useState<{ filter: QueueStatusFilter; nonce: number } | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState("");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -740,7 +741,10 @@ export function App() {
                   setFocusedCommentId(focusId ?? null);
                   navigateView("comments");
                 }}
-                onNavigateQueue={() => navigateView("queue")}
+                onNavigateQueue={() => {
+                  setQueueFilterOverride({ filter: "attention", nonce: Date.now() });
+                  navigateView("queue");
+                }}
                 onNavigateChannels={() => navigateView("channels")}
                 onNotify={pushToast}
                 onRefresh={() => loadData(false)}
@@ -892,7 +896,12 @@ export function App() {
               onNavigateChannels={() => navigateView("channels")}
               onNavigateCalendar={() => navigateView("calendar")}
               onNavigateAnalytics={() => navigateView("analytics")}
-              onNavigateQueue={() => navigateView("queue")}
+              onNavigateQueue={filter => {
+                if (filter) {
+                  setQueueFilterOverride({ filter, nonce: Date.now() });
+                }
+                navigateView("queue");
+              }}
               onNavigateComments={(chId, focusId) => {
                 if (chId) selectWorkspace(chId);
                 setFocusedCommentId(focusId ?? null);
@@ -917,6 +926,8 @@ export function App() {
             <QueueView
               data={data}
               activeChannelId={activeChannelId}
+              initialStatusFilter={queueFilterOverride?.filter}
+              initialStatusFilterNonce={queueFilterOverride?.nonce}
               onSelectChannel={selectWorkspace}
               onSelectJob={job => setSelectedJob(job)}
               onOpenLiveBrowser={setLiveSession}

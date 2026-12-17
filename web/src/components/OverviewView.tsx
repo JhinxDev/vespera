@@ -47,7 +47,7 @@ interface Props {
   onNavigateChannels: () => void;
   onNavigateCalendar: () => void;
   onNavigateAnalytics: () => void;
-  onNavigateQueue: () => void;
+  onNavigateQueue: (filter?: "all" | "attention" | "failed" | "queued") => void;
   onNavigateComments: (channelId?: string, focusCommentId?: string) => void;
   onOpenLiveBrowser: (session: LiveBrowserSession) => void;
   onNotify: NotifyFn;
@@ -568,8 +568,8 @@ export function OverviewView({
             {heroTotals.attentionCount > 0 && (
               <button
                 type="button"
-                onClick={onNavigateQueue}
-                className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/35 bg-rose-500/12 px-2.5 py-0.5 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20"
+                onClick={() => onNavigateQueue("attention")}
+                className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/35 bg-rose-500/12 px-2.5 py-0.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
               >
                 {heroTotals.attentionCount} queue item{heroTotals.attentionCount === 1 ? "" : "s"} failed or blocked
               </button>
@@ -598,12 +598,12 @@ export function OverviewView({
           <button
             type="button"
             onClick={() => {
-              if (unreadCommentsCount > 0) onNavigateComments();
-              else if (brokenAccountsCount > 0) onNavigateChannels();
-              else if (heroTotals.attentionCount > 0) onNavigateQueue();
+              if (brokenAccountsCount > 0) onNavigateChannels();
+              else if (heroTotals.attentionCount > 0) onNavigateQueue("attention");
+              else if (unreadCommentsCount > 0) onNavigateComments();
               else onOpenNewPost();
             }}
-            className="text-[11px] font-semibold text-[var(--accent-primary)] hover:underline"
+            className="text-xs font-semibold text-[var(--accent-primary)] hover:underline"
           >
             Review →
           </button>
@@ -1282,8 +1282,8 @@ export function OverviewView({
               )}
               <button
                 type="button"
-                onClick={onNavigateQueue}
-                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                onClick={() => onNavigateQueue("all")}
+                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 View Queue
               </button>
