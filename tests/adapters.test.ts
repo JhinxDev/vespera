@@ -23,6 +23,11 @@ import {
   verifyExpectedHandle,
   verifyNonYouTubeHandleIfObserved,
   verifyYouTubeChannelIdentity,
+  X_COMPOSER_DIALOG_SELECTOR,
+  X_EDITOR_SELECTOR,
+  X_FILE_INPUT_SELECTOR,
+  X_POST_BUTTON_DIALOG_SELECTOR,
+  X_POST_BUTTON_INLINE_SELECTOR,
   YOUTUBE_CAPTIONS_DONE_SELECTOR,
   YOUTUBE_STRAY_MODAL_CLOSE_SELECTOR,
   YOUTUBE_SUBTITLES_BUTTON_SELECTOR,
@@ -435,4 +440,9 @@ test("YouTube subtitles selector excludes Shorts related-video Add button and fo
     formatFriendlyError("locator.waitFor: Timeout 20000ms exceeded.\nCall log:\n  - waiting for locator('input[type=\"file\"][data-testid=\"fileInput\"], input[type=\"file\"]').first()"),
     /X composer did not render its upload input/i,
   );
+  assert.equal(X_COMPOSER_DIALOG_SELECTOR, 'div[role="dialog"]');
+  assert.match(X_FILE_INPUT_SELECTOR, /fileInput/);
+  assert.equal(X_EDITOR_SELECTOR, '[data-testid="tweetTextarea_0"]');
+  assert.match(X_POST_BUTTON_DIALOG_SELECTOR, /^div\[role="dialog"\]/);
+  assert.match(X_POST_BUTTON_INLINE_SELECTOR, /tweetButtonInline/);
 });
