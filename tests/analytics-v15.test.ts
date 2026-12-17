@@ -200,3 +200,52 @@ test("Benchmark REST API and MCP tools manage peer benchmarks cleanly", async ()
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("buildAnalyticsTimeSeries preserves intra-day growth across YouTube viewsBasis switch (28d -> lifetime)", () => {
+  const channels = makeTestChannels();
+  const snapshots: ChannelAnalyticsSnapshot[] = [
+    {
+      id: "b1",
+      channelId: "ch-alpha",
+      platform: "youtube",
+      capturedAt: "2026-12-15T19:36:00Z",
+      totalViews: 14300,
+      followers: 37,
+      rawJson: { viewsBasis: "legacy_28d" },
+    },
+    {
+      id: "b2",
+      channelId: "ch-alpha",
+      platform: "youtube",
+      capturedAt: "2026-12-16T00:46:00Z",
+      totalViews: 16818,
+      followers: 37,
+      rawJson: { viewsBasis: "lifetime" },
+    },
+    {
+      id: "b3",
+      channelId: "ch-alpha",
+      platform: "youtube",
+      capturedAt: "2026-12-16T19:38:00Z",
+      totalViews: 17398,
+      followers: 37,
+      rawJson: { viewsBasis: "lifetime" },
+    },
+    {
+      id: "b4",
+      channelId: "ch-alpha",
+      platform: "youtube",
+      capturedAt: "2026-12-17T19:42:00Z",
+      totalViews: 18663,
+      followers: 38,
+      rawJson: { viewsBasis: "lifetime" },
+    },
+  ];
+
+  const series = buildAnalyticsTimeSeries(snapshots, channels, { range: "7d", granularity: "daily" });
+  const dec16 = series.buckets.find(b => b.key === "2026-12-16");
+  const dec17 = series.buckets.find(b => b.key === "2026-12-17");
+  assert.equal(dec16?.viewsGained, 580);
+  assert.equal(dec17?.viewsGained, 1265);
+  assert.equal(series.viewsGained, 1845);
+});

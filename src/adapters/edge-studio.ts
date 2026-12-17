@@ -384,11 +384,21 @@ export function formatFriendlyError(raw?: string): string {
   ) {
     return trimmed.split(/\r?\n/)[0]?.slice(0, 220) ?? trimmed;
   }
+  if (lower.includes("rendered a blank page") || lower.includes("home ui did not render")) {
+    return trimmed.split(/\r?\n/)[0]?.slice(0, 220) ?? trimmed;
+  }
+  if (lower.includes("data-testid=\"fileinput\"") || lower.includes("tweettextarea_0")) {
+    return "X composer did not render its upload input (page stayed blank or session needs refresh). Open X in Live Browser to check.";
+  }
   if (lower.includes("timeout") && lower.includes("exceeded")) {
     const firstLine = trimmed.split(/\r?\n/)[0] ?? trimmed;
     return `Browser timed out waiting for page element (${firstLine.slice(0, 120)}).`;
   }
   return trimmed.split(/\r?\n/)[0]?.slice(0, 220) ?? trimmed;
+}
+
+export function isBlankDomSnapshot(bodyText: string): boolean {
+  return bodyText.replace(/\s+/g, "").length < 20;
 }
 
 export function detectAuthOrChallengeSnapshot(
@@ -1058,6 +1068,21 @@ async function inspectPlatformPage(
   }
 
   let detection = detectAuthOrChallengeSnapshot(url, bodyText, platform);
+  if (detection.status === "signed_in" && isBlankDomSnapshot(bodyText)) {
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 35_000 }).catch(() => {});
+    await waitForPlatformHydration(page, platform);
+    url = page.url();
+    bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 8000);
+    detection = detectAuthOrChallengeSnapshot(url, bodyText, platform);
+  }
+
+  if (detection.status === "signed_in" && isBlankDomSnapshot(bodyText)) {
+    detection = {
+      status: "challenge",
+      reason: `${platform} rendered a blank page for ${expectedHandle} (stale session or browser cache). Open Live Browser to refresh or sign in again.`,
+    };
+  }
+
   if (platform === "youtube" && detection.status === "signed_in" && detectYouTubeStudioBrokenState(bodyText)) {
     detection = {
       status: "logged_out",
@@ -1168,6 +1193,21 @@ async function inspectPlatformPage(
         .catch(() => "");
       const m = /@[A-Za-z0-9_]{1,30}/.exec(xSwitcher);
       if (m) profileObserved = m[0];
+      if (!profileObserved) {
+        const hasXLandmark = await page
+          .locator(
+            '[data-testid="SideNav_AccountSwitcher_Button"], [data-testid="tweetTextarea_0"], [data-testid="AppTabBar_Home_Link"], [data-testid="SideNav_NewTweet_Button"]',
+          )
+          .first()
+          .isVisible()
+          .catch(() => false);
+        if (!hasXLandmark && !observedHandle) {
+          detection = {
+            status: "challenge",
+            reason: `X home UI did not render for ${expectedHandle} (blank or blocked shell). Open Live Browser to verify.`,
+          };
+        }
+      }
     } else if (platform === "tiktok") {
       const ttHref = await page
         .locator('a[data-e2e="profile-icon"], [data-e2e="nav-profile"] a[href*="/@"], header a[href^="/@"]')
@@ -1366,8 +1406,8 @@ export class EdgeStudioAdapter implements PublishAdapter {
       const requestedHeadless = options.headless ?? true;
       const canRunOnLinuxDisplay =
         process.platform !== "linux" || Boolean(process.env.DISPLAY) || existsSync("/usr/bin/Xvfb");
-      const youtubeTargets = targets.filter(c => c.platform === "youtube");
-      const otherTargets = targets.filter(c => c.platform !== "youtube");
+      const displayTargets = targets.filter(c => c.platform === "youtube" || c.platform === "x");
+      const otherTargets = targets.filter(c => c.platform !== "youtube" && c.platform !== "x");
 
       if (otherTargets.length > 0) {
         const ctx = await launchChannelEdge(channel.profileDir, requestedHeadless);
@@ -1386,21 +1426,23 @@ export class EdgeStudioAdapter implements PublishAdapter {
         }
       }
 
-      if (youtubeTargets.length > 0) {
-        // Always check YouTube with the full Chromium + Xvfb runtime when available so its
-        // browser binary and user-agent match Live Browser and runYouTubeUpload identically.
-        const ytHeadless = options.headless === false ? false : canRunOnLinuxDisplay ? false : requestedHeadless;
-        const ctx = await launchChannelEdge(channel.profileDir, ytHeadless);
+      if (displayTargets.length > 0) {
+        // Run YouTube and X with full Chromium + Xvfb when available so browser binary,
+        // user-agent, and anti-bot hydration match Live Browser identically.
+        const displayHeadless = options.headless === false ? false : canRunOnLinuxDisplay ? false : requestedHeadless;
+        const ctx = await launchChannelEdge(channel.profileDir, displayHeadless);
         try {
           const page = ctx.pages()[0] ?? await ctx.newPage();
-          for (const conn of youtubeTargets) {
+          for (const conn of displayTargets) {
             const { loginUrl } = this.resolveConnectionUrls(conn);
             const expectedChannelId =
-              typeof conn.metadata?.youtubeChannelId === "string" ? conn.metadata.youtubeChannelId : undefined;
+              conn.platform === "youtube" && typeof conn.metadata?.youtubeChannelId === "string"
+                ? conn.metadata.youtubeChannelId
+                : undefined;
             const res = await inspectPlatformPage(page, conn.platform, conn.handle, loginUrl, this.evidenceDir, channel.id, {
               expectedChannelName: channel.name,
               expectedChannelId,
-              allowYouTubeAutoSwitch: true,
+              allowYouTubeAutoSwitch: conn.platform === "youtube",
             });
             results.push(res);
           }
@@ -1435,7 +1477,10 @@ export class EdgeStudioAdapter implements PublishAdapter {
     }
 
     const { loginUrl, composeUrl } = this.resolveConnectionUrls(connection);
-    const headless = options.headless ?? (job.platform === "youtube" ? false : true);
+    const canRunOnLinuxDisplay =
+      process.platform !== "linux" || Boolean(process.env.DISPLAY) || existsSync("/usr/bin/Xvfb");
+    const needsDisplay = job.platform === "youtube" || job.platform === "x";
+    const headless = options.headless ?? (needsDisplay && canRunOnLinuxDisplay ? false : true);
     return await withChannelProfileLock(channel.profileDir, async () => {
       const ctx = await launchChannelEdge(channel.profileDir, headless);
 
@@ -2093,9 +2138,33 @@ export class EdgeStudioAdapter implements PublishAdapter {
       };
     }
 
+    const bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 2000);
+    if (isBlankDomSnapshot(bodyText)) {
+      return {
+        status: "needs_human_action",
+        screenshotFile: await this.saveShot(page, `${channel.id}-x-err`),
+        message: `X rendered a blank page for ${job.handle} (stale session or browser cache). Open X in Live Browser to refresh and retry.`,
+      };
+    }
+
     if (job.videoPath) {
       const fileInput = page.locator('input[type="file"][data-testid="fileInput"], input[type="file"]').first();
-      await fileInput.waitFor({ state: "attached", timeout: 20_000 });
+      const attachedDirect = await fileInput.waitFor({ state: "attached", timeout: 8_000 }).then(() => true).catch(() => false);
+      if (!attachedDirect) {
+        const composeBtn = page.locator('[data-testid="SideNav_NewTweet_Button"]').first();
+        if (await composeBtn.isVisible().catch(() => false)) {
+          await composeBtn.click().catch(() => {});
+        }
+        const attachedRetry = await fileInput.waitFor({ state: "attached", timeout: 15_000 }).then(() => true).catch(() => false);
+        if (!attachedRetry) {
+          const curTitle = await page.title().catch(() => "");
+          return {
+            status: "failed",
+            screenshotFile: await this.saveShot(page, `${channel.id}-x-err`),
+            message: `X composer did not render its file upload input on ${page.url()} (${curTitle || "no title"}). Open X in Live Browser to verify.`,
+          };
+        }
+      }
       await fileInput.setInputFiles(job.videoPath);
       await page.waitForTimeout(4500);
     }

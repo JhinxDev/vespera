@@ -15,6 +15,7 @@ import {
   formatFriendlyError,
   formatMonthDayYear,
   formatTime12h,
+  isBlankDomSnapshot,
   isVerticalCropPreserved,
   normalizeYouTubeDescriptionForChapters,
   resolveYouTubeChannelIdFromHandle,
@@ -425,5 +426,13 @@ test("YouTube subtitles selector excludes Shorts related-video Add button and fo
   assert.match(
     formatFriendlyError("<div class=\"footer\"></div> from <ytcp-video-pick-dialog> subtree intercepts pointer events"),
     /popup blocked the upload button/i,
+  );
+  assert.equal(isBlankDomSnapshot(""), true);
+  assert.equal(isBlankDomSnapshot("   \n\t  "), true);
+  assert.equal(isBlankDomSnapshot("Sign in to X"), true); // 10 non-whitespace chars < 20
+  assert.equal(isBlankDomSnapshot("Home Explore Notifications Messages Profile Post"), false);
+  assert.match(
+    formatFriendlyError("locator.waitFor: Timeout 20000ms exceeded.\nCall log:\n  - waiting for locator('input[type=\"file\"][data-testid=\"fileInput\"], input[type=\"file\"]').first()"),
+    /X composer did not render its upload input/i,
   );
 });

@@ -4,6 +4,12 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.9.6 - 2026-12-17
+
+- **Dec 16 Views Growth Intra-Day Re-Baselining**: update `buildAnalyticsTimeSeries` to track `firstSameBasisViews` per `(day, channel, platform)` so intra-day `legacy_28d -> lifetime` metric switches retain genuine same-day views gained on the new basis (`+619` on Dec 16) instead of zeroing the day.
+- **Blank-Page Detection & X Non-Headless Hydration**: run X checks and posts in the full non-headless Xvfb browser when available, automatically reload once when a page renders blank (`< 20` non-whitespace chars), never report blank pages or missing X home UI landmarks as `signed_in`, and surface clear blank-page diagnostics in `runXPost` and `formatFriendlyError`.
+- **Actionable Failure Triage & Review Flow**: route Overview's `Review ->` and failed-items pill straight to `Queue -> Needs Attention`, replace truncated `Browser timed ...` strings with plain-English diagnosis lines and partial-success badges on Queue rows, and overhaul `JobInspectorDrawer` with a structured Failure Triage Card (live sibling summary, plain-English cause, numbered next steps, inline failure screenshot preview, and 1-click `Retry`, `Open in Live Browser`, and `Skip Slot` actions).
+
 ## 1.9.5 - 2026-12-16
 
 - **Mobile Video Row Responsiveness**: wrap views, platform icons, and status chips below the video title on narrow screens (`< sm`) across `CalendarView`, `QueueView`, and `OverviewView` (`Upcoming Releases`) so titles remain completely readable on mobile while keeping the single-row desktop layout unchanged.

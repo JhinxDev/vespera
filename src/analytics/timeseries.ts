@@ -114,10 +114,21 @@ export function buildAnalyticsTimeSeries(
     };
   }
 
-  // Collapse snapshots by (day, channelId, platform), keeping non-null readings from that day.
+  // Collapse snapshots by (day, channelId, platform), keeping non-null readings from that day
+  // plus the first same-basis reading on that day so intra-day basis switches (28d -> lifetime)
+  // still credit genuine growth accrued later that day without spiking across the basis jump.
   const perDayAccount = new Map<
     string,
-    Map<string, { channelId: string; views?: number; viewsBasis?: string; followers?: number }>
+    Map<
+      string,
+      {
+        channelId: string;
+        views?: number;
+        viewsBasis?: string;
+        firstSameBasisViews?: number;
+        followers?: number;
+      }
+    >
   >();
 
   for (const snap of scoped) {
@@ -131,8 +142,12 @@ export function buildAnalyticsTimeSeries(
     const accKey = `${snap.channelId}:${snap.platform}`;
     const prev = dayMap.get(accKey) ?? { channelId: snap.channelId };
     if (typeof snap.totalViews === "number" && Number.isFinite(snap.totalViews)) {
+      const basis = resolveViewsBasis(snap);
+      if (prev.viewsBasis !== basis || prev.firstSameBasisViews === undefined) {
+        prev.firstSameBasisViews = snap.totalViews;
+      }
       prev.views = snap.totalViews;
-      prev.viewsBasis = resolveViewsBasis(snap);
+      prev.viewsBasis = basis;
     }
     if (typeof snap.followers === "number" && Number.isFinite(snap.followers)) {
       prev.followers = snap.followers;
@@ -179,6 +194,8 @@ export function buildAnalyticsTimeSeries(
         const basisChanged = Boolean(prev.viewsBasis && upd.viewsBasis && prev.viewsBasis !== upd.viewsBasis);
         if (prev.views !== undefined && !basisChanged) {
           vDelta = Math.max(0, upd.views - prev.views);
+        } else if (upd.firstSameBasisViews !== undefined) {
+          vDelta = Math.max(0, upd.views - upd.firstSameBasisViews);
         }
         prev.views = upd.views;
         if (upd.viewsBasis) prev.viewsBasis = upd.viewsBasis;

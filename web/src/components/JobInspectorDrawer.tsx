@@ -1,6 +1,13 @@
 import { CheckCircle2, ChevronDown, ChevronRight, ExternalLink, Monitor, Play, RefreshCw, ShieldAlert, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { api, formatBytesCompact, formatFriendlyError, formatRelativeTime, statusColorClasses } from "../api";
+import {
+  api,
+  diagnoseJobError,
+  formatBytesCompact,
+  formatFriendlyError,
+  formatRelativeTime,
+  statusColorClasses,
+} from "../api";
 import { statusDotClass } from "../jobGroups";
 import type { JobStatus, LiveBrowserSession, PlatformDefinition, PublishAttempt, PublishJob, YouTubeVisibility } from "../types";
 import { PlatformIcon } from "./PlatformIcon";
@@ -201,6 +208,25 @@ export function JobInspectorDrawer({
     }
   }
 
+  async function handleSkipSlot() {
+    if (!job) return;
+    const jobId = job.id;
+    const jobTitle = job.title;
+    const label = platformDef?.name ?? job.platform.toUpperCase();
+    setBusy("skip");
+    setFeedback(null);
+    try {
+      await api.patch(`/api/jobs/${jobId}`, { status: "cancelled" });
+      await onUpdated();
+      setFeedback({ ok: true, text: `Skipped ${label} slot for '${jobTitle}'.` });
+      onNotify?.("info", `Skipped ${label} slot for '${jobTitle}'.`);
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function handleDelete() {
     if (!job) return;
     setBusy("delete");
@@ -330,42 +356,115 @@ export function JobInspectorDrawer({
             </div>
           )}
 
-          {job.lastError && (
-            <div className="space-y-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-              <div className="flex items-start gap-2">
-                <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-rose-400" />
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="font-medium text-rose-200">{formatFriendlyError(job.lastError)}</div>
-                  {formatFriendlyError(job.lastError) !== job.lastError.trim() && (
+          {job.lastError && (() => {
+            const diagnosis = diagnoseJobError(job);
+            const liveSiblings = (siblingJobs ?? []).filter(s => s.id !== job.id && s.status === "published");
+            const latestShot =
+              attempts.find(a => isSafeEvidenceName(a.screenshotFile))?.screenshotFile ??
+              [...(job.evidencePaths ?? [])].reverse().find(p => isSafeEvidenceName(p));
+            const pLabel = platformDef?.name ?? job.platform.toUpperCase();
+            return (
+              <div className="space-y-3 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs text-rose-200">
+                {liveSiblings.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-300">
+                    <span>
+                      Live on {liveSiblings.map(s => platforms?.find(p => p.id === s.platform)?.name ?? s.platform).join(", ")}
+                    </span>
+                    <span className="text-emerald-200/80">· Only {pLabel} needs attention</span>
+                  </div>
+                )}
+                <div className="flex items-start gap-2.5">
+                  <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-rose-400" />
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="text-[13px] font-semibold text-rose-100">
+                      {diagnosis?.headline ?? formatFriendlyError(job.lastError)}
+                    </div>
+                    {diagnosis?.detail && (
+                      <p className="text-xs leading-relaxed text-rose-200/90">{diagnosis.detail}</p>
+                    )}
+                    {diagnosis && diagnosis.nextSteps.length > 0 && (
+                      <ol className="list-decimal space-y-1 pl-4 text-xs text-rose-100/90">
+                        {diagnosis.nextSteps.map((step, idx) => (
+                          <li key={idx}>{step}</li>
+                        ))}
+                      </ol>
+                    )}
+                  </div>
+                </div>
+
+                {latestShot && (
+                  <div className="overflow-hidden rounded-lg border border-rose-500/25 bg-black/50">
                     <button
                       type="button"
-                      onClick={() => setShowRawError(v => !v)}
-                      className="inline-flex items-center gap-1 text-[11px] text-rose-300/80 hover:text-rose-200"
+                      onClick={() => setLightboxShot(`/api/evidence/${latestShot}`)}
+                      className="group relative block w-full text-left"
                     >
-                      {showRawError ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-                      Technical details
+                      <img
+                        src={`/api/evidence/${latestShot}`}
+                        alt={`Latest ${pLabel} failure screenshot`}
+                        className="max-h-36 w-full object-cover object-top"
+                      />
+                      <div className="flex items-center justify-between bg-black/75 px-2.5 py-1.5 text-[11px] text-rose-100">
+                        <span>Latest browser capture ({latestShot})</span>
+                        <span className="font-semibold text-[var(--accent-hover)] group-hover:underline">Expand →</span>
+                      </div>
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  {(diagnosis?.suggestRetry ?? true) && (
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void handleRun(false)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${busy === "run" ? "animate-spin" : ""}`} />
+                      {busy === "run" ? `Retrying ${pLabel}...` : `Retry ${pLabel} Now`}
                     </button>
                   )}
+                  {onOpenLiveBrowser && (job.status === "failed" || job.status === "needs_human_action" || job.status === "needs_login") && (
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void handleOpenLiveBrowser()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
+                    >
+                      <Monitor className="h-3.5 w-3.5" />
+                      {busy === "liveBrowser" ? "Starting Live Browser..." : `Open ${pLabel} in Live Browser`}
+                    </button>
+                  )}
+                  {job.status !== "cancelled" && (
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void handleSkipSlot()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/35 bg-black/25 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-60"
+                    >
+                      {busy === "skip" ? "Skipping..." : `Skip ${pLabel} Slot`}
+                    </button>
+                  )}
+                </div>
+
+                <div className="border-t border-rose-500/20 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowRawError(v => !v)}
+                    className="inline-flex items-center gap-1 text-xs text-rose-300/80 hover:text-rose-200"
+                  >
+                    {showRawError ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                    Technical details
+                  </button>
                   {showRawError && (
-                    <pre className="mt-1 max-h-32 overflow-auto rounded bg-black/40 p-2 font-mono text-[10px] whitespace-pre-wrap text-rose-200/90">
+                    <pre className="mt-1.5 max-h-32 overflow-auto rounded bg-black/45 p-2 font-mono text-[11px] whitespace-pre-wrap text-rose-200/90">
                       {job.lastError}
                     </pre>
                   )}
                 </div>
               </div>
-              {(job.status === "needs_human_action" || job.status === "needs_login") && onOpenLiveBrowser && (
-                <button
-                  type="button"
-                  disabled={busy !== null}
-                  onClick={() => void handleOpenLiveBrowser()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
-                >
-                  <Monitor className="h-3.5 w-3.5" />
-                  {busy === "liveBrowser" ? "Starting Live Browser..." : "Open Live Browser to Verify"}
-                </button>
-              )}
-            </div>
-          )}
+            );
+          })()}
 
           {feedback && (
             <div

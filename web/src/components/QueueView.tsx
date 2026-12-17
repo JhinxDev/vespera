@@ -1,8 +1,9 @@
-import { Calendar, CheckSquare, Eye, Film, Monitor, Play, RefreshCw, Search, Trash2, XCircle } from "lucide-react";
-import { useMemo, useState } from "react";
+import { Calendar, CheckSquare, Eye, Film, Monitor, Play, RefreshCw, Search, ShieldAlert, Trash2, XCircle } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import {
   api,
   buildChannelZonedIso,
+  diagnoseJobError,
   formatFriendlyError,
   formatRelativeDateLabel,
   formatRelativeTime,
@@ -24,6 +25,8 @@ import { PlatformIcon } from "./PlatformIcon";
 interface Props {
   data: BootstrapPayload;
   activeChannelId: string;
+  initialStatusFilter?: QueueStatusFilter;
+  initialStatusFilterNonce?: number;
   onSelectChannel: (channelId: string) => void;
   onSelectJob: (job: PublishJob) => void;
   onOpenLiveBrowser?: (session: LiveBrowserSession) => void;
@@ -31,18 +34,27 @@ interface Props {
   onRefresh: () => Promise<void>;
 }
 
-type QueueStatusFilter = "all" | "queued" | "published" | "attention" | "failed" | "draft" | "cancelled";
+export type QueueStatusFilter = "all" | "queued" | "published" | "attention" | "failed" | "draft" | "cancelled";
 
 export function QueueView({
   data,
   activeChannelId,
+  initialStatusFilter,
+  initialStatusFilterNonce,
   onSelectJob,
   onOpenLiveBrowser,
   onNotify,
   onRefresh,
 }: Props) {
   const [query, setQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<QueueStatusFilter>("all");
+  const [statusFilter, setStatusFilter] = useState<QueueStatusFilter>(initialStatusFilter ?? "all");
+
+  useEffect(() => {
+    if (initialStatusFilter && initialStatusFilterNonce) {
+      setStatusFilter(initialStatusFilter);
+      setSelectedGroupKeys([]);
+    }
+  }, [initialStatusFilter, initialStatusFilterNonce]);
   const [platformFilter, setPlatformFilter] = useState("all");
   const [schedulerBusy, setSchedulerBusy] = useState(false);
   const [selectedGroupKeys, setSelectedGroupKeys] = useState<string[]>([]);
@@ -278,7 +290,9 @@ export function QueueView({
     const isAuthIssue =
       issueJob && (issueJob.status === "needs_login" || issueJob.status === "needs_human_action");
     const isFailed = issueJob?.status === "failed";
-    const friendlyErr = group.firstError ? formatFriendlyError(group.firstError) : "";
+    const diagnosis = issueJob ? diagnoseJobError(issueJob) : null;
+    const friendlyErr = diagnosis?.headline ?? (group.firstError ? formatFriendlyError(group.firstError) : "");
+    const liveSiblingCount = group.activeJobs.filter(j => j.status === "published").length;
     const perf = resolveGroupPerformance(group, metricIndex);
     const perfTooltip = perf
       ? perf.breakdown
@@ -297,7 +311,7 @@ export function QueueView({
     return (
       <div
         key={group.key}
-        onClick={() => onSelectJob(group.primaryJob)}
+        onClick={() => onSelectJob(issueJob ?? group.primaryJob)}
         className={`vsp-transition flex flex-col sm:flex-row cursor-pointer sm:items-center sm:justify-between gap-2 sm:gap-3 px-4 py-2.5 hover:bg-[var(--bg-hover)] ${
           isSelected ? "bg-[var(--accent-soft)]/45" : ""
         }`}
@@ -320,7 +334,7 @@ export function QueueView({
           </div>
           <div className="min-w-0 flex-1">
             <div className="truncate text-sm font-semibold text-[var(--text-primary)]">{group.title}</div>
-            <div className="mt-0.5 flex items-center gap-1.5 font-mono-num text-xs text-[var(--text-muted)] truncate">
+            <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono-num text-xs text-[var(--text-muted)]">
               <span className="font-semibold text-[var(--accent-hover)]">{chName}</span>
               {group.episode && <span>· {group.episode}</span>}
               <span>· {formatRelativeDateLabel(group.targetDate, todayIso)} {formatTime12h(group.publishAt)}</span>
@@ -329,12 +343,28 @@ export function QueueView({
                   Overdue
                 </span>
               )}
-              {friendlyErr && (
-                <span className="truncate text-rose-400" title={friendlyErr}>
-                  · {friendlyErr}
-                </span>
-              )}
             </div>
+            {friendlyErr && (() => {
+              const pName = issueJob ? platformById.get(issueJob.platform)?.name ?? issueJob.platform.toUpperCase() : "";
+              const startsWithPlat =
+                Boolean(pName) && friendlyErr.toLowerCase().startsWith(pName.toLowerCase());
+              return (
+                <div className="mt-1 flex items-start gap-1.5 text-xs text-rose-300">
+                  <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                  <div className="min-w-0 flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium">
+                      {pName && !startsWithPlat ? `${pName}: ` : ""}
+                      {friendlyErr}
+                    </span>
+                    {liveSiblingCount > 0 && visiblePlatforms.length > 1 && (
+                      <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                        {liveSiblingCount}/{visiblePlatforms.length} live
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         </div>
 
@@ -377,15 +407,16 @@ export function QueueView({
               Retry {formatRelativeTime(group.nextRetryAt)}
             </span>
           )}
-          {isAuthIssue && issueJob && onOpenLiveBrowser && (
+          {(isAuthIssue || isFailed) && issueJob && onOpenLiveBrowser && (
             <button
               type="button"
               disabled={rowBusyId === issueJob.id}
               onClick={() => void handleGroupFixLogin(issueJob)}
+              title={`Open ${platformById.get(issueJob.platform)?.name ?? issueJob.platform} in Live Browser`}
               className="inline-flex items-center gap-1 rounded bg-rose-500 px-2 py-1 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50"
             >
               <Monitor className="h-3 w-3" />
-              Fix
+              {isAuthIssue ? "Fix" : "Browser"}
             </button>
           )}
           {(isFailed || Boolean(group.nextRetryAt)) && (
@@ -393,6 +424,7 @@ export function QueueView({
               type="button"
               disabled={rowBusyId === group.key}
               onClick={() => void handleGroupRetry(group)}
+              title="Retry failed platform"
               className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
             >
               <RefreshCw className={`h-3 w-3 ${rowBusyId === group.key ? "animate-spin" : ""}`} />
@@ -401,7 +433,7 @@ export function QueueView({
 
           <button
             type="button"
-            onClick={() => onSelectJob(group.primaryJob)}
+            onClick={() => onSelectJob(issueJob ?? group.primaryJob)}
             className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold uppercase ${statusColorClasses(group.status)}`}
           >
             {badgePrefix}
@@ -701,12 +733,16 @@ export function QueueView({
               </span>
             </div>
             <span className="font-mono-num text-xs text-[var(--text-muted)]">
-              2-column compact view
+              {rows.length <= 1 ? "Single-column view" : "2-column compact view"}
             </span>
           </div>
           {rows.length === 0 ? (
             <div className="px-4 py-8 text-center text-sm text-[var(--text-muted)]">
               No matching videos.
+            </div>
+          ) : rows.length <= 1 ? (
+            <div className="divide-y divide-[var(--border-subtle)]">
+              {rows.map(g => renderVideoRow(g))}
             </div>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-2 divide-y divide-[var(--border-subtle)] lg:divide-y-0 lg:gap-px lg:bg-[var(--border-subtle)]">
