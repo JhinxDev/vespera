@@ -29,6 +29,7 @@ import {
   verifyOAuthSession,
 } from "./oauth.js";
 import { LiveBrowserManager } from "./live-browser.js";
+import { handleMcpRequest, type JsonRpcRequest } from "./mcp.js";
 import type {
   AdapterKind,
   AiProviderKind,
@@ -515,6 +516,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           name: "Vespera",
           version: VESPERA_VERSION,
           mode: runtimeMode,
+          mcpEnabled: true,
           oauth: getOAuthProviderStatus(),
           liveBrowser: {
             available: liveBrowser.isAvailable(),
@@ -529,6 +531,61 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           "Cache-Control": "no-store",
         });
         res.end(method === "HEAD" ? undefined : body);
+        return;
+      }
+
+      // Streamable HTTP MCP endpoint (JSON-RPC 2.0)
+      if (pathname === "/mcp") {
+        if (method === "DELETE") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (method === "GET") {
+          sendJson(res, 405, {
+            error: "Use POST /mcp with JSON-RPC 2.0 payloads for Streamable HTTP MCP.",
+          });
+          return;
+        }
+        if (method === "POST") {
+          let payload: unknown;
+          try {
+            payload = await readBodyJson<unknown>(req);
+          } catch (error) {
+            sendJson(res, 400, {
+              jsonrpc: "2.0",
+              id: null,
+              error: {
+                code: -32700,
+                message: error instanceof Error ? error.message : "Invalid JSON payload",
+              },
+            });
+            return;
+          }
+          if (Array.isArray(payload)) {
+            const replies: unknown[] = [];
+            for (const entry of payload) {
+              const reply = await handleMcpRequest(store, entry as JsonRpcRequest, worker);
+              if (reply !== null) replies.push(reply);
+            }
+            if (replies.length === 0) {
+              res.writeHead(202);
+              res.end();
+              return;
+            }
+            sendJson(res, 200, replies);
+            return;
+          }
+          const reply = await handleMcpRequest(store, payload as JsonRpcRequest, worker);
+          if (reply === null) {
+            res.writeHead(202);
+            res.end();
+            return;
+          }
+          sendJson(res, 200, reply);
+          return;
+        }
+        sendJson(res, 405, { error: "Method not allowed" });
         return;
       }
 

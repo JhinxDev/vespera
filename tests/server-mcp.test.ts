@@ -51,9 +51,34 @@ test("HTTP server and MCP tools manage platforms, jobs, range media streaming, a
     const healthHead = await fetch(`${base}/api/health`, { method: "HEAD" });
     assert.equal(healthHead.status, 200);
 
-    const health = await fetch(`${base}/api/health`).then(r => r.json() as Promise<{ ok: boolean; name: string }>);
+    const health = await fetch(`${base}/api/health`).then(r => r.json() as Promise<{ ok: boolean; name: string; mcpEnabled?: boolean }>);
     assert.equal(health.ok, true);
     assert.equal(health.name, "Vespera");
+    assert.equal(health.mcpEnabled, true);
+
+    const mcpGet = await fetch(`${base}/mcp`);
+    assert.equal(mcpGet.status, 405);
+    const mcpDel = await fetch(`${base}/mcp`, { method: "DELETE" });
+    assert.equal(mcpDel.status, 204);
+    const mcpInit = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }),
+    }).then(r => r.json() as Promise<{ result: { protocolVersion: string; serverInfo: { name: string } } }>);
+    assert.equal(mcpInit.result.protocolVersion, "2025-03-26");
+    assert.equal(mcpInit.result.serverInfo.name, "vespera");
+    const mcpPing = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+    });
+    assert.equal(mcpPing.status, 200);
+    const mcpNotif = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    assert.equal(mcpNotif.status, 202);
 
     const badJson = await fetch(`${base}/api/scheduler`, {
       method: "POST",
