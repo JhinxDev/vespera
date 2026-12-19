@@ -1,6 +1,6 @@
 {
   "name": "vespera",
-  "version": "1.9.9",
+  "version": "1.10.0",
   "description": "Self-hosted, zero-subscription social media scheduler, direct video uploader, OAuth2 & browser session workbench, and AI/MCP creator studio.",
   "license": "MIT",
   "author": "JhinxDev",
@@ -61,10 +61,10 @@
     "@types/node": "^26.6.12",
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
-    "@vitejs/plugin-react": "^4.4.1",
+    "@vitejs/plugin-react": "^6.3.1",
     "tailwindcss": "^4.1.6",
     "tsx": "^4.19.4",
     "typescript": "^7.0.2",
-    "vite": "^6.3.5"
+    "vite": "^8.4.4"
   }
 }

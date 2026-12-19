@@ -18,7 +18,7 @@ import type {
 import type { PublishWorker } from "./worker.js";
 import { VESPERA_VERSION } from "./version.js";
 
-interface JsonRpcRequest {
+export interface JsonRpcRequest {
   jsonrpc: "2.0";
   id?: string | number | null;
   method: string;
@@ -291,11 +291,18 @@ export async function handleMcpRequest(
   const fail = (code: number, message: string) => ({ jsonrpc: "2.0", id: req.id, error: { code, message } });
 
   if (req.method === "initialize") {
+    const requestedVersion =
+      typeof req.params?.protocolVersion === "string" && req.params.protocolVersion.trim()
+        ? req.params.protocolVersion.trim()
+        : "2025-03-26";
     return reply({
-      protocolVersion: "2024-11-05",
+      protocolVersion: requestedVersion,
       capabilities: { tools: {} },
       serverInfo: { name: "vespera", version: VESPERA_VERSION },
     });
+  }
+  if (req.method === "ping") {
+    return reply({});
   }
   if (req.method === "tools/list") {
     return reply({ tools: TOOLS });

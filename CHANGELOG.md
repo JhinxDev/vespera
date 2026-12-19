@@ -4,6 +4,11 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.10.0 - 2026-12-19
+
+- **Streamable HTTP MCP Endpoint (`POST /mcp`)**: exposed Vespera's existing MCP toolset over Streamable HTTP JSON-RPC 2.0 at `/mcp` (matching Vantage, Lumen Home, and Cadence), with `ping` support, protocol version negotiation defaulting to `2025-03-26`, batch requests, `202` notifications, `405` on `GET`, `204` on `DELETE`, and `mcpEnabled: true` in `/api/health`.
+- **Vite 8 & `@vitejs/plugin-react` 6 Upgrade**: bumped `vite` from 6.x to `^8.4.4` and `@vitejs/plugin-react` from 4.x to `^6.3.1` together to resolve peer dependency coupling.
+
 ## 1.9.9 - 2026-12-17
 
 - **X New React/Tailwind Composer Support**: support X's updated frontend where composer elements omit `data-testid` attributes and use a native `<textarea aria-label="What's happening?">` and `<button type="button">Post</button>`, fill `<textarea>` inputs reliably with keyboard fallback, poll `isDisabled()`/`aria-disabled` up to 90s for vertical video processing, and prefer toast or own-handle `/status/` links when capturing published X URLs.
