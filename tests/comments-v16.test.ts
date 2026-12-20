@@ -32,7 +32,9 @@ test("Comment helper parsers and platform capability detection work reliably", (
   assert.deepEqual(supportsDirectCommentActions("youtube"), { canReply: true, canLike: true, canHeart: true });
   assert.deepEqual(supportsDirectCommentActions("tiktok"), { canReply: true, canLike: true, canHeart: false });
   assert.deepEqual(supportsDirectCommentActions("reddit"), { canReply: true, canLike: false, canHeart: false });
-  assert.deepEqual(supportsDirectCommentActions("instagram"), { canReply: false, canLike: false, canHeart: false });
+  assert.deepEqual(supportsDirectCommentActions("instagram"), { canReply: true, canLike: false, canHeart: false });
+  assert.deepEqual(supportsDirectCommentActions("threads"), { canReply: true, canLike: false, canHeart: false });
+  assert.deepEqual(supportsDirectCommentActions("x"), { canReply: false, canLike: false, canHeart: false });
 
   const redditListing = [
     {},

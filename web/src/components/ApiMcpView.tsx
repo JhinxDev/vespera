@@ -136,7 +136,13 @@ export function ApiMcpView({ data, onNotify, onRefresh }: Props) {
             <div><span className="text-sky-400">POST</span> /api/jobs/:id/delete-remote (YouTube Delete forever)</div>
             <div><span className="text-sky-400">POST</span> /api/jobs/:id/replace-video (upload-first YouTube replace)</div>
             <div><span className="text-sky-400">POST</span> /api/channels/:id/youtube/delete-video (delete by ID/URL)</div>
-            <div><span className="text-sky-400">POST</span> /api/channels/:id/connect (single-platform Edge launch)</div>
+            <div><span className="text-sky-400">POST</span> /api/channels/:id/connect (OAuth or KasmVNC Live Browser)</div>
+            <div><span className="text-emerald-400">GET</span> /api/oauth/instagram/start &amp; /callback (Instagram API with Instagram Login)</div>
+            <div><span className="text-emerald-400">GET</span> /api/oauth/threads/start &amp; /callback (Official Threads API)</div>
+            <div><span className="text-emerald-400">GET</span> /api/public-media/:token (HMAC-signed media URL with Range for Meta ingest)</div>
+            <div><span className="text-sky-400">POST</span> /api/live-browser/stage-file (stage local file into container)</div>
+            <div><span className="text-emerald-400">GET</span> /api/live-browser/staged-files (list staged container files)</div>
+            <div><span className="text-rose-400">DELETE</span> /api/live-browser/staged-files/:name (remove staged file)</div>
             <div><span className="text-sky-400">POST</span> /api/platforms (register custom platform)</div>
             <div><span className="text-sky-400">POST</span> /api/analytics/sync (refresh live metrics)</div>
           </div>

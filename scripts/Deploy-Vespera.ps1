@@ -161,6 +161,18 @@ if ($LASTEXITCODE -ne 0) {
   throw "Failed to stream source archive (exit $LASTEXITCODE)."
 }
 
+$publicBaseUrl = ""
+if ($PublicHealthUrl) {
+  try {
+    $uri = [Uri]$PublicHealthUrl
+    $publicBaseUrl = "$($uri.Scheme)://$($uri.Authority)"
+  } catch {
+    $publicBaseUrl = ""
+  }
+}
+
+$publicBaseEnvLine = if ($publicBaseUrl) { "`n      VESPERA_PUBLIC_BASE_URL: `"$publicBaseUrl`"" } else { "" }
+
 $composeYaml = @"
 name: vespera
 services:
@@ -180,6 +192,7 @@ services:
       VESPERA_PORT: "4660"
       VESPERA_DATA_DIR: "/data"
       VESPERA_CHANNELS_FILE: "/app/channels.local.json"
+      VESPERA_BROWSER_PATH: "/usr/bin/google-chrome-stable"$publicBaseEnvLine
     env_file:
       - path: "$StackDir/.env"
         required: false

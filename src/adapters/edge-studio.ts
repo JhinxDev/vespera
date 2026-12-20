@@ -492,6 +492,8 @@ export function detectAuthOrChallengeSnapshot(
     "confirm it's really you",
     "we need to confirm it's really you",
     "verify your identity",
+    "upload a verification selfie",
+    "confirm you're human",
     "you are using an unsupported browser",
     "blocked by network security",
     "you've been blocked by network security",
@@ -500,6 +502,18 @@ export function detectAuthOrChallengeSnapshot(
   for (const sig of challengeSignals) {
     if (lowerText.includes(sig)) {
       return { status: "challenge", reason: `Platform challenge or suspension detected on ${platform}: '${sig}'` };
+    }
+  }
+
+  const challengeUrls = [
+    "instagram.com/accounts/suspended",
+    "instagram.com/challenge",
+    "facebook.com/checkpoint",
+    "tiktok.com/login/phone-or-email/forget-password",
+  ];
+  for (const u of challengeUrls) {
+    if (lowerUrl.includes(u)) {
+      return { status: "challenge", reason: `Platform challenge or suspension URL detected on ${platform} (${url})` };
     }
   }
 
@@ -517,9 +531,7 @@ export function detectAuthOrChallengeSnapshot(
     "x.com/i/flow/login",
     "twitter.com/i/flow/login",
     "instagram.com/accounts/login",
-    "instagram.com/accounts/suspended",
     "facebook.com/login",
-    "facebook.com/checkpoint",
     "reddit.com/login",
     "reddit.com/register",
     "js_challenge=",
@@ -729,6 +741,8 @@ export function findSystemEdgeExecutable(): string {
     ? [
         process.env.VESPERA_BROWSER_PATH,
         process.env.VESPERA_EDGE_PATH,
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/google-chrome",
         "/usr/bin/microsoft-edge",
         "/usr/bin/chromium",
         "/usr/bin/chromium-browser",
@@ -927,10 +941,17 @@ export async function launchChannelEdge(
   }
 
   const effectiveHeadless = process.platform === "linux" && !process.env.DISPLAY && !ephemeralDisplay ? true : headless;
-  const customBrowser = process.env.VESPERA_BROWSER_PATH?.trim() || undefined;
+  let linuxExecutablePath: string | undefined;
+  if (process.platform === "linux") {
+    try {
+      linuxExecutablePath = findSystemEdgeExecutable();
+    } catch {
+      linuxExecutablePath = process.env.VESPERA_BROWSER_PATH?.trim() || undefined;
+    }
+  }
   try {
     const ctx = await chromium.launchPersistentContext(profileDir, {
-      ...(customBrowser ? { executablePath: customBrowser } : {}),
+      ...(linuxExecutablePath ? { executablePath: linuxExecutablePath } : {}),
       ...(ephemeralDisplay ? { env: { ...process.env, DISPLAY: ephemeralDisplay } } : {}),
       headless: effectiveHeadless,
       viewport: { width: 1360, height: 900 },

@@ -11,6 +11,7 @@ import {
   verifyYouTubeChannelIdentity,
   withChannelProfileLock,
 } from "../adapters/edge-studio.js";
+import { collectInstagramApiAnalytics, collectThreadsApiAnalytics } from "../adapters/meta-api.js";
 import type { VesperaStore } from "../db.js";
 import type {
   ChannelAnalyticsSnapshot,
@@ -1575,13 +1576,23 @@ export async function collectChannelAnalytics(
     );
     if (enabledConns.length === 0) continue;
 
-    // Reddit can be collected over HTTPS without occupying the browser profile.
+    // Reddit, and OAuth-connected Instagram/Threads, can be collected over HTTPS without occupying the browser profile.
     const browserConns: ChannelConnection[] = [];
     for (const conn of enabledConns) {
       if (conn.platform === "reddit") {
         const res = await scrapeRedditAnalytics(channel, conn, store);
         snapshots.push(res.snapshot);
         totalVideos += res.videosUpserted;
+      } else if (conn.platform === "instagram" && store.getOAuthToken(channel.id, "instagram")) {
+        const res = await collectInstagramApiAnalytics(store, channel, conn);
+        snapshots.push(res.snapshot);
+        totalVideos += res.videosUpserted;
+      } else if (conn.platform === "threads" && store.getOAuthToken(channel.id, "threads")) {
+        const res = await collectThreadsApiAnalytics(store, channel, conn);
+        snapshots.push(res.snapshot);
+        totalVideos += res.videosUpserted;
+      } else if (!options.platform && conn.sessionStatus === "challenge") {
+        console.warn(`[analytics] skipping challenged browser session ${channel.id}/${conn.platform} during auto-sync`);
       } else {
         browserConns.push(conn);
       }

@@ -14,8 +14,57 @@ const DISPLAY_ENV = `:${DISPLAY_NUM}`;
 const VNC_PORT = 5999;
 const WEBSOCKIFY_PORT = 6080;
 const SESSION_TTL_MS = 15 * 60 * 1000;
+const KASMVNC_WWW_DIR = "/usr/share/kasmvnc/www";
 const NOVNC_VIEWER_PATH =
   "/live-browser/vnc.html?autoconnect=1&resize=scale&reconnect=1&path=live-browser/websockify";
+const KASMVNC_VIEWER_PATH =
+  "/live-browser/index.html?autoconnect=1&resize=remote&path=live-browser/websockify";
+
+export type LiveBrowserEngine = "kasmvnc" | "novnc" | "unavailable";
+
+export function buildKasmVncArgs(opts?: {
+  display?: string;
+  geometry?: string;
+  websocketPort?: number;
+  httpdDir?: string;
+}): string[] {
+  const display = opts?.display ?? DISPLAY_ENV;
+  const geometry = opts?.geometry ?? "1360x900";
+  const websocketPort = opts?.websocketPort ?? WEBSOCKIFY_PORT;
+  const httpdDir = opts?.httpdDir ?? KASMVNC_WWW_DIR;
+  return [
+    display,
+    "-depth",
+    "24",
+    "-geometry",
+    geometry,
+    "-rfbport",
+    "-1",
+    "-websocketPort",
+    String(websocketPort),
+    "-interface",
+    "127.0.0.1",
+    "-httpd",
+    httpdDir,
+    "-disableBasicAuth",
+    "-sslOnly",
+    "0",
+    "-SecurityTypes",
+    "None",
+    "-DynamicQualityMin",
+    "7",
+    "-DynamicQualityMax",
+    "9",
+    "-FrameRate",
+    "60",
+    "-AcceptSetDesktopSize",
+    "1",
+    "-DLP_ClipSendMax",
+    "0",
+    "-DLP_ClipAcceptMax",
+    "0",
+  ];
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -91,12 +140,20 @@ function cleanupX11Locks(): void {
   }
 }
 
+function resolveKasmViewerPath(): string {
+  if (existsSync(join(KASMVNC_WWW_DIR, "index.html"))) {
+    return KASMVNC_VIEWER_PATH;
+  }
+  return "/live-browser/vnc.html?autoconnect=1&resize=remote&path=live-browser/websockify";
+}
+
 export class LiveBrowserManager {
   private session: LiveBrowserSession | null = null;
   private profileDir: string | undefined;
   private expireTimer: NodeJS.Timeout | undefined;
   private stopPromise: Promise<{ stopped: boolean; channelId?: string; platform?: string }> | null = null;
   private procs: {
+    xvnc?: ChildProcess;
     xvfb?: ChildProcess;
     openbox?: ChildProcess;
     browser?: ChildProcess;
@@ -104,14 +161,24 @@ export class LiveBrowserManager {
     websockify?: ChildProcess;
   } = {};
 
-  isAvailable(): boolean {
-    if (process.platform !== "linux") return false;
-    return (
+  getEngine(): LiveBrowserEngine {
+    if (process.platform !== "linux") return "unavailable";
+    if (existsSync("/usr/bin/Xvnc") && existsSync(KASMVNC_WWW_DIR)) {
+      return "kasmvnc";
+    }
+    if (
       existsSync("/usr/bin/Xvfb") &&
       existsSync("/usr/bin/x11vnc") &&
       existsSync("/usr/bin/websockify") &&
       existsSync("/usr/share/novnc/vnc.html")
-    );
+    ) {
+      return "novnc";
+    }
+    return "unavailable";
+  }
+
+  isAvailable(): boolean {
+    return this.getEngine() !== "unavailable";
   }
 
   getProxyPort(): number {
@@ -123,8 +190,9 @@ export class LiveBrowserManager {
   }
 
   async start(opts: { channel: ChannelConfig; platform?: string; url: string }): Promise<LiveBrowserSession> {
-    if (!this.isAvailable()) {
-      const err = new Error("Live Browser (noVNC) is only available in the Linux container runtime.") as Error & {
+    const engine = this.getEngine();
+    if (engine === "unavailable") {
+      const err = new Error("Live Browser (KasmVNC / noVNC) is only available in the Linux container runtime.") as Error & {
         statusCode?: number;
       };
       err.statusCode = 501;
@@ -148,21 +216,78 @@ export class LiveBrowserManager {
     const xEnv = { ...process.env, DISPLAY: DISPLAY_ENV };
 
     try {
-      const xvfb = spawn(
-        "/usr/bin/Xvfb",
-        [DISPLAY_ENV, "-screen", "0", "1360x900x24", "-ac", "-nolisten", "tcp"],
-        { stdio: "ignore" },
-      );
-      this.procs.xvfb = xvfb;
+      let viewerPath: string;
 
-      const xReady = await waitForFile(`/tmp/.X11-unix/X${DISPLAY_NUM}`, 4000);
-      if (!xReady) {
-        throw new Error("Xvfb failed to start display :99 within timeout.");
+      if (engine === "kasmvnc") {
+        const xvncArgs = buildKasmVncArgs();
+        const xvnc = spawn("/usr/bin/Xvnc", xvncArgs, { stdio: "ignore" });
+        this.procs.xvnc = xvnc;
+
+        const xReady = await waitForFile(`/tmp/.X11-unix/X${DISPLAY_NUM}`, 5000);
+        if (!xReady) {
+          throw new Error("KasmVNC Xvnc failed to start display :99 within timeout.");
+        }
+
+        const proxyReady = await waitForTcpPort("127.0.0.1", WEBSOCKIFY_PORT, 6000);
+        if (!proxyReady) {
+          throw new Error(`KasmVNC web/WebSocket server failed to bind on port ${WEBSOCKIFY_PORT}.`);
+        }
+
+        viewerPath = resolveKasmViewerPath();
+      } else {
+        const xvfb = spawn(
+          "/usr/bin/Xvfb",
+          [DISPLAY_ENV, "-screen", "0", "1360x900x24", "-ac", "-nolisten", "tcp"],
+          { stdio: "ignore" },
+        );
+        this.procs.xvfb = xvfb;
+
+        const xReady = await waitForFile(`/tmp/.X11-unix/X${DISPLAY_NUM}`, 4000);
+        if (!xReady) {
+          throw new Error("Xvfb failed to start display :99 within timeout.");
+        }
+
+        const x11vnc = spawn(
+          "/usr/bin/x11vnc",
+          [
+            "-display",
+            DISPLAY_ENV,
+            "-rfbport",
+            String(VNC_PORT),
+            "-localhost",
+            "-nopw",
+            "-forever",
+            "-shared",
+            "-noxdamage",
+            "-wait",
+            "10",
+            "-defer",
+            "10",
+          ],
+          { env: xEnv, stdio: "ignore" },
+        );
+        this.procs.x11vnc = x11vnc;
+
+        const websockify = spawn(
+          "/usr/bin/websockify",
+          ["--web", "/usr/share/novnc", `127.0.0.1:${WEBSOCKIFY_PORT}`, `127.0.0.1:${VNC_PORT}`],
+          { stdio: "ignore" },
+        );
+        this.procs.websockify = websockify;
+
+        const proxyReady = await waitForTcpPort("127.0.0.1", WEBSOCKIFY_PORT, 6000);
+        if (!proxyReady) {
+          throw new Error(`noVNC websockify proxy failed to bind on port ${WEBSOCKIFY_PORT}.`);
+        }
+
+        viewerPath = NOVNC_VIEWER_PATH;
       }
 
-      const openbox = spawn("/usr/bin/openbox", [], { env: xEnv, stdio: "ignore" });
-      this.procs.openbox = openbox;
-      await sleep(250);
+      if (existsSync("/usr/bin/openbox")) {
+        const openbox = spawn("/usr/bin/openbox", [], { env: xEnv, stdio: "ignore" });
+        this.procs.openbox = openbox;
+        await sleep(250);
+      }
 
       const browserExe = findSystemEdgeExecutable();
       const browserArgs = buildLinuxBrowserConnectArgs(channel.profileDir, [url]);
@@ -176,39 +301,6 @@ export class LiveBrowserManager {
         }
       });
 
-      const x11vnc = spawn(
-        "/usr/bin/x11vnc",
-        [
-          "-display",
-          DISPLAY_ENV,
-          "-rfbport",
-          String(VNC_PORT),
-          "-localhost",
-          "-nopw",
-          "-forever",
-          "-shared",
-          "-noxdamage",
-          "-wait",
-          "10",
-          "-defer",
-          "10",
-        ],
-        { env: xEnv, stdio: "ignore" },
-      );
-      this.procs.x11vnc = x11vnc;
-
-      const websockify = spawn(
-        "/usr/bin/websockify",
-        ["--web", "/usr/share/novnc", `127.0.0.1:${WEBSOCKIFY_PORT}`, `127.0.0.1:${VNC_PORT}`],
-        { stdio: "ignore" },
-      );
-      this.procs.websockify = websockify;
-
-      const proxyReady = await waitForTcpPort("127.0.0.1", WEBSOCKIFY_PORT, 6000);
-      if (!proxyReady) {
-        throw new Error("noVNC websockify proxy failed to bind on port 6080.");
-      }
-
       const now = Date.now();
       const session: LiveBrowserSession = {
         active: true,
@@ -217,7 +309,8 @@ export class LiveBrowserManager {
         url,
         startedAt: new Date(now).toISOString(),
         expiresAt: new Date(now + SESSION_TTL_MS).toISOString(),
-        viewerPath: NOVNC_VIEWER_PATH,
+        viewerPath,
+        engine,
       };
       this.session = session;
       this.expireTimer = setTimeout(() => {
@@ -239,7 +332,14 @@ export class LiveBrowserManager {
 
     const hadAnything =
       Boolean(this.session) ||
-      Boolean(this.procs.browser || this.procs.websockify || this.procs.x11vnc || this.procs.openbox || this.procs.xvfb);
+      Boolean(
+        this.procs.browser
+          || this.procs.xvnc
+          || this.procs.websockify
+          || this.procs.x11vnc
+          || this.procs.openbox
+          || this.procs.xvfb,
+      );
 
     const prevSession = this.session;
     const prevProfileDir = this.profileDir;
@@ -250,7 +350,7 @@ export class LiveBrowserManager {
         this.expireTimer = undefined;
       }
 
-      const { browser, websockify, x11vnc, openbox, xvfb } = this.procs;
+      const { browser, xvnc, websockify, x11vnc, openbox, xvfb } = this.procs;
       this.procs = {};
       this.session = null;
       this.profileDir = undefined;
@@ -262,7 +362,10 @@ export class LiveBrowserManager {
         terminateProcess(x11vnc, 1500),
         terminateProcess(openbox, 1500),
       ]);
-      await terminateProcess(xvfb, 1500);
+      await Promise.all([
+        terminateProcess(xvnc, 2000),
+        terminateProcess(xvfb, 1500),
+      ]);
 
       if (prevProfileDir) {
         clearProfileSessionRestore(prevProfileDir);

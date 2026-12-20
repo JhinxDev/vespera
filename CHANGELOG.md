@@ -4,6 +4,14 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.12.0 - 2026-12-20
+
+- **Official Instagram & Threads Meta APIs (OAuth2)**: added full `instagram_graph_api` (Instagram API with Instagram Login: `instagram_business_basic`, `instagram_business_content_publish`, `instagram_business_manage_comments`, `instagram_business_manage_insights`) and `threads_api` (`threads_basic`, `threads_content_publish`, `threads_manage_insights`, `threads_manage_replies`, `threads_read_replies`) support with 60-day long-lived token exchange, automatic refresh within 14 days of expiry, Reels 3-step container publishing, Threads 2-step publishing (TEXT/IMAGE/VIDEO), API analytics collection, and API comment sync/replies.
+- **Short-Lived Signed Public Media URLs**: added `src/media-signing.ts` and `GET`/`HEAD` `/api/public-media/:token` with HMAC-SHA256 verification, expiry, realpath root containment, and HTTP `Range` (`206 Partial Content`) streaming so Meta's servers can ingest Reel and Threads videos securely without Bearer tokens.
+- **KasmVNC + Real Google Chrome Live Browser**: upgraded the Docker Live Browser stack from `Xvfb` + `x11vnc` + `websockify` + `noVNC` to **KasmVNC `v1.5.2`** (with automatic fallback to legacy noVNC when absent) and switched container browser execution to **real Google Chrome Stable** (`google-chrome-stable`) across both Live Browser and Playwright automation. Added `/api/live-browser/stage-file`, `/api/live-browser/staged-files`, and a **Stage File** bar in `LiveBrowserModal` with one-click copy/delete.
+- **Suspended-Account & Challenge Watchdog Guard**: classified `instagram.com/accounts/suspended`, `instagram.com/challenge`, `facebook.com/checkpoint`, and selfie/human-verification text as `challenge` (instead of `logged_out`), and paused background watchdog, analytics auto-sync, and comments auto-sync on challenged browser connections until recovered.
+- **UI & Agent Surface Parity**: added Official API OAuth readiness strip and copyable callback URLs to `ChannelsView`, `Official API` badges and challenge pause notices across `ChannelsView` and `ConnectAppView`, replaced legacy `font-mono-num` handle/stat classes with clean sans-serif `tabular-nums`, exposed `oauth` flags and `liveBrowserEngine` in `/api/health`, `/api/bootstrap`, CLI status, and `vespera_status`, and updated `ApiMcpView`.
+
 ## 1.11.1 - 2026-12-19
 
 - **2026 YouTube Studio `Delete` Menu Selector Compatibility**: updated `YOUTUBE_DELETE_FOREVER_MENU_ITEM_SELECTOR` and `YOUTUBE_DELETE_FOREVER_CONFIRM_BUTTON_SELECTOR` to match both `Delete forever` and YouTube Studio's updated exact `Delete` menu/button label, and expanded `YOUTUBE_DELETE_FOREVER_CONFIRM_CHECKBOX_SELECTOR` with `[role="checkbox"]` and `input[type="checkbox"]` fallbacks (verified via live Studio dry-run).

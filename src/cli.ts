@@ -1,11 +1,14 @@
 import { existsSync, readFileSync } from "node:fs";
 import { EdgeStudioAdapter } from "./adapters/edge-studio.js";
+import { MetaApiAdapter } from "./adapters/meta-api.js";
 import { WebhookAdapter } from "./adapters/webhook.js";
 import { YouTubeApiAdapter } from "./adapters/youtube-api.js";
 import { collectChannelAnalytics } from "./analytics/collector.js";
 import { resolveRuntimeConfig } from "./config.js";
 import { VesperaStore } from "./db.js";
+import { LiveBrowserManager } from "./live-browser.js";
 import { startMcpStdioServer } from "./mcp.js";
+import { getOAuthProviderStatus } from "./oauth.js";
 import { createSchedulerManager, createVesperaServer } from "./server.js";
 import type { ExistingReceipt, PublishingManifest, YouTubeVisibility } from "./types.js";
 import { PublishWorker } from "./worker.js";
@@ -41,10 +44,15 @@ async function main() {
     store.importChannelsFile(config.channelsFile);
   }
 
+  let observedPublicBaseUrl: string | undefined;
   const edgeAdapter = new EdgeStudioAdapter(config.evidenceDir, id => store.getPlatformDefinition(id));
   const youtubeApiAdapter = new YouTubeApiAdapter(config.youtubePythonPath, config.youtubeDirectScriptPath);
   const webhookAdapter = new WebhookAdapter();
-  const worker = new PublishWorker(store, edgeAdapter, youtubeApiAdapter, webhookAdapter);
+  const metaApiAdapter = new MetaApiAdapter(store, {
+    mediaSigningSecret: config.mediaSigningSecret,
+    resolvePublicBaseUrl: () => config.publicBaseUrl ?? observedPublicBaseUrl,
+  });
+  const worker = new PublishWorker(store, edgeAdapter, youtubeApiAdapter, webhookAdapter, metaApiAdapter);
 
   if (command === "serve") {
     const recovered = store.recoverStaleRunningJobs();
@@ -53,7 +61,16 @@ async function main() {
     }
     const scheduler = createSchedulerManager(store, worker);
     scheduler.start(60_000);
-    const server = createVesperaServer({ config, store, edgeAdapter, worker, scheduler });
+    const server = createVesperaServer({
+      config,
+      store,
+      edgeAdapter,
+      worker,
+      scheduler,
+      onObservedPublicBaseUrl: origin => {
+        observedPublicBaseUrl = origin;
+      },
+    });
     let shuttingDown = false;
     const shutdown = (signal: string) => {
       if (shuttingDown) return;
@@ -258,8 +275,11 @@ async function main() {
     return;
   }
 
+  const probeLiveBrowser = new LiveBrowserManager();
   console.log(JSON.stringify({
     summary: store.statusSummary(),
+    oauth: getOAuthProviderStatus(),
+    liveBrowserEngine: probeLiveBrowser.getEngine(),
     channels: store.listChannels().map(c => ({
       id: c.id,
       name: c.name,

@@ -1,24 +1,29 @@
 FROM node:24-bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
+ARG KASMVNC_VERSION=1.5.2
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     procps \
     tzdata \
     xvfb \
-    x11vnc \
-    novnc \
-    websockify \
     openbox \
     fonts-liberation \
     fonts-noto-color-emoji \
+  && curl -fsSL -o /tmp/google-chrome-stable.deb "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb" \
+  && apt-get install -y --no-install-recommends /tmp/google-chrome-stable.deb \
+  && rm -f /tmp/google-chrome-stable.deb \
+  && curl -fsSL -o /tmp/kasmvncserver.deb "https://github.com/kasmtech/KasmVNC/releases/download/v${KASMVNC_VERSION}/kasmvncserver_debian_bookworm_${KASMVNC_VERSION}_amd64.deb" \
+  && apt-get install -y --no-install-recommends /tmp/kasmvncserver.deb \
+  && rm -f /tmp/kasmvncserver.deb \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 COPY package.json package-lock.json* ./
-RUN npm ci && npx playwright install --with-deps chromium
+RUN npm ci
 
 COPY tsconfig.json vite.config.ts ./
 COPY src ./src
@@ -37,6 +42,7 @@ ENV VESPERA_DOCKER=1
 ENV VESPERA_HOST=0.0.0.0
 ENV VESPERA_PORT=4660
 ENV VESPERA_DATA_DIR=/data
+ENV VESPERA_BROWSER_PATH=/usr/bin/google-chrome-stable
 ENV VESPERA_REVISION="${VESPERA_REVISION}"
 
 VOLUME ["/data"]

@@ -70,7 +70,7 @@ export const BUILTIN_PLATFORMS: PlatformDefinition[] = [
     supportsFirstComment: true,
     authModes: ["edge_studio", "instagram_graph_api"],
     builtIn: true,
-    notes: "Reels published when due via Studio session or Meta Graph API.",
+    notes: "Reels published via official Instagram API with Instagram Login (OAuth) or Studio browser session.",
     createdAt: BUILTIN_CREATED_AT,
   },
   {
@@ -148,9 +148,9 @@ export const BUILTIN_PLATFORMS: PlatformDefinition[] = [
     supportsSubreddit: false,
     supportsCustomThumbnail: false,
     supportsFirstComment: true,
-    authModes: ["edge_studio"],
+    authModes: ["edge_studio", "threads_api"],
     builtIn: true,
-    notes: "Short-form clips, carousels, and conversation replies.",
+    notes: "Short-form clips, text posts, insights, and replies via official Threads API (OAuth) or web session.",
     createdAt: BUILTIN_CREATED_AT,
   },
   {
