@@ -1,4 +1,4 @@
-import { CheckCircle2, ChevronDown, ChevronRight, ExternalLink, Monitor, Play, RefreshCw, ShieldAlert, Trash2, X } from "lucide-react";
+import { CheckCircle2, ChevronDown, ChevronRight, ExternalLink, Monitor, Play, RefreshCw, ShieldAlert, Trash2, Upload, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
   api,
@@ -70,6 +70,9 @@ export function JobInspectorDrawer({
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [lightboxShot, setLightboxShot] = useState<string | null>(null);
   const [showRawError, setShowRawError] = useState(false);
+  const [replaceFile, setReplaceFile] = useState<File | null>(null);
+  const [replaceDeleteOld, setReplaceDeleteOld] = useState(true);
+  const [confirmRemoteDelete, setConfirmRemoteDelete] = useState(false);
 
   useEffect(() => {
     if (!job) return;
@@ -93,6 +96,9 @@ export function JobInspectorDrawer({
     setPublishNowIfPastSlot(job.publishNowIfPastSlot);
     setAiDisclosure(job.payload.aiDisclosure ?? true);
     setFeedback(null);
+    setReplaceFile(null);
+    setReplaceDeleteOld(true);
+    setConfirmRemoteDelete(false);
 
     api
       .get<{ ok: boolean; attempts: PublishAttempt[] }>(`/api/jobs/${job.id}`)
@@ -236,6 +242,74 @@ export function JobInspectorDrawer({
       onClose();
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleRemoteDelete() {
+    if (!job) return;
+    setBusy("remoteDelete");
+    setFeedback(null);
+    try {
+      const res = await api.post<{
+        ok: boolean;
+        result: { status: string; message: string };
+        attempts?: PublishAttempt[];
+      }>(`/api/jobs/${job.id}/delete-remote`, { confirm: true });
+      if (res.attempts) setAttempts(res.attempts);
+      setConfirmRemoteDelete(false);
+      await onUpdated();
+      setFeedback({ ok: res.ok, text: res.result.message });
+      onNotify?.(res.ok ? "success" : "error", res.result.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setFeedback({ ok: false, text: msg });
+      onNotify?.("error", msg);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleReplaceVideo() {
+    if (!job || !replaceFile) return;
+    setBusy("replace");
+    setFeedback(null);
+    try {
+      const uploadUrl = `/api/media/upload?kind=video&filename=${encodeURIComponent(replaceFile.name)}`;
+      const upRes = await fetch(uploadUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: replaceFile,
+      });
+      const upData = (await upRes.json()) as {
+        ok?: boolean;
+        error?: string;
+        path?: string;
+        sha256?: string;
+        bytes?: number;
+      };
+      if (!upRes.ok || !upData.ok || !upData.path) {
+        throw new Error(upData.error ?? `Upload failed (HTTP ${upRes.status}).`);
+      }
+
+      const res = await api.post<{
+        ok: boolean;
+        result: { status: string; message: string; newRemoteUrl?: string };
+      }>(`/api/jobs/${job.id}/replace-video`, {
+        videoPath: upData.path,
+        videoSha256: upData.sha256,
+        videoBytes: upData.bytes,
+        deleteOld: replaceDeleteOld,
+      });
+      setReplaceFile(null);
+      await onUpdated();
+      setFeedback({ ok: res.ok, text: res.result.message });
+      onNotify?.(res.ok ? "success" : "error", res.result.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setFeedback({ ok: false, text: msg });
+      onNotify?.("error", msg);
     } finally {
       setBusy(null);
     }
@@ -633,6 +707,116 @@ export function JobInspectorDrawer({
               Mark Altered / AI-Generated Content disclosure where supported
             </label>
           </div>
+
+          {job.platform === "youtube" && job.payload.remoteDeletedAt && (
+            <div className="vsp-subcard rounded-xl px-3.5 py-2.5 text-xs text-[var(--text-secondary)]">
+              <span className="font-semibold text-[var(--text-primary)]">Deleted from YouTube</span>
+              <span className="tabular-nums text-[var(--text-muted)]">
+                {" · "}{job.payload.remoteDeletedAt.slice(0, 10)}
+                {job.payload.deletedRemoteId ? ` (${job.payload.deletedRemoteId})` : ""}
+              </span>
+              {job.payload.replacedByRemoteId && (
+                <div className="mt-1 text-xs text-[var(--text-muted)]">
+                  Replaced by{" "}
+                  <a
+                    href={`https://youtu.be/${job.payload.replacedByRemoteId}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-medium text-[var(--accent-primary)] hover:underline"
+                  >
+                    https://youtu.be/{job.payload.replacedByRemoteId}
+                  </a>
+                </div>
+              )}
+            </div>
+          )}
+
+          {job.platform === "youtube"
+            && job.remoteId
+            && !job.payload.remoteDeletedAt
+            && (job.status === "published" || job.status === "scheduled") && (
+              <div className="vsp-subcard space-y-3 rounded-xl p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    YouTube Live Actions
+                  </h4>
+                  <span className="tabular-nums text-xs text-[var(--text-muted)]">{job.remoteId}</span>
+                </div>
+
+                <div className="space-y-2">
+                  <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                    Safe Upload-First Replace
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]">
+                      <Upload className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                      <span className="max-w-[180px] truncate">{replaceFile ? replaceFile.name : "Choose replacement video"}</span>
+                      <input
+                        type="file"
+                        accept=".mp4,.mov,.webm,.m4v"
+                        className="sr-only"
+                        onChange={e => setReplaceFile(e.target.files?.[0] ?? null)}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      disabled={busy !== null || !replaceFile}
+                      onClick={handleReplaceVideo}
+                      className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-45"
+                    >
+                      {busy === "replace" ? "Replacing..." : "Upload & Replace"}
+                    </button>
+                  </div>
+                  <label className="flex cursor-pointer select-none items-center gap-2 text-xs text-[var(--text-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={replaceDeleteOld}
+                      onChange={e => setReplaceDeleteOld(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
+                    />
+                    Delete previous YouTube video after new upload succeeds
+                  </label>
+                </div>
+
+                <div className="border-t border-[var(--border-subtle)] pt-2.5">
+                  {!confirmRemoteDelete ? (
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => setConfirmRemoteDelete(true)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Delete from YouTube
+                    </button>
+                  ) : (
+                    <div className="space-y-2 rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs">
+                      <p className="text-rose-200">
+                        Permanently delete <span className="font-semibold tabular-nums">{job.remoteId}</span> from YouTube? This cannot be undone.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busy !== null}
+                          onClick={handleRemoteDelete}
+                          className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                        >
+                          {busy === "remoteDelete" ? "Deleting..." : "Confirm Delete Forever"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy !== null}
+                          onClick={() => setConfirmRemoteDelete(false)}
+                          className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
 
           <div className="border-t border-[var(--border-subtle)] pt-3">
             <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">

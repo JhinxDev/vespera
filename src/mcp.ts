@@ -60,6 +60,10 @@ const TOOLS = [
         title: { type: "string" },
         caption: { type: "string" },
         description: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+        category: { type: "string" },
+        videoLanguage: { type: "string" },
+        aiDisclosure: { type: "boolean" },
         targetDate: { type: "string" },
         publishAt: { type: "string" },
         visibility: { type: "string", enum: ["public", "unlisted", "private"] },
@@ -279,6 +283,41 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "vespera_delete_youtube_video",
+    description: "Permanently delete a YouTube video from YouTube Studio (requires confirm: true unless dryRun: true). Provide either jobId or both channelId and remoteId.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        jobId: { type: "string" },
+        channelId: { type: "string" },
+        remoteId: { type: "string" },
+        dryRun: { type: "boolean" },
+        confirm: { type: "boolean" },
+        markJobCancelled: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "vespera_replace_youtube_video",
+    description: "Safely replace a published YouTube video using upload-first semantics: publishes the new video first, preserves the original if upload fails, and optionally deletes the old video after success.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        jobId: { type: "string" },
+        videoPath: { type: "string" },
+        coverPath: { type: "string" },
+        title: { type: "string" },
+        description: { type: "string" },
+        visibility: { type: "string", enum: ["public", "unlisted", "private"] },
+        deleteOld: { type: "boolean" },
+        dryRun: { type: "boolean" },
+      },
+      required: ["jobId", "videoPath"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export async function handleMcpRequest(
@@ -337,6 +376,10 @@ export async function handleMcpRequest(
               title: String(args.title),
               caption: args.caption ? String(args.caption) : undefined,
               description: args.description ? String(args.description) : undefined,
+              tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+              category: args.category ? String(args.category) : undefined,
+              videoLanguage: args.videoLanguage ? String(args.videoLanguage) : undefined,
+              aiDisclosure: args.aiDisclosure !== undefined ? Boolean(args.aiDisclosure) : true,
               visibility:
                 args.visibility === "unlisted" || args.visibility === "private" || args.visibility === "public"
                   ? args.visibility
@@ -473,6 +516,41 @@ export async function handleMcpRequest(
       } else if (name === "vespera_suggest_comment_replies") {
         data = await generateCommentReplySuggestions(store, String(args.commentId), {
           hint: args.hint ? String(args.hint) : undefined,
+        });
+      } else if (name === "vespera_delete_youtube_video") {
+        if (!worker) throw new Error("PublishWorker unavailable in this MCP host.");
+        const isDry = Boolean(args.dryRun);
+        if (!isDry && args.confirm !== true) {
+          throw new Error("Pass confirm: true (or dryRun: true) to delete a published video from YouTube.");
+        }
+        const jobId = args.jobId ? String(args.jobId) : undefined;
+        const channelId = args.channelId ? String(args.channelId) : undefined;
+        const remoteId = args.remoteId ? String(args.remoteId) : undefined;
+        if (!jobId && (!channelId || !remoteId)) {
+          throw new Error("Provide either jobId or both channelId and remoteId.");
+        }
+        data = await worker.deleteRemoteVideo({
+          jobId,
+          channelId,
+          remoteId,
+          dryRun: isDry,
+          markJobCancelled: typeof args.markJobCancelled === "boolean" ? args.markJobCancelled : undefined,
+        });
+      } else if (name === "vespera_replace_youtube_video") {
+        if (!worker) throw new Error("PublishWorker unavailable in this MCP host.");
+        const vis =
+          args.visibility === "unlisted" || args.visibility === "private" || args.visibility === "public"
+            ? args.visibility
+            : undefined;
+        data = await worker.replaceYouTubeVideo({
+          jobId: String(args.jobId),
+          videoPath: String(args.videoPath),
+          coverPath: args.coverPath ? String(args.coverPath) : undefined,
+          title: args.title !== undefined ? String(args.title) : undefined,
+          description: args.description !== undefined ? String(args.description) : undefined,
+          visibility: vis,
+          deleteOld: typeof args.deleteOld === "boolean" ? args.deleteOld : undefined,
+          dryRun: Boolean(args.dryRun),
         });
       } else {
         return fail(-32601, `Unknown MCP tool: ${name}`);
