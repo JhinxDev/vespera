@@ -7,7 +7,7 @@ import { resolveRuntimeConfig } from "./config.js";
 import { VesperaStore } from "./db.js";
 import { startMcpStdioServer } from "./mcp.js";
 import { createSchedulerManager, createVesperaServer } from "./server.js";
-import type { ExistingReceipt, PublishingManifest } from "./types.js";
+import type { ExistingReceipt, PublishingManifest, YouTubeVisibility } from "./types.js";
 import { PublishWorker } from "./worker.js";
 
 function parseArgs(argv: string[]) {
@@ -193,6 +193,67 @@ async function main() {
       limit: typeof flags.limit === "string" ? Number(flags.limit) : undefined,
     });
     console.log(JSON.stringify(results, null, 2));
+    store.close();
+    return;
+  }
+
+  if (command === "delete-video") {
+    const jobId = typeof flags["job-id"] === "string" ? flags["job-id"] : undefined;
+    const channelId = typeof flags.channel === "string" ? flags.channel : undefined;
+    const remoteId = typeof flags["remote-id"] === "string" ? flags["remote-id"] : undefined;
+    const dryRun = Boolean(flags["dry-run"]);
+    const confirm = Boolean(flags.confirm);
+    if (!jobId && (!channelId || !remoteId)) {
+      console.error("Usage: vespera delete-video [--job-id <id> | --channel <id> --remote-id <idOrUrl>] [--confirm] [--dry-run] [--visible]");
+      process.exitCode = 1;
+      store.close();
+      return;
+    }
+    if (!dryRun && !confirm) {
+      console.error("Refusing to delete a live YouTube video without --confirm (or pass --dry-run).");
+      process.exitCode = 1;
+      store.close();
+      return;
+    }
+    const result = await worker.deleteRemoteVideo({
+      jobId,
+      channelId,
+      remoteId,
+      dryRun,
+      headless: flags.visible ? false : undefined,
+    });
+    console.log(JSON.stringify(result, null, 2));
+    if (!result.ok) process.exitCode = 1;
+    store.close();
+    return;
+  }
+
+  if (command === "replace-video") {
+    const jobId = typeof flags["job-id"] === "string" ? flags["job-id"] : undefined;
+    const videoPath = typeof flags.video === "string" ? flags.video : undefined;
+    if (!jobId || !videoPath) {
+      console.error("Usage: vespera replace-video --job-id <id> --video <path> [--cover <path>] [--title <str>] [--visibility <public|unlisted|private>] [--keep-old] [--dry-run] [--visible]");
+      process.exitCode = 1;
+      store.close();
+      return;
+    }
+    const rawVis = typeof flags.visibility === "string" ? flags.visibility.trim().toLowerCase() : undefined;
+    const visibility =
+      rawVis === "public" || rawVis === "unlisted" || rawVis === "private"
+        ? (rawVis as YouTubeVisibility)
+        : undefined;
+    const result = await worker.replaceYouTubeVideo({
+      jobId,
+      videoPath,
+      coverPath: typeof flags.cover === "string" ? flags.cover : undefined,
+      title: typeof flags.title === "string" ? flags.title : undefined,
+      visibility,
+      deleteOld: !flags["keep-old"],
+      dryRun: Boolean(flags["dry-run"]),
+      headless: flags.visible ? false : undefined,
+    });
+    console.log(JSON.stringify(result, null, 2));
+    if (!result.ok) process.exitCode = 1;
     store.close();
     return;
   }

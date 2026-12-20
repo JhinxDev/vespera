@@ -13,6 +13,7 @@ import type {
   PlatformDefinition,
   PublishJob,
   PublishJobPayload,
+  RemoteDeleteResult,
   SessionCheckResult,
   SessionState,
   YouTubeVisibility,
@@ -152,6 +153,66 @@ export function extractYouTubeChannelIdFromUrl(url?: string): string | undefined
   if (!url) return undefined;
   const m = /(?:studio\.)?youtube\.com\/channel\/(UC[A-Za-z0-9_-]{18,})/i.exec(url);
   return m?.[1];
+}
+
+export const YOUTUBE_VIDEO_OPTIONS_BUTTON_SELECTOR =
+  '#overflow-menu-button, ytcp-icon-button[aria-label*="Options" i], button[aria-label*="Options" i]';
+
+export const YOUTUBE_DELETE_FOREVER_MENU_ITEM_SELECTOR =
+  'tp-yt-paper-item:has-text("Delete forever"), [role="menuitem"]:has-text("Delete forever"), ytcp-text-menu :text-matches("Delete forever", "i")';
+
+export const YOUTUBE_DELETE_FOREVER_CONFIRM_CHECKBOX_SELECTOR =
+  '#confirm-checkbox, ytcp-checkbox-lit#confirm-checkbox, ytcp-video-delete-dialog ytcp-checkbox-lit, [role="dialog"] ytcp-checkbox-lit';
+
+export const YOUTUBE_DELETE_FOREVER_CONFIRM_BUTTON_SELECTOR =
+  '#confirm-button, ytcp-button#confirm-button, ytcp-video-delete-dialog button:has-text("Delete forever"), [role="dialog"] button:has-text("Delete forever")';
+
+export function extractYouTubeVideoId(input?: string): string | null {
+  const raw = (input ?? "").trim();
+  if (!raw) return null;
+  if (/^[a-zA-Z0-9_-]{11}$/.test(raw)) return raw;
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "youtu.be" || host.endsWith(".youtu.be")) {
+      const seg = parsed.pathname.split("/").filter(Boolean)[0];
+      return seg && /^[a-zA-Z0-9_-]{11}$/.test(seg) ? seg : null;
+    }
+    if (host.includes("youtube.com")) {
+      const v = parsed.searchParams.get("v");
+      if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
+      const m = /\/(?:shorts|video|embed|live)\/([a-zA-Z0-9_-]{11})(?:[/?#]|$)/.exec(parsed.pathname);
+      if (m?.[1]) return m[1];
+    }
+  } catch {
+    // Not a valid URL — fall through to null
+  }
+  return null;
+}
+
+export function buildYouTubeVideoEditUrl(videoId: string): string {
+  return `https://studio.youtube.com/video/${encodeURIComponent(videoId)}/edit`;
+}
+
+export function isYouTubeVideoAlreadyMissingSnapshot(url: string, bodyText: string, videoId?: string): boolean {
+  const lowerUrl = (url ?? "").toLowerCase();
+  const lowerBody = (bodyText ?? "").toLowerCase();
+  if (
+    /this video isn'?t available|video not found|video has been deleted|cannot find this video|we couldn'?t find that video|oops,\s*something went wrong/i.test(
+      lowerBody,
+    )
+  ) {
+    return true;
+  }
+  if (
+    videoId
+    && lowerUrl.includes("studio.youtube.com/channel/")
+    && lowerUrl.includes("/videos")
+    && !lowerUrl.includes(`/video/${videoId.toLowerCase()}`)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export async function resolveYouTubeChannelIdFromHandle(
@@ -1578,6 +1639,291 @@ export class EdgeStudioAdapter implements PublishAdapter {
         await (ctx.pages()[0]?.screenshot({ path: join(this.evidenceDir, shotName) }).catch(() => {}));
         return {
           status: "failed",
+          screenshotFile: shotName,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      } finally {
+        await ctx.close();
+        clearProfileSessionRestore(channel.profileDir);
+      }
+    });
+  }
+
+  async deleteYouTubeVideo(params: {
+    channel: ChannelConfig;
+    connection: ChannelConnection;
+    remoteId: string;
+    dryRun?: boolean;
+    headless?: boolean;
+  }): Promise<RemoteDeleteResult> {
+    const { channel, connection } = params;
+    const videoId = extractYouTubeVideoId(params.remoteId);
+    if (!connection.enabled) {
+      return {
+        ok: false,
+        status: "failed",
+        channelId: channel.id,
+        platform: "youtube",
+        remoteId: params.remoteId,
+        message: `Connection 'youtube' is disabled on '${channel.id}'.`,
+      };
+    }
+    if (!videoId) {
+      return {
+        ok: false,
+        status: "failed",
+        channelId: channel.id,
+        platform: "youtube",
+        remoteId: params.remoteId,
+        message: `Invalid YouTube video ID or URL: '${params.remoteId}'.`,
+      };
+    }
+
+    const { loginUrl } = this.resolveConnectionUrls(connection);
+    const canRunOnLinuxDisplay =
+      process.platform !== "linux" || Boolean(process.env.DISPLAY) || existsSync("/usr/bin/Xvfb");
+    const headless = params.headless ?? (canRunOnLinuxDisplay ? false : true);
+
+    return await withChannelProfileLock(channel.profileDir, async () => {
+      const ctx = await launchChannelEdge(channel.profileDir, headless);
+      try {
+        const page = ctx.pages()[0] ?? await ctx.newPage();
+        const expectedYouTubeId =
+          typeof connection.metadata?.youtubeChannelId === "string"
+            ? connection.metadata.youtubeChannelId
+            : undefined;
+        const check = await inspectPlatformPage(
+          page,
+          "youtube",
+          connection.handle,
+          loginUrl,
+          this.evidenceDir,
+          channel.id,
+          {
+            expectedChannelName: channel.name,
+            expectedChannelId: expectedYouTubeId,
+            allowYouTubeAutoSwitch: true,
+          },
+        );
+
+        if (check.status === "wrong_account") {
+          return {
+            ok: false,
+            status: "needs_human_action",
+            channelId: channel.id,
+            platform: "youtube",
+            remoteId: videoId,
+            wrongAccount: true,
+            observedHandle: check.observedHandle,
+            observedChannelId: check.observedChannelId,
+            screenshotFile: check.screenshotFile,
+            message:
+              check.note
+              ?? `Wrong YouTube channel active ('${check.observedHandle ?? check.observedChannelId ?? "unknown"}') instead of '${connection.handle}'.`,
+          };
+        }
+        if (check.status === "logged_out") {
+          return {
+            ok: false,
+            status: "needs_login",
+            channelId: channel.id,
+            platform: "youtube",
+            remoteId: videoId,
+            screenshotFile: check.screenshotFile,
+            message: check.note ?? `YouTube is logged out in profile '${channel.id}'. Use Connect to sign in.`,
+          };
+        }
+        if (check.status === "challenge") {
+          return {
+            ok: false,
+            status: "needs_human_action",
+            channelId: channel.id,
+            platform: "youtube",
+            remoteId: videoId,
+            screenshotFile: check.screenshotFile,
+            message: check.note ?? "YouTube presented a verification challenge.",
+          };
+        }
+
+        const editUrl = buildYouTubeVideoEditUrl(videoId);
+        await page.goto(editUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+        await waitForPlatformHydration(page, "youtube");
+        await page.waitForTimeout(1500);
+
+        const ch = await this.checkYouTubeChallenge(page, channel);
+        if (ch) {
+          return {
+            ok: false,
+            status: "needs_human_action",
+            channelId: channel.id,
+            platform: "youtube",
+            remoteId: videoId,
+            observedHandle: check.observedHandle,
+            observedChannelId: check.observedChannelId,
+            screenshotFile: ch.screenshotFile,
+            message: ch.message,
+          };
+        }
+
+        const bodyText = await page.locator("body").innerText().catch(() => "");
+        if (isYouTubeVideoAlreadyMissingSnapshot(page.url(), bodyText, videoId)) {
+          const shot = await this.saveShot(page, `${channel.id}-youtube-delete-missing`);
+          return {
+            ok: true,
+            status: "already_missing",
+            channelId: channel.id,
+            platform: "youtube",
+            remoteId: videoId,
+            dryRun: params.dryRun,
+            observedHandle: check.observedHandle,
+            observedChannelId: check.observedChannelId,
+            screenshotFile: shot,
+            message: `YouTube video '${videoId}' appears already deleted or unavailable in Studio.`,
+          };
+        }
+
+        const optionsBtn = page.locator(YOUTUBE_VIDEO_OPTIONS_BUTTON_SELECTOR).first();
+        await optionsBtn.waitFor({ state: "visible", timeout: 15_000 });
+        await optionsBtn.click();
+        await page.waitForTimeout(600);
+
+        const deleteMenuItem = page.locator(YOUTUBE_DELETE_FOREVER_MENU_ITEM_SELECTOR).first();
+        await deleteMenuItem.waitFor({ state: "visible", timeout: 8_000 });
+
+        if (params.dryRun) {
+          const shot = await this.saveShot(page, `${channel.id}-youtube-delete-dryrun`);
+          await page.keyboard.press("Escape").catch(() => {});
+          return {
+            ok: true,
+            status: "dry_run_ok",
+            channelId: channel.id,
+            platform: "youtube",
+            remoteId: videoId,
+            dryRun: true,
+            observedHandle: check.observedHandle,
+            observedChannelId: check.observedChannelId,
+            screenshotFile: shot,
+            message: `Dry-run passed: verified YouTube channel (${check.observedHandle ?? connection.handle}) and 'Delete forever' menu for ${videoId}.`,
+          };
+        }
+
+        await deleteMenuItem.click();
+        await page.waitForTimeout(700);
+
+        const confirmCheckbox = page.locator(YOUTUBE_DELETE_FOREVER_CONFIRM_CHECKBOX_SELECTOR).first();
+        await confirmCheckbox.waitFor({ state: "visible", timeout: 10_000 });
+        const alreadyChecked = await confirmCheckbox.evaluate(el =>
+          el.hasAttribute("checked") || el.getAttribute("aria-checked") === "true",
+        ).catch(() => false);
+        if (!alreadyChecked) {
+          await confirmCheckbox.click();
+          await page.waitForTimeout(400);
+        }
+
+        const confirmBtn = page.locator(YOUTUBE_DELETE_FOREVER_CONFIRM_BUTTON_SELECTOR).first();
+        await confirmBtn.waitFor({ state: "visible", timeout: 10_000 });
+        let enabled = false;
+        for (let i = 0; i < 12; i++) {
+          const isDis = await confirmBtn.isDisabled().catch(() => false);
+          const ariaDis = await confirmBtn.getAttribute("aria-disabled").catch(() => null);
+          if (!isDis && ariaDis !== "true") {
+            enabled = true;
+            break;
+          }
+          await page.waitForTimeout(250);
+        }
+        if (!enabled) {
+          const shot = await this.saveShot(page, `${channel.id}-youtube-delete-err`);
+          return {
+            ok: false,
+            status: "failed",
+            channelId: channel.id,
+            platform: "youtube",
+            remoteId: videoId,
+            observedHandle: check.observedHandle,
+            observedChannelId: check.observedChannelId,
+            screenshotFile: shot,
+            message: `YouTube 'Delete forever' confirmation button remained disabled for '${videoId}'.`,
+          };
+        }
+
+        await confirmBtn.click();
+
+        let confirmedInStudio = false;
+        for (let i = 0; i < 20; i++) {
+          await page.waitForTimeout(1000);
+          const challengeAfter = await this.checkYouTubeChallenge(page, channel);
+          if (challengeAfter) {
+            return {
+              ok: false,
+              status: "needs_human_action",
+              channelId: channel.id,
+              platform: "youtube",
+              remoteId: videoId,
+              observedHandle: check.observedHandle,
+              observedChannelId: check.observedChannelId,
+              screenshotFile: challengeAfter.screenshotFile,
+              message: challengeAfter.message,
+            };
+          }
+          const curUrl = page.url().toLowerCase();
+          const curText = (await page.locator("body").innerText().catch(() => "")).toLowerCase();
+          if (
+            curText.includes("video deleted")
+            || curText.includes("permanently deleted")
+            || !curUrl.includes(`/video/${videoId.toLowerCase()}/edit`)
+          ) {
+            confirmedInStudio = true;
+            break;
+          }
+        }
+
+        let oembedGone = false;
+        try {
+          const oeRes = await fetch(
+            `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://youtu.be/${videoId}`)}&format=json`,
+            { signal: AbortSignal.timeout(8_000) },
+          );
+          oembedGone = !oeRes.ok;
+        } catch {
+          // Non-fatal network check
+        }
+
+        const shot = await this.saveShot(page, `${channel.id}-youtube-delete-done`);
+        if (!confirmedInStudio && !oembedGone) {
+          return {
+            ok: false,
+            status: "failed",
+            channelId: channel.id,
+            platform: "youtube",
+            remoteId: videoId,
+            observedHandle: check.observedHandle,
+            observedChannelId: check.observedChannelId,
+            screenshotFile: shot,
+            message: `Clicked 'Delete forever' for '${videoId}', but deletion was not confirmed within 20s.`,
+          };
+        }
+
+        return {
+          ok: true,
+          status: "deleted",
+          channelId: channel.id,
+          platform: "youtube",
+          remoteId: videoId,
+          observedHandle: check.observedHandle,
+          observedChannelId: check.observedChannelId,
+          screenshotFile: shot,
+          message: `Permanently deleted YouTube video '${videoId}' from ${check.observedHandle ?? connection.handle}.${oembedGone ? " (Verified removed via oEmbed)" : ""}`,
+        };
+      } catch (error) {
+        const shotName = `${channel.id}-youtube-delete-err-${Date.now()}.png`;
+        await (ctx.pages()[0]?.screenshot({ path: join(this.evidenceDir, shotName) }).catch(() => {}));
+        return {
+          ok: false,
+          status: "failed",
+          channelId: channel.id,
+          platform: "youtube",
+          remoteId: videoId,
           screenshotFile: shotName,
           message: error instanceof Error ? error.message : String(error),
         };

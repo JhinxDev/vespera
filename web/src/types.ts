@@ -143,6 +143,12 @@ export interface PublishJob {
     repeatMax?: number;
     delayCommentMinutes?: number;
     followUpComment?: string;
+    remoteDeletedAt?: string;
+    deletedRemoteId?: string;
+    replacesJobId?: string;
+    replacesRemoteId?: string;
+    replacedByJobId?: string;
+    replacedByRemoteId?: string;
   };
   createdAt: string;
   updatedAt: string;

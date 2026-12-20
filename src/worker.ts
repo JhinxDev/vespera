@@ -1,11 +1,31 @@
-import { formatFriendlyError, type EdgeStudioAdapter } from "./adapters/edge-studio.js";
+import { createHash } from "node:crypto";
+import { createReadStream, existsSync, statSync } from "node:fs";
+import { extractYouTubeVideoId, formatFriendlyError, type EdgeStudioAdapter } from "./adapters/edge-studio.js";
 import type { AdapterExecutionOptions } from "./adapters/types.js";
 import type { WebhookAdapter } from "./adapters/webhook.js";
 import type { YouTubeApiAdapter } from "./adapters/youtube-api.js";
 import { applyChannelSignature, applyPostPublishAutomations, dispatchWebhookEvent } from "./automations/engine.js";
 import type { VesperaStore } from "./db.js";
 import { submitRedditPostViaOAuth } from "./oauth.js";
-import type { ExecutionResult, PublishJob } from "./types.js";
+import type {
+  ExecutionResult,
+  PublishJob,
+  RemoteDeleteResult,
+  ReplaceVideoResult,
+  YouTubeVisibility,
+} from "./types.js";
+
+async function computeFileSha256(filePath: string): Promise<{ sha256: string; bytes: number }> {
+  const bytes = statSync(filePath).size;
+  const hash = createHash("sha256");
+  await new Promise<void>((resolve, reject) => {
+    const stream = createReadStream(filePath);
+    stream.on("data", chunk => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve());
+  });
+  return { sha256: hash.digest("hex"), bytes };
+}
 
 export const AUTO_RETRY_BACKOFF_MINUTES = [5, 15, 30] as const;
 
@@ -305,5 +325,500 @@ export class PublishWorker {
       results.push({ jobId: job.id, platform: job.platform, result });
     }
     return results;
+  }
+
+  async deleteRemoteVideo(params: {
+    jobId?: string;
+    channelId?: string;
+    remoteId?: string;
+    dryRun?: boolean;
+    headless?: boolean;
+    markJobCancelled?: boolean;
+    isChannelBusy?: (channelId: string) => boolean;
+  }): Promise<RemoteDeleteResult> {
+    let job: PublishJob | undefined;
+    if (params.jobId) {
+      job = this.store.getJob(params.jobId);
+      if (!job) {
+        return {
+          ok: false,
+          status: "failed",
+          channelId: params.channelId ?? "",
+          platform: "youtube",
+          remoteId: params.remoteId ?? "",
+          jobId: params.jobId,
+          message: `Job '${params.jobId}' not found.`,
+        };
+      }
+      if (job.platform !== "youtube") {
+        return {
+          ok: false,
+          status: "failed",
+          channelId: job.channelId,
+          platform: job.platform,
+          remoteId: job.remoteId ?? params.remoteId ?? "",
+          jobId: job.id,
+          message: `Remote video delete is currently supported for YouTube only (got '${job.platform}').`,
+        };
+      }
+    }
+
+    const channelId = job?.channelId ?? params.channelId;
+    if (!channelId) {
+      return {
+        ok: false,
+        status: "failed",
+        channelId: "",
+        platform: "youtube",
+        remoteId: params.remoteId ?? "",
+        message: "Provide either jobId or both channelId and remoteId.",
+      };
+    }
+
+    const channel = this.store.getChannel(channelId);
+    if (!channel) {
+      return {
+        ok: false,
+        status: "failed",
+        channelId,
+        platform: "youtube",
+        remoteId: params.remoteId ?? job?.remoteId ?? "",
+        jobId: job?.id,
+        message: `Unknown channel '${channelId}'.`,
+      };
+    }
+
+    const busyFn = params.isChannelBusy ?? this.channelBusyCheck;
+    if (busyFn?.(channel.id)) {
+      return {
+        ok: false,
+        status: "failed",
+        channelId: channel.id,
+        platform: "youtube",
+        remoteId: params.remoteId ?? job?.remoteId ?? "",
+        jobId: job?.id,
+        message: `Skipped because Live Browser is currently active on '${channel.id}'.`,
+      };
+    }
+
+    const rawRemote = params.remoteId ?? job?.remoteId ?? job?.remoteUrl ?? "";
+    const cleanId = extractYouTubeVideoId(rawRemote);
+    if (!cleanId) {
+      return {
+        ok: false,
+        status: "failed",
+        channelId: channel.id,
+        platform: "youtube",
+        remoteId: rawRemote,
+        jobId: job?.id,
+        message: rawRemote
+          ? `Invalid YouTube video ID or URL: '${rawRemote}'.`
+          : `No YouTube remote video ID recorded for job '${job?.id ?? "(none)"}'.`,
+      };
+    }
+
+    if (!job) {
+      job = this.store
+        .listJobs({ channelId: channel.id, platform: "youtube" })
+        .find(j => extractYouTubeVideoId(j.remoteId ?? j.remoteUrl ?? "") === cleanId);
+    }
+
+    const connection = channel.connections.find(c => c.platform === "youtube" && c.enabled);
+    if (!connection) {
+      return {
+        ok: false,
+        status: "failed",
+        channelId: channel.id,
+        platform: "youtube",
+        remoteId: cleanId,
+        jobId: job?.id,
+        message: `Connection 'youtube' missing or disabled on '${channel.id}'.`,
+      };
+    }
+
+    const startedAt = new Date().toISOString();
+    const deleteRes = await this.edgeAdapter.deleteYouTubeVideo({
+      channel,
+      connection,
+      remoteId: cleanId,
+      dryRun: Boolean(params.dryRun),
+      headless: params.headless,
+    });
+    const finishedAt = new Date().toISOString();
+
+    const result: RemoteDeleteResult = {
+      ...deleteRes,
+      jobId: job?.id,
+    };
+
+    if (params.dryRun) {
+      if (job) {
+        this.store.recordAttempt({
+          jobId: job.id,
+          adapter: connection.adapter,
+          startedAt,
+          finishedAt,
+          outcome: "dry_run_ok",
+          remoteId: cleanId,
+          screenshotFile: result.screenshotFile,
+          message: result.message,
+        });
+      }
+      return result;
+    }
+
+    if (result.status === "needs_login") {
+      this.store.saveSessionCheck({
+        channelId: channel.id,
+        platform: "youtube",
+        status: "logged_out",
+        expectedHandle: connection.handle,
+        checkedAt: finishedAt,
+        screenshotFile: result.screenshotFile,
+        note: formatFriendlyError(result.message),
+      });
+    } else if (result.status === "needs_human_action" && result.wrongAccount) {
+      this.store.saveSessionCheck({
+        channelId: channel.id,
+        platform: "youtube",
+        status: "wrong_account",
+        expectedHandle: connection.handle,
+        observedHandle: result.observedHandle,
+        observedChannelId: result.observedChannelId,
+        checkedAt: finishedAt,
+        screenshotFile: result.screenshotFile,
+        note: formatFriendlyError(result.message),
+      });
+    }
+
+    if (job && (result.status === "deleted" || result.status === "already_missing")) {
+      const evidencePaths = result.screenshotFile
+        ? Array.from(new Set([...job.evidencePaths, result.screenshotFile]))
+        : job.evidencePaths;
+      const updatedJob: PublishJob = {
+        ...job,
+        status: params.markJobCancelled === false ? job.status : "cancelled",
+        evidencePaths,
+        payload: {
+          ...job.payload,
+          remoteDeletedAt: finishedAt,
+          deletedRemoteId: cleanId,
+        },
+        updatedAt: finishedAt,
+      };
+      this.store.saveJob(updatedJob);
+      this.store.recordAttempt({
+        jobId: job.id,
+        adapter: connection.adapter,
+        startedAt,
+        finishedAt,
+        outcome: "remote_deleted",
+        remoteId: cleanId,
+        screenshotFile: result.screenshotFile,
+        message: result.message,
+      });
+      await dispatchWebhookEvent(this.store, "job.remote_deleted", {
+        jobId: updatedJob.id,
+        channelId: updatedJob.channelId,
+        platform: "youtube",
+        title: updatedJob.title,
+        remoteId: cleanId,
+        message: result.message,
+      }).catch(() => {});
+    } else if (job) {
+      this.store.recordAttempt({
+        jobId: job.id,
+        adapter: connection.adapter,
+        startedAt,
+        finishedAt,
+        outcome: "failed",
+        remoteId: cleanId,
+        screenshotFile: result.screenshotFile,
+        message: result.message,
+      });
+    }
+
+    return result;
+  }
+
+  async replaceYouTubeVideo(params: {
+    jobId: string;
+    videoPath: string;
+    videoSha256?: string;
+    videoBytes?: number;
+    coverPath?: string;
+    coverSha256?: string;
+    title?: string;
+    description?: string;
+    visibility?: YouTubeVisibility;
+    deleteOld?: boolean;
+    dryRun?: boolean;
+    headless?: boolean;
+    isChannelBusy?: (channelId: string) => boolean;
+  }): Promise<ReplaceVideoResult> {
+    const oldJob = this.store.getJob(params.jobId);
+    if (!oldJob) {
+      return {
+        ok: false,
+        status: "failed",
+        oldJobId: params.jobId,
+        oldVideoPreserved: true,
+        message: `Job '${params.jobId}' not found.`,
+      };
+    }
+    if (oldJob.platform !== "youtube") {
+      return {
+        ok: false,
+        status: "failed",
+        oldJobId: oldJob.id,
+        oldRemoteId: oldJob.remoteId,
+        oldVideoPreserved: true,
+        message: `Safe upload-first replace is currently supported for YouTube only (got '${oldJob.platform}').`,
+      };
+    }
+    const videoPath = params.videoPath.trim();
+    if (!videoPath || !existsSync(videoPath)) {
+      return {
+        ok: false,
+        status: "failed",
+        oldJobId: oldJob.id,
+        oldRemoteId: oldJob.remoteId,
+        oldVideoPreserved: true,
+        message: `Replacement video file not found: '${videoPath || "(empty)"}'.`,
+      };
+    }
+
+    const busyFn = params.isChannelBusy ?? this.channelBusyCheck;
+    if (busyFn?.(oldJob.channelId)) {
+      return {
+        ok: false,
+        status: "failed",
+        oldJobId: oldJob.id,
+        oldRemoteId: oldJob.remoteId,
+        oldVideoPreserved: true,
+        message: `Skipped because Live Browser is currently active on '${oldJob.channelId}'.`,
+      };
+    }
+
+    const computedVideo =
+      params.videoSha256 && typeof params.videoBytes === "number"
+        ? { sha256: params.videoSha256, bytes: params.videoBytes }
+        : await computeFileSha256(videoPath);
+
+    let coverPath = params.coverPath?.trim() || oldJob.coverPath;
+    let coverSha256 = params.coverSha256 || (params.coverPath ? undefined : oldJob.coverSha256);
+    if (params.coverPath && !coverSha256 && existsSync(params.coverPath)) {
+      coverSha256 = (await computeFileSha256(params.coverPath)).sha256;
+    }
+
+    const nextTitle = params.title?.trim() || oldJob.payload.title || oldJob.title;
+    const nextDescription =
+      params.description !== undefined
+        ? params.description
+        : oldJob.payload.description ?? oldJob.payload.caption;
+    const nextVisibility = params.visibility ?? oldJob.payload.visibility ?? "public";
+    const deleteOld = params.deleteOld !== false;
+
+    const nowMs = Date.now();
+    const pastSlotIso = new Date(nowMs - 60_000).toISOString();
+    const targetDate = pastSlotIso.slice(0, 10);
+
+    if (params.dryRun) {
+      const candidateJob: PublishJob = {
+        ...oldJob,
+        id: `${oldJob.id}-dryrun-replace`,
+        title: nextTitle,
+        targetDate,
+        publishAt: pastSlotIso,
+        publishNowIfPastSlot: true,
+        videoPath,
+        videoSha256: computedVideo.sha256,
+        videoBytes: computedVideo.bytes,
+        coverPath,
+        coverSha256,
+        status: "queued",
+        payload: {
+          ...oldJob.payload,
+          title: nextTitle,
+          description: nextDescription,
+          visibility: nextVisibility,
+          replacesJobId: oldJob.id,
+          replacesRemoteId: oldJob.remoteId,
+        },
+      };
+      const pubDry = await this.runSingleJob(candidateJob, { dryRun: true, headless: params.headless, isChannelBusy: busyFn });
+      const delDry =
+        deleteOld && oldJob.remoteId
+          ? await this.deleteRemoteVideo({
+              jobId: oldJob.id,
+              dryRun: true,
+              headless: params.headless,
+              isChannelBusy: busyFn,
+            })
+          : undefined;
+      const ok = pubDry.status === "queued" && (!delDry || delDry.ok);
+      return {
+        ok,
+        status: ok ? "dry_run_ok" : "failed",
+        oldJobId: oldJob.id,
+        oldRemoteId: oldJob.remoteId,
+        oldVideoPreserved: true,
+        publishResult: pubDry,
+        deleteResult: delDry,
+        message: ok
+          ? `Dry-run passed: replacement upload and ${deleteOld && oldJob.remoteId ? `delete of '${oldJob.remoteId}'` : "keep-old"} are ready.`
+          : `Dry-run failed: ${!delDry?.ok && delDry ? delDry.message : pubDry.message}`,
+      };
+    }
+
+    const { job: newJob } = this.store.enqueueJob({
+      idempotencyKey: `${oldJob.videoId}-replace-${nowMs}:youtube`,
+      channelId: oldJob.channelId,
+      videoId: `${oldJob.videoId}-replace-${nowMs}`,
+      currentVersionId: oldJob.currentVersionId,
+      episode: oldJob.episode,
+      title: nextTitle,
+      platform: "youtube",
+      handle: oldJob.handle,
+      adapter: oldJob.adapter,
+      targetDate,
+      publishAt: pastSlotIso,
+      publishNowIfPastSlot: true,
+      videoPath,
+      videoSha256: computedVideo.sha256,
+      videoBytes: computedVideo.bytes,
+      coverPath,
+      coverSha256,
+      status: "queued",
+      payload: {
+        ...oldJob.payload,
+        title: nextTitle,
+        description: nextDescription,
+        visibility: nextVisibility,
+        replacesJobId: oldJob.id,
+        replacesRemoteId: oldJob.remoteId,
+        remoteDeletedAt: undefined,
+        deletedRemoteId: undefined,
+        replacedByJobId: undefined,
+        replacedByRemoteId: undefined,
+      },
+    });
+
+    const publishResult = await this.runSingleJob(newJob, {
+      dryRun: false,
+      headless: params.headless,
+      isChannelBusy: busyFn,
+    });
+    const savedNewJob = this.store.getJob(newJob.id);
+
+    const publishSucceeded =
+      (publishResult.status === "published" || publishResult.status === "scheduled")
+      && Boolean(savedNewJob?.remoteId)
+      && savedNewJob?.remoteId !== oldJob.remoteId;
+
+    if (!publishSucceeded) {
+      return {
+        ok: false,
+        status:
+          publishResult.status === "needs_login"
+            ? "needs_login"
+            : publishResult.status === "needs_human_action"
+              ? "needs_human_action"
+              : "failed",
+        oldJobId: oldJob.id,
+        oldRemoteId: oldJob.remoteId,
+        newJobId: newJob.id,
+        newRemoteId: savedNewJob?.remoteId,
+        newRemoteUrl: savedNewJob?.remoteUrl,
+        oldVideoPreserved: true,
+        publishResult,
+        message: `Replacement upload did not complete (${publishResult.message}); original YouTube video was preserved.`,
+      };
+    }
+
+    const newRemoteId = savedNewJob!.remoteId!;
+    const newRemoteUrl = savedNewJob!.remoteUrl;
+
+    // Annotate old job linkage right away so history is traceable even if delete fails.
+    const latestOldBeforeDelete = this.store.getJob(oldJob.id) ?? oldJob;
+    this.store.saveJob({
+      ...latestOldBeforeDelete,
+      payload: {
+        ...latestOldBeforeDelete.payload,
+        replacedByJobId: newJob.id,
+        replacedByRemoteId: newRemoteId,
+      },
+      updatedAt: new Date().toISOString(),
+    });
+
+    if (!deleteOld || !oldJob.remoteId) {
+      await dispatchWebhookEvent(this.store, "job.replaced", {
+        oldJobId: oldJob.id,
+        oldRemoteId: oldJob.remoteId,
+        newJobId: newJob.id,
+        newRemoteId,
+        newRemoteUrl,
+        oldVideoPreserved: true,
+      }).catch(() => {});
+      return {
+        ok: true,
+        status: "replaced",
+        oldJobId: oldJob.id,
+        oldRemoteId: oldJob.remoteId,
+        newJobId: newJob.id,
+        newRemoteId,
+        newRemoteUrl,
+        oldVideoPreserved: true,
+        publishResult,
+        message: `Published replacement (${newRemoteUrl ?? newRemoteId}) and kept previous YouTube video.`,
+      };
+    }
+
+    const deleteResult = await this.deleteRemoteVideo({
+      jobId: oldJob.id,
+      dryRun: false,
+      headless: params.headless,
+      markJobCancelled: true,
+      isChannelBusy: busyFn,
+    });
+
+    await dispatchWebhookEvent(this.store, "job.replaced", {
+      oldJobId: oldJob.id,
+      oldRemoteId: oldJob.remoteId,
+      newJobId: newJob.id,
+      newRemoteId,
+      newRemoteUrl,
+      oldVideoPreserved: !deleteResult.ok,
+    }).catch(() => {});
+
+    if (!deleteResult.ok) {
+      return {
+        ok: false,
+        status: "published_old_delete_failed",
+        oldJobId: oldJob.id,
+        oldRemoteId: oldJob.remoteId,
+        newJobId: newJob.id,
+        newRemoteId,
+        newRemoteUrl,
+        oldVideoPreserved: true,
+        publishResult,
+        deleteResult,
+        message: `Replacement published (${newRemoteUrl ?? newRemoteId}), but deleting old video ('${oldJob.remoteId}') did not complete: ${deleteResult.message}`,
+      };
+    }
+
+    return {
+      ok: true,
+      status: "replaced",
+      oldJobId: oldJob.id,
+      oldRemoteId: oldJob.remoteId,
+      newJobId: newJob.id,
+      newRemoteId,
+      newRemoteUrl,
+      oldVideoPreserved: false,
+      publishResult,
+      deleteResult,
+      message: `Published replacement (${newRemoteUrl ?? newRemoteId}) and deleted previous YouTube video ('${oldJob.remoteId}').`,
+    };
   }
 }

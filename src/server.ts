@@ -43,6 +43,7 @@ import type {
   LearningStatus,
   PublishingManifest,
   SessionCheckResult,
+  YouTubeVisibility,
 } from "./types.js";
 import type { PublishWorker } from "./worker.js";
 import { VESPERA_VERSION } from "./version.js";
@@ -1250,6 +1251,130 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           headless: body.headless,
         });
         sendJson(res, 200, { ok: true, result, job: store.getJob(job.id), attempts: store.listAttempts(job.id) });
+        return;
+      }
+
+      const jobDeleteRemoteMatch = /^\/api\/jobs\/([a-zA-Z0-9_-]+)\/delete-remote$/.exec(pathname);
+      if (jobDeleteRemoteMatch && method === "POST") {
+        const job = store.getJob(jobDeleteRemoteMatch[1]);
+        if (!job) {
+          sendJson(res, 404, { ok: false, error: "Job not found" });
+          return;
+        }
+        const body = await readBodyJson<{
+          dryRun?: boolean;
+          confirm?: boolean;
+          headless?: boolean;
+          markJobCancelled?: boolean;
+        }>(req);
+        if (!body.dryRun && body.confirm !== true) {
+          sendJson(res, 400, {
+            ok: false,
+            error: "Pass confirm: true (or dryRun: true) to delete a published video from YouTube.",
+          });
+          return;
+        }
+        assertNoLiveBrowserCollision(job.channelId);
+        const result = await worker.deleteRemoteVideo({
+          jobId: job.id,
+          dryRun: Boolean(body.dryRun),
+          headless: body.headless,
+          markJobCancelled: body.markJobCancelled,
+        });
+        sendJson(res, result.ok ? 200 : 400, {
+          ok: result.ok,
+          result,
+          job: store.getJob(job.id),
+          attempts: store.listAttempts(job.id),
+        });
+        return;
+      }
+
+      const chDeleteYouTubeMatch = /^\/api\/channels\/([a-zA-Z0-9_-]+)\/youtube\/delete-video$/.exec(pathname);
+      if (chDeleteYouTubeMatch && method === "POST") {
+        const channelId = chDeleteYouTubeMatch[1];
+        if (!store.getChannel(channelId)) {
+          sendJson(res, 404, { ok: false, error: `Unknown channel '${channelId}'.` });
+          return;
+        }
+        const body = await readBodyJson<{
+          remoteId?: string;
+          dryRun?: boolean;
+          confirm?: boolean;
+          headless?: boolean;
+        }>(req);
+        if (!body.remoteId || !body.remoteId.trim()) {
+          sendJson(res, 400, { ok: false, error: "remoteId (YouTube video ID or URL) is required." });
+          return;
+        }
+        if (!body.dryRun && body.confirm !== true) {
+          sendJson(res, 400, {
+            ok: false,
+            error: "Pass confirm: true (or dryRun: true) to delete a published video from YouTube.",
+          });
+          return;
+        }
+        assertNoLiveBrowserCollision(channelId);
+        const result = await worker.deleteRemoteVideo({
+          channelId,
+          remoteId: body.remoteId.trim(),
+          dryRun: Boolean(body.dryRun),
+          headless: body.headless,
+        });
+        sendJson(res, result.ok ? 200 : 400, { ok: result.ok, result });
+        return;
+      }
+
+      const jobReplaceMatch = /^\/api\/jobs\/([a-zA-Z0-9_-]+)\/replace-video$/.exec(pathname);
+      if (jobReplaceMatch && method === "POST") {
+        const job = store.getJob(jobReplaceMatch[1]);
+        if (!job) {
+          sendJson(res, 404, { ok: false, error: "Job not found" });
+          return;
+        }
+        const body = await readBodyJson<{
+          videoPath?: string;
+          videoSha256?: string;
+          videoBytes?: number;
+          coverPath?: string;
+          coverSha256?: string;
+          title?: string;
+          description?: string;
+          visibility?: string;
+          deleteOld?: boolean;
+          dryRun?: boolean;
+          headless?: boolean;
+        }>(req);
+        if (!body.videoPath || !body.videoPath.trim()) {
+          sendJson(res, 400, { ok: false, error: "videoPath is required to replace a YouTube video." });
+          return;
+        }
+        const rawVis = body.visibility !== undefined ? String(body.visibility).trim().toLowerCase() : undefined;
+        if (rawVis !== undefined && rawVis !== "public" && rawVis !== "unlisted" && rawVis !== "private") {
+          sendJson(res, 400, { ok: false, error: "visibility must be 'public', 'unlisted', or 'private'." });
+          return;
+        }
+        assertNoLiveBrowserCollision(job.channelId);
+        const result = await worker.replaceYouTubeVideo({
+          jobId: job.id,
+          videoPath: body.videoPath.trim(),
+          videoSha256: body.videoSha256 ? String(body.videoSha256) : undefined,
+          videoBytes: typeof body.videoBytes === "number" ? body.videoBytes : undefined,
+          coverPath: body.coverPath ? String(body.coverPath) : undefined,
+          coverSha256: body.coverSha256 ? String(body.coverSha256) : undefined,
+          title: body.title !== undefined ? String(body.title) : undefined,
+          description: body.description !== undefined ? String(body.description) : undefined,
+          visibility: rawVis as YouTubeVisibility | undefined,
+          deleteOld: body.deleteOld,
+          dryRun: Boolean(body.dryRun),
+          headless: body.headless,
+        });
+        sendJson(res, result.ok ? 200 : 400, {
+          ok: result.ok,
+          result,
+          oldJob: store.getJob(job.id),
+          newJob: result.newJobId ? store.getJob(result.newJobId) : undefined,
+        });
         return;
       }
 

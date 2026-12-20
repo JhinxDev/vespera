@@ -127,11 +127,15 @@ export function ApiMcpView({ data, onNotify, onRefresh }: Props) {
         </div>
 
         <div className="vsp-card space-y-2 rounded-xl p-4 text-xs">
-          <h3 className="text-sm font-semibold">REST API Reference</h3>
+          <h3 className="text-sm font-semibold">REST API &amp; MCP Endpoints</h3>
           <div className="space-y-2 tabular-nums text-[13px] text-[var(--text-secondary)]">
+            <div><span className="text-sky-400">POST</span> /mcp (Streamable HTTP JSON-RPC 2.0)</div>
             <div><span className="text-emerald-400">GET</span> /api/bootstrap</div>
             <div><span className="text-emerald-400">GET</span> /api/analytics/intelligence</div>
             <div><span className="text-sky-400">POST</span> /api/jobs (cross-post array)</div>
+            <div><span className="text-sky-400">POST</span> /api/jobs/:id/delete-remote (YouTube Delete forever)</div>
+            <div><span className="text-sky-400">POST</span> /api/jobs/:id/replace-video (upload-first YouTube replace)</div>
+            <div><span className="text-sky-400">POST</span> /api/channels/:id/youtube/delete-video (delete by ID/URL)</div>
             <div><span className="text-sky-400">POST</span> /api/channels/:id/connect (single-platform Edge launch)</div>
             <div><span className="text-sky-400">POST</span> /api/platforms (register custom platform)</div>
             <div><span className="text-sky-400">POST</span> /api/analytics/sync (refresh live metrics)</div>

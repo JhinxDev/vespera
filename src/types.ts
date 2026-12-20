@@ -140,6 +140,12 @@ export interface PublishJobPayload {
   delayCommentMinutes?: number;
   followUpComment?: string;
   method?: string;
+  remoteDeletedAt?: string;
+  deletedRemoteId?: string;
+  replacesJobId?: string;
+  replacesRemoteId?: string;
+  replacedByJobId?: string;
+  replacedByRemoteId?: string;
 }
 
 export interface PublishJob {
@@ -180,7 +186,7 @@ export interface PublishAttempt {
   adapter: AdapterKind;
   startedAt: string;
   finishedAt: string;
-  outcome: JobStatus | "dry_run_ok" | "reconciled_receipt";
+  outcome: JobStatus | "dry_run_ok" | "reconciled_receipt" | "remote_deleted";
   remoteId?: string;
   remoteUrl?: string;
   screenshotFile?: string;
@@ -684,6 +690,35 @@ export interface ExecutionResult {
   remoteId?: string;
   remoteUrl?: string;
   screenshotFile?: string;
+  message: string;
+}
+
+export interface RemoteDeleteResult {
+  ok: boolean;
+  status: "deleted" | "already_missing" | "dry_run_ok" | "needs_login" | "needs_human_action" | "failed";
+  channelId: string;
+  platform: string;
+  remoteId: string;
+  jobId?: string;
+  dryRun?: boolean;
+  wrongAccount?: boolean;
+  observedHandle?: string;
+  observedChannelId?: string;
+  screenshotFile?: string;
+  message: string;
+}
+
+export interface ReplaceVideoResult {
+  ok: boolean;
+  status: "replaced" | "published_old_delete_failed" | "dry_run_ok" | "needs_login" | "needs_human_action" | "failed";
+  oldJobId: string;
+  oldRemoteId?: string;
+  newJobId?: string;
+  newRemoteId?: string;
+  newRemoteUrl?: string;
+  oldVideoPreserved: boolean;
+  publishResult?: ExecutionResult;
+  deleteResult?: RemoteDeleteResult;
   message: string;
 }
 

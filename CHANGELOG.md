@@ -4,6 +4,13 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.11.0 - 2026-12-19
+
+- **YouTube Remote Video Deletion**: added `EdgeStudioAdapter.deleteYouTubeVideo` (with strict YouTube channel identity verification, Options menu detection, dry-run screenshots, confirmation checkbox/button handling, and oEmbed verification), `PublishWorker.deleteRemoteVideo`, REST endpoints (`POST /api/jobs/:id/delete-remote` and `POST /api/channels/:id/youtube/delete-video` requiring `confirm: true` or `dryRun: true`), MCP tool `vespera_delete_youtube_video`, CLI `vespera delete-video`, and an inline confirmation control inside `JobInspectorDrawer`.
+- **Safe Upload-First YouTube Video Replacement**: added `PublishWorker.replaceYouTubeVideo`, REST endpoint `POST /api/jobs/:id/replace-video`, MCP tool `vespera_replace_youtube_video`, CLI `vespera replace-video`, and an `Upload & Replace` flow in `JobInspectorDrawer` that publishes the replacement first, preserves the original YouTube video if upload fails, links `replacesJobId`/`replacedByJobId` provenance, and optionally deletes the superseded video only after verified publish success.
+- **Rich YouTube Metadata on `vespera_schedule_post`**: added optional `tags`, `category`, `videoLanguage`, and `aiDisclosure` fields directly to `vespera_schedule_post` over both Streamable HTTP `/mcp` and stdio MCP.
+- **API & MCP Reference Update**: updated `ApiMcpView` to document `POST /mcp` and the three new YouTube lifecycle REST endpoints.
+
 ## 1.10.0 - 2026-12-19
 
 - **Streamable HTTP MCP Endpoint (`POST /mcp`)**: exposed Vespera's existing MCP toolset over Streamable HTTP JSON-RPC 2.0 at `/mcp` (matching Vantage, Lumen Home, and Cadence), with `ping` support, protocol version negotiation defaulting to `2025-03-26`, batch requests, `202` notifications, `405` on `GET`, `204` on `DELETE`, and `mcpEnabled: true` in `/api/health`.
