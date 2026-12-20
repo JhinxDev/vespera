@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { extractYouTubeVideoId, formatFriendlyError, type EdgeStudioAdapter } from "./adapters/edge-studio.js";
 import type { AdapterExecutionOptions } from "./adapters/types.js";
+import type { MetaApiAdapter } from "./adapters/meta-api.js";
 import type { WebhookAdapter } from "./adapters/webhook.js";
 import type { YouTubeApiAdapter } from "./adapters/youtube-api.js";
 import { applyChannelSignature, applyPostPublishAutomations, dispatchWebhookEvent } from "./automations/engine.js";
@@ -60,6 +61,7 @@ export class PublishWorker {
     private readonly edgeAdapter: EdgeStudioAdapter,
     private readonly youtubeApiAdapter: YouTubeApiAdapter,
     private readonly webhookAdapter: WebhookAdapter,
+    private readonly metaApiAdapter?: MetaApiAdapter,
   ) {}
 
   setChannelBusyGuard(check: (channelId: string) => boolean): void {
@@ -124,6 +126,20 @@ export class PublishWorker {
       result = await this.webhookAdapter.execute(preparedJob, channel, connection, options);
     } else if (connection.adapter === "youtube_api") {
       result = await this.youtubeApiAdapter.execute(preparedJob, channel, connection, options);
+    } else if (
+      connection.adapter === "instagram_graph_api"
+      || (connection.platform === "instagram" && this.store.getOAuthToken(channel.id, "instagram"))
+    ) {
+      result = this.metaApiAdapter
+        ? await this.metaApiAdapter.executeInstagram(preparedJob, channel, connection, options)
+        : { status: "needs_login", message: "Instagram Graph API adapter is not configured on this worker." };
+    } else if (
+      connection.adapter === "threads_api"
+      || (connection.platform === "threads" && this.store.getOAuthToken(channel.id, "threads"))
+    ) {
+      result = this.metaApiAdapter
+        ? await this.metaApiAdapter.executeThreads(preparedJob, channel, connection, options)
+        : { status: "needs_login", message: "Threads API adapter is not configured on this worker." };
     } else if (connection.platform === "reddit" && this.store.getOAuthToken(channel.id, "reddit")) {
       result = await submitRedditPostViaOAuth(this.store, preparedJob, channel, Boolean(options.dryRun));
     } else {

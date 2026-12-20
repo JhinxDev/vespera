@@ -3,6 +3,7 @@ export type AdapterKind =
   | "youtube_api"
   | "x_api"
   | "instagram_graph_api"
+  | "threads_api"
   | "webhook"
   | "custom_web";
 
@@ -730,6 +731,7 @@ export interface LiveBrowserSession {
   startedAt: string;
   expiresAt: string;
   viewerPath: string;
+  engine?: "kasmvnc" | "novnc";
 }
 
 export interface ChannelsFileDocument {

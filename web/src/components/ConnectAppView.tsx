@@ -405,7 +405,7 @@ export function ConnectAppView({
                           <input
                             value={handleDraft}
                             onChange={e => setHandleDraft(e.target.value)}
-                            className="vsp-input w-full rounded-lg px-2 py-0.5 text-[11px] font-mono-num"
+                            className="vsp-input w-full rounded-lg px-2 py-0.5 text-xs tabular-nums"
                           />
                           <button
                             type="button"
@@ -426,7 +426,7 @@ export function ConnectAppView({
                         </div>
                       ) : (
                         <div className="flex items-center gap-1.5">
-                          <span className="truncate font-mono-num text-[11px] text-[var(--text-muted)]">
+                          <span className="truncate tabular-nums text-xs text-[var(--text-muted)]">
                             {conn?.handle ?? "Not added"}
                           </span>
                           {conn && (
@@ -447,15 +447,31 @@ export function ConnectAppView({
                     </div>
                   </div>
                   <span
-                    className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusColorClasses(status)}`}
+                    className={`shrink-0 rounded-full border px-2 py-0.5 text-xs font-semibold uppercase ${statusColorClasses(status)}`}
                   >
                     {status.replace(/_/g, " ")}
                   </span>
                 </div>
 
+                {conn &&
+                  (conn.adapter === "instagram_graph_api"
+                    || conn.adapter === "threads_api"
+                    || conn.adapter === "youtube_api"
+                    || conn.authMethod === "oauth") && (
+                    <span className="inline-flex w-fit items-center rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-semibold text-emerald-300">
+                      Official API
+                    </span>
+                  )}
+
                 {conn?.sessionNote && (
-                  <p className="truncate text-[11px] text-[var(--text-muted)]" title={conn.sessionNote}>
+                  <p className="truncate text-xs text-[var(--text-muted)]" title={conn.sessionNote}>
                     {conn.sessionNote}
+                  </p>
+                )}
+
+                {conn?.sessionStatus === "challenge" && conn.authMethod !== "oauth" && (
+                  <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-200">
+                    Watchdog paused for this session until recovered.
                   </p>
                 )}
 

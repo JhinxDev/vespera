@@ -8,6 +8,7 @@ import {
   replyToChannelComment,
   syncChannelComments,
 } from "./comments/collector.js";
+import { getOAuthProviderStatus } from "./oauth.js";
 import type { VesperaStore } from "./db.js";
 import type {
   JobStatus,
@@ -352,7 +353,11 @@ export async function handleMcpRequest(
     try {
       let data: unknown;
       if (name === "vespera_status") {
-        data = { summary: store.statusSummary(), platforms: store.listAllPlatforms().length };
+        data = {
+          summary: store.statusSummary(),
+          platforms: store.listAllPlatforms().length,
+          oauth: getOAuthProviderStatus(),
+        };
       } else if (name === "vespera_list_channels") {
         data = store.listChannels();
       } else if (name === "vespera_list_jobs") {

@@ -12,6 +12,12 @@ import {
   verifyYouTubeChannelIdentity,
   withChannelProfileLock,
 } from "../adapters/edge-studio.js";
+import {
+  replyInstagramApiComment,
+  replyThreadsApiComment,
+  syncInstagramApiComments,
+  syncThreadsApiComments,
+} from "../adapters/meta-api.js";
 import { parseCompactMetric, parseRedditAboutJson } from "../analytics/collector.js";
 import { dispatchWebhookEvent } from "../automations/engine.js";
 import type { VesperaStore } from "../db.js";
@@ -174,6 +180,9 @@ export function supportsDirectCommentActions(platform: string): {
     case "tiktok":
       return { canReply: true, canLike: true, canHeart: false };
     case "reddit":
+      return { canReply: true, canLike: false, canHeart: false };
+    case "instagram":
+    case "threads":
       return { canReply: true, canLike: false, canHeart: false };
     default:
       return { canReply: false, canLike: false, canHeart: false };
@@ -963,7 +972,11 @@ export async function syncChannelComments(
     const enabled = channel.connections.filter(
       c =>
         c.enabled &&
-        (c.platform === "youtube" || c.platform === "tiktok" || c.platform === "reddit") &&
+        (c.platform === "youtube"
+          || c.platform === "tiktok"
+          || c.platform === "reddit"
+          || (c.platform === "instagram" && Boolean(store.getOAuthToken(channel.id, "instagram")))
+          || (c.platform === "threads" && Boolean(store.getOAuthToken(channel.id, "threads")))) &&
         (!options.platform || options.platform === "all" || c.platform === options.platform),
     );
     if (enabled.length === 0) continue;
@@ -975,6 +988,16 @@ export async function syncChannelComments(
         const res = await syncRedditComments(channel, conn);
         if (res.error) errors.push(`${channel.id}/reddit: ${res.error}`);
         await recordDrafts(channel, "reddit", res.comments);
+      } else if (conn.platform === "instagram" && store.getOAuthToken(channel.id, "instagram")) {
+        const res = await syncInstagramApiComments(store, channel);
+        if (res.error) errors.push(`${channel.id}/instagram: ${res.error}`);
+        await recordDrafts(channel, "instagram", res.comments);
+      } else if (conn.platform === "threads" && store.getOAuthToken(channel.id, "threads")) {
+        const res = await syncThreadsApiComments(store, channel);
+        if (res.error) errors.push(`${channel.id}/threads: ${res.error}`);
+        await recordDrafts(channel, "threads", res.comments);
+      } else if ((!options.platform || options.platform === "all") && conn.sessionStatus === "challenge") {
+        console.warn(`[comments] skipping challenged browser session ${channel.id}/${conn.platform} during auto-sync`);
       } else {
         browserConns.push(conn);
       }
@@ -1274,8 +1297,18 @@ export async function replyToChannelComment(
     return store.recordCommentReply(comment.id, cleanReply, { name: channel.name, handle: conn.handle })!;
   }
 
+  if (comment.platform === "instagram") {
+    await replyInstagramApiComment(store, channel.id, comment.remoteCommentId, cleanReply);
+    return store.recordCommentReply(comment.id, cleanReply, { name: channel.name, handle: conn.handle })!;
+  }
+
+  if (comment.platform === "threads") {
+    await replyThreadsApiComment(store, channel.id, comment.remoteCommentId, cleanReply);
+    return store.recordCommentReply(comment.id, cleanReply, { name: channel.name, handle: conn.handle })!;
+  }
+
   if (comment.platform !== "youtube" && comment.platform !== "tiktok") {
-    throw new Error(`Direct reply is currently supported for YouTube, TikTok, and Reddit OAuth (got '${comment.platform}').`);
+    throw new Error(`Direct reply is currently supported for YouTube, TikTok, Reddit OAuth, Instagram OAuth, and Threads OAuth (got '${comment.platform}').`);
   }
 
   await withChannelProfileLock(channel.profileDir, async () => {

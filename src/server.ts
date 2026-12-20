@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { connect as netConnect } from "node:net";
 import { basename, extname, join } from "node:path";
@@ -25,9 +25,11 @@ import {
   buildOAuthStartUrl,
   getOAuthProviderStatus,
   handleOAuthCallback,
+  isOAuthProviderConfigured,
   isSupportedOAuthPlatform,
   verifyOAuthSession,
 } from "./oauth.js";
+import { verifySignedMediaToken } from "./media-signing.js";
 import { LiveBrowserManager } from "./live-browser.js";
 import { handleMcpRequest, type JsonRpcRequest } from "./mcp.js";
 import type {
@@ -276,6 +278,7 @@ export interface ServerDependencies {
   edgeAdapter: EdgeStudioAdapter;
   worker: PublishWorker;
   scheduler?: SchedulerManager;
+  onObservedPublicBaseUrl?: (origin: string) => void;
 }
 
 export function createVesperaServer(deps: ServerDependencies): Server {
@@ -315,6 +318,10 @@ export function createVesperaServer(deps: ServerDependencies): Server {
       for (const conn of enabledConns) {
         if (isSupportedOAuthPlatform(conn.platform) && store.getOAuthToken(channel.id, conn.platform)) {
           channelResults.push(await verifyOAuthSession(store, channel.id, conn.platform, conn.handle));
+        } else if (opts.source === "watchdog" && conn.sessionStatus === "challenge") {
+          console.warn(
+            `[watchdog] skipping challenged browser session ${channel.id}/${conn.platform} until manual recovery`,
+          );
         } else {
           browserConns.push(conn);
         }
@@ -430,7 +437,11 @@ export function createVesperaServer(deps: ServerDependencies): Server {
     const xfHost = req.headers["x-forwarded-host"];
     const proto = (Array.isArray(xfProto) ? xfProto[0] : xfProto)?.split(",")[0]?.trim() || "http";
     const host = (Array.isArray(xfHost) ? xfHost[0] : xfHost)?.split(",")[0]?.trim() || req.headers.host || `127.0.0.1:${config.port}`;
-    return `${proto}://${host}`;
+    const origin = `${proto}://${host}`;
+    if (proto === "https" && host && !host.startsWith("127.0.0.1") && !host.startsWith("localhost")) {
+      deps.onObservedPublicBaseUrl?.(origin);
+    }
+    return origin;
   }
 
   function scheduleAutoVerifyAfterClose(channelId: string, platformId?: string): void {
@@ -497,6 +508,13 @@ export function createVesperaServer(deps: ServerDependencies): Server {
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
       const pathname = decodeURIComponent(url.pathname);
       const method = (req.method ?? "GET").toUpperCase();
+      if (!config.publicBaseUrl) {
+        const xfProto = req.headers["x-forwarded-proto"];
+        const proto = (Array.isArray(xfProto) ? xfProto[0] : xfProto)?.split(",")[0]?.trim();
+        if (proto === "https") {
+          resolveCallbackBaseUrl(req);
+        }
+      }
 
       // If an explicit Authorization: Bearer token is provided by an API client, verify it cleanly.
       const authHeader = req.headers.authorization;
@@ -521,6 +539,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           oauth: getOAuthProviderStatus(),
           liveBrowser: {
             available: liveBrowser.isAvailable(),
+            engine: liveBrowser.getEngine(),
             session: liveBrowser.getSession(),
           },
           scheduler: scheduler.status(),
@@ -599,6 +618,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           oauth: getOAuthProviderStatus(),
           liveBrowser: {
             available: liveBrowser.isAvailable(),
+            engine: liveBrowser.getEngine(),
             session: liveBrowser.getSession(),
           },
           oauthConnections: store.listOAuthConnections(),
@@ -842,7 +862,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 404, { ok: false, error: `Unknown channel '${connectMatch[1]}'` });
           return;
         }
-        const body = await readBodyJson<{ platform?: string; customUrl?: string }>(req);
+        const body = await readBodyJson<{ platform?: string; customUrl?: string; forceBrowser?: boolean }>(req);
         const platformId = body.platform?.trim().toLowerCase();
         let targetUrl = body.customUrl?.trim();
 
@@ -868,22 +888,21 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           return;
         }
 
-        if (runtimeMode === "docker" && !body.customUrl) {
-          if (platformId && isSupportedOAuthPlatform(platformId)) {
-            const oauthStatus = getOAuthProviderStatus();
-            const isReady = platformId === "youtube" ? oauthStatus.youtubeConfigured : oauthStatus.redditConfigured;
-            if (isReady) {
-              sendJson(res, 200, {
-                ok: true,
-                mode: "oauth",
-                channelId: channel.id,
-                platform: platformId,
-                oauthUrl: `/api/oauth/${platformId}/start?channelId=${encodeURIComponent(channel.id)}`,
-                url: targetUrl,
-              });
-              return;
-            }
+        if (!body.customUrl && !body.forceBrowser && platformId && isSupportedOAuthPlatform(platformId)) {
+          if (isOAuthProviderConfigured(platformId)) {
+            sendJson(res, 200, {
+              ok: true,
+              mode: "oauth",
+              channelId: channel.id,
+              platform: platformId,
+              oauthUrl: `/api/oauth/${platformId}/start?channelId=${encodeURIComponent(channel.id)}`,
+              url: targetUrl,
+            });
+            return;
           }
+        }
+
+        if (runtimeMode === "docker" && !body.customUrl) {
           if (liveBrowser.isAvailable()) {
             const session = await liveBrowser.start({ channel, platform: platformId, url: targetUrl });
             sendJson(res, 200, {
@@ -935,8 +954,103 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         sendJson(res, 200, {
           ok: true,
           available: liveBrowser.isAvailable(),
+          engine: liveBrowser.getEngine(),
           session: liveBrowser.getSession(),
         });
+        return;
+      }
+
+      if (pathname === "/api/live-browser/staged-files" && method === "GET") {
+        const stagedDir = join(config.dataDir, "media", "staged");
+        mkdirSync(stagedDir, { recursive: true });
+        const files = readdirSync(stagedDir)
+          .map(name => {
+            const fullPath = join(stagedDir, name);
+            try {
+              const st = statSync(fullPath);
+              if (!st.isFile()) return null;
+              return { name, path: fullPath, bytes: st.size, updatedAt: st.mtime.toISOString() };
+            } catch {
+              return null;
+            }
+          })
+          .filter((item): item is { name: string; path: string; bytes: number; updatedAt: string } => Boolean(item))
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        sendJson(res, 200, { ok: true, dir: stagedDir, files });
+        return;
+      }
+
+      if (pathname === "/api/live-browser/stage-file" && method === "POST") {
+        const MAX_STAGE_BYTES = 50 * 1024 * 1024;
+        const rawFilename = url.searchParams.get("filename") || "upload.bin";
+        const safeName = basename(rawFilename).replace(/[^a-zA-Z0-9._-]/g, "_") || "upload.bin";
+        const declaredLen = Number(req.headers["content-length"] ?? 0);
+        if (Number.isFinite(declaredLen) && declaredLen > MAX_STAGE_BYTES) {
+          sendJson(res, 413, { ok: false, error: "Staged file exceeds 50 MB limit." });
+          return;
+        }
+
+        const stagedDir = join(config.dataDir, "media", "staged");
+        mkdirSync(stagedDir, { recursive: true });
+        const finalName = `${Date.now()}-${safeName}`;
+        const destPath = join(stagedDir, finalName);
+        const outStream = createWriteStream(destPath);
+        let bytes = 0;
+
+        try {
+          for await (const rawChunk of req) {
+            const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+            bytes += buf.length;
+            if (bytes > MAX_STAGE_BYTES) {
+              outStream.destroy();
+              rmSync(destPath, { force: true });
+              sendJson(res, 413, { ok: false, error: "Staged file exceeds 50 MB limit." });
+              return;
+            }
+            if (!outStream.write(buf)) {
+              await new Promise<void>((resolveDrain, rejectDrain) => {
+                outStream.once("drain", resolveDrain);
+                outStream.once("error", rejectDrain);
+              });
+            }
+          }
+          await new Promise<void>((resolveFinish, rejectFinish) => {
+            outStream.once("finish", resolveFinish);
+            outStream.once("error", rejectFinish);
+            outStream.end();
+          });
+        } catch (err) {
+          outStream.destroy();
+          rmSync(destPath, { force: true });
+          throw err;
+        }
+
+        if (bytes === 0) {
+          rmSync(destPath, { force: true });
+          sendJson(res, 400, { ok: false, error: "Uploaded file body was empty." });
+          return;
+        }
+
+        sendJson(res, 201, {
+          ok: true,
+          name: finalName,
+          path: destPath,
+          bytes,
+        });
+        return;
+      }
+
+      const stagedDeleteMatch = /^\/api\/live-browser\/staged-files\/([^/]+)$/.exec(pathname);
+      if (stagedDeleteMatch && method === "DELETE") {
+        const safeName = basename(stagedDeleteMatch[1]);
+        const stagedDir = join(config.dataDir, "media", "staged");
+        const target = join(stagedDir, safeName);
+        if (!target.startsWith(stagedDir) || !existsSync(target)) {
+          sendJson(res, 404, { ok: false, error: "Staged file not found." });
+          return;
+        }
+        rmSync(target, { force: true });
+        sendJson(res, 200, { ok: true, deleted: safeName });
         return;
       }
 
@@ -2049,6 +2163,66 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         return;
       }
 
+      // ---------------- Signed Public Media Delivery (Meta Reels / Threads ingest) ----------------
+
+      const publicMediaMatch = /^\/api\/public-media\/([A-Za-z0-9._-]+)$/.exec(pathname);
+      if (publicMediaMatch && (method === "GET" || method === "HEAD")) {
+        const allowedRoots = [join(config.dataDir, "media"), ...config.allowedMediaDirs];
+        const verified = verifySignedMediaToken(
+          publicMediaMatch[1],
+          config.mediaSigningSecret,
+          allowedRoots,
+        );
+        if (!verified.ok) {
+          sendJson(res, verified.statusCode, { ok: false, error: verified.error });
+          return;
+        }
+
+        const st = statSync(verified.filePath);
+        const totalSize = st.size;
+        const ct = MIME_MAP[extname(verified.filePath).toLowerCase()] ?? "application/octet-stream";
+        const rangeHeader = req.headers.range;
+
+        if (rangeHeader) {
+          const match = /bytes=(\d*)-(\d*)/.exec(rangeHeader);
+          if (match) {
+            const start = match[1] ? Number(match[1]) : 0;
+            const end = match[2] ? Math.min(Number(match[2]), totalSize - 1) : totalSize - 1;
+            if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || start >= totalSize) {
+              res.writeHead(416, { "Content-Range": `bytes */${totalSize}` });
+              res.end();
+              return;
+            }
+            res.writeHead(206, {
+              "Content-Type": ct,
+              "Content-Length": end - start + 1,
+              "Content-Range": `bytes ${start}-${end}/${totalSize}`,
+              "Accept-Ranges": "bytes",
+              "Cache-Control": "private, max-age=300",
+            });
+            if (method === "HEAD") {
+              res.end();
+              return;
+            }
+            createReadStream(verified.filePath, { start, end }).pipe(res);
+            return;
+          }
+        }
+
+        res.writeHead(200, {
+          "Content-Type": ct,
+          "Content-Length": totalSize,
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "private, max-age=300",
+        });
+        if (method === "HEAD") {
+          res.end();
+          return;
+        }
+        createReadStream(verified.filePath).pipe(res);
+        return;
+      }
+
       // ---------------- Media & Evidence Streaming ----------------
 
       if (pathname === "/api/media/upload" && method === "POST") {
@@ -2254,7 +2428,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
 
   server.on("upgrade", (req, socket, head) => {
     const rawUrl = req.url ?? "";
-    if (!rawUrl.startsWith("/live-browser/websockify") || !liveBrowser.getSession()) {
+    if (!rawUrl.startsWith("/live-browser/") || !liveBrowser.getSession()) {
       socket.destroy();
       return;
     }

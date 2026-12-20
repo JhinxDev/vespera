@@ -28,7 +28,7 @@ Built as a **Beta early release** with Node.js 24 (`node:sqlite`), Playwright Ch
 - **$0/month Self-Hosted:** Runs locally or in a lightweight Docker container (`node:24-bookworm-slim` + SQLite), keeping all media, job history, and sessions on your own hardware.
 - **Carbon Bento Workspace:** Structured dark/light bento UI with 7-day publishing cadence bars, grouped episode cards across Week Agenda & Month Grid calendars, 9:16 portrait thumbnails, and an inline `<video>` inspector drawer.
 - **Direct Browser Media Uploads:** Stream `.mp4`, `.mov`, `.webm`, and cover images up to `512 MB` straight from the **New Post** modal (`POST /api/media/upload`) with automatic SHA-256 integrity checks.
-- **On-Demand Live Browser, Session Sync & Optional OAuth2:** Launch an isolated container browser via embedded noVNC (`Xvfb` + `openbox` + `x11vnc` + `websockify`, idle-off with 15-minute auto-stop) to resolve 2FA or verification prompts directly in the persistent server profile, push local Edge `storageState` cookies (`npm run sync-sessions`), or configure free official OAuth2 (`youtube` / `reddit`).
+- **On-Demand Live Browser (KasmVNC + Real Chrome), Session Sync & Official OAuth2:** Launch an isolated container browser via embedded **KasmVNC** (`Xvnc` + `openbox` + `google-chrome-stable`, idle-off with 15-minute auto-stop and file staging) to resolve 2FA or verification prompts directly in the persistent server profile, push local Edge `storageState` cookies (`npm run sync-sessions`), or configure free official OAuth2 (`youtube`, `reddit`, `instagram`, `threads`).
 - **Full YouTube & Multi-Platform Uploader:** Populates YouTube titles, descriptions, tags, video language, and category in full Chrome on ephemeral Xvfb with native UA alongside support for **TikTok, Instagram, X, Facebook, Reddit, and Threads**, 11 built-in presets (**LinkedIn, Bluesky, Pinterest, Discord, Telegram, Slack, Mastodon, Twitch, Medium, Dev.to, WordPress**), and a UI **Custom Platform Builder**.
 - **Guarded Auto-Post Scheduler:** Paused by default (`Auto-Post: Paused`) until toggled ON in the Queue view (`POST /api/scheduler`), with one-click `Dry-Run Due` validation before live publishing.
 
@@ -71,7 +71,7 @@ npm start
 
 When hosting Vespera in a headless Docker container, you have three authentication paths:
 
-1. **On-Demand Live Browser (noVNC):** Click **Live Browser** from the Channels or Connect view to start an isolated `Xvfb` + `openbox` + `x11vnc` + `websockify` session (`POST /api/live-browser/start`) inside the embedded `/live-browser/` viewer. It stays idle-off until launched, auto-stops after 15 minutes, and flushes cookies cleanly to the container's persistent browser profile on stop so you can complete Google `"Verify it's you"`, 2FA, or passkey prompts directly on the server.
+1. **On-Demand Live Browser (KasmVNC + Google Chrome):** Click **Live Browser** from the Channels or Connect view to start an isolated `KasmVNC` (`Xvnc`) + `openbox` + `google-chrome-stable` session (`POST /api/live-browser/start`) inside the embedded `/live-browser/` viewer (automatically falls back to noVNC if KasmVNC is absent). It stays idle-off until launched, auto-stops after 15 minutes, supports optional file staging (`Stage File` / `/api/live-browser/stage-file`), and flushes cookies cleanly on stop.
 2. **Native Edge Session Sync (`npm run sync-sessions`):** Opens a clean, extension-free native Windows Edge profile so you sign in locally, then streams the resulting `storageState` cookies directly to your Vespera server:
    ```bash
    # Sign in interactively for one channel + platform and verify immediately
@@ -80,7 +80,7 @@ When hosting Vespera in a headless Docker container, you have three authenticati
    # Export existing local Vespera Edge profiles to your remote server headlessly
    npm run sync-sessions -- --export-only --all --remote https://vespera.example.com
    ```
-3. **Official YouTube & Reddit OAuth2:** Populate `YOUTUBE_CLIENT_ID` / `YOUTUBE_CLIENT_SECRET` or `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` in `.env` so clicking **Connect** redirects straight through `/api/oauth/:platform/start` and stores auto-refreshing tokens in SQLite (`oauth_tokens`).
+3. **Official YouTube, Reddit, Instagram & Threads OAuth2:** Populate `YOUTUBE_CLIENT_ID`/`YOUTUBE_CLIENT_SECRET`, `REDDIT_CLIENT_ID`/`REDDIT_CLIENT_SECRET`, `INSTAGRAM_APP_ID`/`INSTAGRAM_APP_SECRET`, or `THREADS_APP_ID`/`THREADS_APP_SECRET` (or shared `META_APP_ID`/`META_APP_SECRET`) in `.env` so clicking **Connect** redirects straight through `/api/oauth/:platform/start` and stores auto-refreshing tokens in SQLite (`oauth_tokens`). Meta Reels/Threads video publishing uses short-lived HMAC-signed URLs at `/api/public-media/:token` (set `VESPERA_PUBLIC_BASE_URL` to your HTTPS origin).
 
 ## Environment Variables
 
@@ -90,9 +90,11 @@ When hosting Vespera in a headless Docker container, you have three authenticati
 | `VESPERA_PORT` | `4660` | HTTP server port |
 | `VESPERA_DATA_DIR` | OS app data (`%LOCALAPPDATA%\Vespera` / `~/.local/share/vespera`, `/data` in Docker) | SQLite DB, uploaded media, profiles, and evidence screenshots |
 | `VESPERA_CHANNELS_FILE` | `./channels.local.json` | Initial workspace & connection seed JSON |
-| `VESPERA_PUBLIC_BASE_URL` | Request host headers | Public base URL used for OAuth2 callback redirects |
+| `VESPERA_PUBLIC_BASE_URL` | Request host headers | Public HTTPS base URL used for OAuth2 callbacks and Meta signed media URLs |
 | `YOUTUBE_CLIENT_ID` / `YOUTUBE_CLIENT_SECRET` | Unset | Enables built-in Google/YouTube OAuth2 |
 | `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` | Unset | Enables built-in Reddit OAuth2 & API posting |
+| `INSTAGRAM_APP_ID` / `INSTAGRAM_APP_SECRET` | Unset (`META_APP_ID` fallback) | Enables official Instagram API with Instagram Login (Reels, insights, comments) |
+| `THREADS_APP_ID` / `THREADS_APP_SECRET` | Unset (`META_APP_ID` fallback) | Enables official Threads API (posts/video, insights, replies) |
 
 ## CLI & Automation Commands
 

@@ -46,7 +46,9 @@ export function ChannelsView({ data, activeChannelId = "all", onSelectChannel, o
   // Add connection modal state
   const [connPlatform, setConnPlatform] = useState("instagram");
   const [connHandle, setConnHandle] = useState("@handle");
-  const [connAdapter, setConnAdapter] = useState<"edge_studio" | "webhook" | "youtube_api">("edge_studio");
+  const [connAdapter, setConnAdapter] = useState<
+    "edge_studio" | "webhook" | "youtube_api" | "instagram_graph_api" | "threads_api"
+  >("edge_studio");
   const [connWebhookUrl, setConnWebhookUrl] = useState("");
 
   const platformById = useMemo(() => {
@@ -362,13 +364,64 @@ export function ChannelsView({ data, activeChannelId = "all", onSelectChannel, o
               <PlatformIcon platformId={p.id} platform={p} size="sm" />
               <div className="min-w-0">
                 <div className="truncate text-xs font-semibold text-[var(--text-primary)]">{p.name}</div>
-                <div className="text-[10px] text-[var(--text-muted)]">
+                <div className="text-xs text-[var(--text-muted)]">
                   {p.supportsScheduling ? "Schedulable" : "Instant Post"}
                 </div>
               </div>
             </button>
           ))}
         </div>
+
+        {data.oauth && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-[var(--text-primary)]">Official APIs (OAuth):</span>
+              {[
+                { id: "youtube", label: "YouTube", ok: data.oauth.youtubeConfigured },
+                { id: "reddit", label: "Reddit", ok: data.oauth.redditConfigured },
+                { id: "instagram", label: "Instagram", ok: data.oauth.instagramConfigured },
+                { id: "threads", label: "Threads", ok: data.oauth.threadsConfigured },
+              ].map(item => (
+                <span
+                  key={item.id}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${
+                    item.ok
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)]"
+                  }`}
+                >
+                  <span className={`h-1.5 w-1.5 rounded-full ${item.ok ? "bg-emerald-400" : "bg-zinc-500"}`} />
+                  {item.label}: {item.ok ? "Configured" : "Env vars needed"}
+                </span>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-muted)]">
+              <span>Callbacks:</span>
+              <button
+                type="button"
+                onClick={async () => {
+                  const cb = `${window.location.origin}/api/oauth/instagram/callback`;
+                  await navigator.clipboard.writeText(cb).catch(() => {});
+                  onNotify("info", `Copied Instagram callback URL: ${cb}`);
+                }}
+                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              >
+                Copy IG callback
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const cb = `${window.location.origin}/api/oauth/threads/callback`;
+                  await navigator.clipboard.writeText(cb).catch(() => {});
+                  onNotify("info", `Copied Threads callback URL: ${cb}`);
+                }}
+                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              >
+                Copy Threads callback
+              </button>
+            </div>
+          </div>
+        )}
 
         {showCatalogAll && (
           <div className="grid grid-cols-2 gap-2 border-t border-[var(--border-subtle)] pt-3 sm:grid-cols-4 lg:grid-cols-6">
@@ -557,7 +610,7 @@ export function ChannelsView({ data, activeChannelId = "all", onSelectChannel, o
                               </span>
                             ) : (
                               <>
-                                <span className="truncate font-mono-num text-[11px] text-[var(--text-secondary)]">
+                                <span className="truncate text-xs tabular-nums text-[var(--text-secondary)]">
                                   {conn.handle}
                                 </span>
                                 <button
@@ -579,15 +632,31 @@ export function ChannelsView({ data, activeChannelId = "all", onSelectChannel, o
                               className={`mt-0.5 truncate text-xs ${
                                 conn.sessionStatus === "wrong_account"
                                   ? "text-rose-400 font-medium"
-                                  : "text-[var(--text-muted)]"
+                                  : conn.sessionStatus === "challenge"
+                                    ? "text-amber-300 font-medium"
+                                    : "text-[var(--text-muted)]"
                               }`}
                               title={conn.sessionNote}
                             >
                               {conn.sessionNote}
                             </p>
                           )}
-                          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)] font-mono-num">
+                          {conn.sessionStatus === "challenge" && conn.authMethod !== "oauth" && (
+                            <p className="mt-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-200">
+                              Background watchdog checks are paused for this browser session until recovered. Switch to
+                              official OAuth API once configured to avoid checkpoints.
+                            </p>
+                          )}
+                          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)] tabular-nums">
                             <span>Verified {formatRelativeTime(conn.lastCheckedAt)}</span>
+                            {(conn.adapter === "instagram_graph_api"
+                              || conn.adapter === "threads_api"
+                              || conn.adapter === "youtube_api"
+                              || conn.authMethod === "oauth") && (
+                              <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-xs font-semibold text-emerald-300">
+                                Official API
+                              </span>
+                            )}
                             {platMetrics && (
                               <span className="text-[var(--text-secondary)]">
                                 · {platMetrics.followers !== undefined ? `${platMetrics.followers.toLocaleString()} followers` : "0 followers"} · {platMetrics.views.toLocaleString()} views
@@ -813,8 +882,23 @@ export function ChannelsView({ data, activeChannelId = "all", onSelectChannel, o
             </div>
             <div>
               <label className="mb-1 block text-xs text-[var(--text-secondary)]">Delivery Mode</label>
-              <select value={connAdapter} onChange={e => setConnAdapter(e.target.value as "edge_studio" | "webhook" | "youtube_api")} className="vsp-input w-full rounded-xl px-3 py-1.5 text-xs">
-                <option value="edge_studio">Isolated Edge Browser Session ($0/mo)</option>
+              <select
+                value={connAdapter}
+                onChange={e =>
+                  setConnAdapter(
+                    e.target.value as
+                      | "edge_studio"
+                      | "webhook"
+                      | "youtube_api"
+                      | "instagram_graph_api"
+                      | "threads_api",
+                  )
+                }
+                className="vsp-input w-full rounded-xl px-3 py-1.5 text-xs"
+              >
+                <option value="edge_studio">Isolated Browser Session ($0/mo)</option>
+                <option value="instagram_graph_api">Instagram Official API (Meta OAuth)</option>
+                <option value="threads_api">Threads Official API (Meta OAuth)</option>
                 <option value="webhook">Custom Webhook URL</option>
                 <option value="youtube_api">YouTube Official API Helper</option>
               </select>

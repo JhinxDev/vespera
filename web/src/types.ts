@@ -16,6 +16,7 @@ export type AdapterKind =
   | "youtube_api"
   | "x_api"
   | "instagram_graph_api"
+  | "threads_api"
   | "webhook"
   | "custom_web";
 
@@ -615,6 +616,14 @@ export interface LiveBrowserSession {
   startedAt: string;
   expiresAt: string;
   viewerPath: string;
+  engine?: "kasmvnc" | "novnc";
+}
+
+export interface OAuthProviderStatus {
+  youtubeConfigured: boolean;
+  redditConfigured: boolean;
+  instagramConfigured: boolean;
+  threadsConfigured: boolean;
 }
 
 export interface BootstrapPayload {
@@ -622,8 +631,10 @@ export interface BootstrapPayload {
   name: string;
   version: string;
   mode?: string;
+  oauth?: OAuthProviderStatus;
   liveBrowser?: {
     available: boolean;
+    engine?: "kasmvnc" | "novnc" | "unavailable";
     session: LiveBrowserSession | null;
   };
   scheduler?: SchedulerStatus;
