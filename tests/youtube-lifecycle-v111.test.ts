@@ -62,7 +62,9 @@ test("YouTube video ID, edit URL, missing snapshot helpers, and selector constan
 
   assert.match(YOUTUBE_VIDEO_OPTIONS_BUTTON_SELECTOR, /Options/i);
   assert.match(YOUTUBE_DELETE_FOREVER_MENU_ITEM_SELECTOR, /Delete forever/i);
+  assert.ok(YOUTUBE_DELETE_FOREVER_MENU_ITEM_SELECTOR.includes(':text-is("Delete")'));
   assert.match(YOUTUBE_DELETE_FOREVER_CONFIRM_CHECKBOX_SELECTOR, /confirm-checkbox/i);
+  assert.ok(YOUTUBE_DELETE_FOREVER_CONFIRM_CHECKBOX_SELECTOR.includes('[role="checkbox"]'));
   assert.match(YOUTUBE_DELETE_FOREVER_CONFIRM_BUTTON_SELECTOR, /confirm-button/i);
 });
 

@@ -159,13 +159,13 @@ export const YOUTUBE_VIDEO_OPTIONS_BUTTON_SELECTOR =
   '#overflow-menu-button, ytcp-icon-button[aria-label*="Options" i], button[aria-label*="Options" i]';
 
 export const YOUTUBE_DELETE_FOREVER_MENU_ITEM_SELECTOR =
-  'tp-yt-paper-item:has-text("Delete forever"), [role="menuitem"]:has-text("Delete forever"), ytcp-text-menu :text-matches("Delete forever", "i")';
+  'tp-yt-paper-item:has-text("Delete forever"), [role="menuitem"]:has-text("Delete forever"), tp-yt-paper-item:text-is("Delete"), [role="menuitem"]:text-is("Delete"), ytcp-text-menu :text-matches("^\\\\s*Delete(?:\\\\s+forever)?\\\\s*$", "i")';
 
 export const YOUTUBE_DELETE_FOREVER_CONFIRM_CHECKBOX_SELECTOR =
-  '#confirm-checkbox, ytcp-checkbox-lit#confirm-checkbox, ytcp-video-delete-dialog ytcp-checkbox-lit, [role="dialog"] ytcp-checkbox-lit';
+  '#confirm-checkbox, ytcp-checkbox-lit#confirm-checkbox, ytcp-video-delete-dialog ytcp-checkbox-lit, [role="dialog"] ytcp-checkbox-lit, [role="dialog"] [role="checkbox"], [role="dialog"] input[type="checkbox"]';
 
 export const YOUTUBE_DELETE_FOREVER_CONFIRM_BUTTON_SELECTOR =
-  '#confirm-button, ytcp-button#confirm-button, ytcp-video-delete-dialog button:has-text("Delete forever"), [role="dialog"] button:has-text("Delete forever")';
+  '#confirm-button, ytcp-button#confirm-button, ytcp-video-delete-dialog button:has-text("Delete forever"), ytcp-video-delete-dialog button:text-is("Delete"), [role="dialog"] button:has-text("Delete forever"), [role="dialog"] button:text-is("Delete")';
 
 export function extractYouTubeVideoId(input?: string): string | null {
   const raw = (input ?? "").trim();
