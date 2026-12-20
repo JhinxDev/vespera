@@ -4,6 +4,10 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.11.1 - 2026-12-19
+
+- **2026 YouTube Studio `Delete` Menu Selector Compatibility**: updated `YOUTUBE_DELETE_FOREVER_MENU_ITEM_SELECTOR` and `YOUTUBE_DELETE_FOREVER_CONFIRM_BUTTON_SELECTOR` to match both `Delete forever` and YouTube Studio's updated exact `Delete` menu/button label, and expanded `YOUTUBE_DELETE_FOREVER_CONFIRM_CHECKBOX_SELECTOR` with `[role="checkbox"]` and `input[type="checkbox"]` fallbacks (verified via live Studio dry-run).
+
 ## 1.11.0 - 2026-12-19
 
 - **YouTube Remote Video Deletion**: added `EdgeStudioAdapter.deleteYouTubeVideo` (with strict YouTube channel identity verification, Options menu detection, dry-run screenshots, confirmation checkbox/button handling, and oEmbed verification), `PublishWorker.deleteRemoteVideo`, REST endpoints (`POST /api/jobs/:id/delete-remote` and `POST /api/channels/:id/youtube/delete-video` requiring `confirm: true` or `dryRun: true`), MCP tool `vespera_delete_youtube_video`, CLI `vespera delete-video`, and an inline confirmation control inside `JobInspectorDrawer`.
