@@ -38,7 +38,8 @@ if (-not $SshHost -or $CtId -le 0 -or -not $BindIp) {
 
 function Invoke-CtBash {
   param([Parameter(Mandatory = $true)][string]$Script)
-  $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Script))
+  $lfScript = $Script.Replace("`r`n", "`n").Replace("`r", "`n")
+  $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($lfScript))
   $remoteCmd = "pct exec $CtId -- bash -lc `"echo $b64 | base64 -d | bash`""
   & ssh -o BatchMode=yes -o ConnectTimeout=15 $SshHost $remoteCmd
   if ($LASTEXITCODE -ne 0) {
