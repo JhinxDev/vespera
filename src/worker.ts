@@ -63,6 +63,8 @@ export interface WorkerRunOptions extends AdapterExecutionOptions {
   limit?: number;
   nowIso?: string;
   isChannelBusy?: (channelId: string) => boolean;
+  /** Runs right before a post goes out, after its file was checked. If it throws, nothing goes out. */
+  beforeStart?: () => void;
 }
 
 export class PublishWorker {
@@ -115,7 +117,7 @@ export class PublishWorker {
         attemptsCount: job.attemptsCount + 1,
         updatedAt: finishedAt,
       };
-      if (this.store.saveJobIfUnchanged(updated, job.status)) {
+      if (this.store.saveJobIfUnchanged(updated, job)) {
         this.store.recordAttempt({
           jobId: job.id,
           adapter: job.adapter,
@@ -131,35 +133,52 @@ export class PublishWorker {
     const preparedJob = applyChannelSignature(this.store, job);
     const startedAt = new Date().toISOString();
     if (!options.dryRun) {
-      // Checking a large file takes a while. If the post was held, cancelled or started elsewhere in
-      // the meantime, it must not go out from here.
+      // Checking a large file takes a while. If the post was held, cancelled, moved or started
+      // elsewhere in the meantime, it must not go out from here.
+      options.beforeStart?.();
       const running: PublishJob = { ...preparedJob, status: "running", updatedAt: startedAt };
-      if (!this.store.saveJobIfUnchanged(running, job.status)) return notStarted(this.store.getJob(job.id)?.status);
+      if (!this.store.saveJobIfUnchanged(running, job)) {
+        const status = this.store.getJob(job.id)?.status;
+        return status === job.status
+          ? { status, message: "Not started: someone changed this post a moment ago." }
+          : notStarted(status);
+      }
     }
 
     let result: ExecutionResult;
-    if (connection.adapter === "webhook") {
-      result = await this.webhookAdapter.execute(preparedJob, channel, connection, options);
-    } else if (connection.adapter === "youtube_api") {
-      result = await this.youtubeApiAdapter.execute(preparedJob, channel, connection, options);
-    } else if (
-      connection.adapter === "instagram_graph_api"
-      || (connection.platform === "instagram" && this.store.getOAuthToken(channel.id, "instagram"))
-    ) {
-      result = this.metaApiAdapter
-        ? await this.metaApiAdapter.executeInstagram(preparedJob, channel, connection, options)
-        : { status: "needs_login", message: "Instagram Graph API adapter is not configured on this worker." };
-    } else if (
-      connection.adapter === "threads_api"
-      || (connection.platform === "threads" && this.store.getOAuthToken(channel.id, "threads"))
-    ) {
-      result = this.metaApiAdapter
-        ? await this.metaApiAdapter.executeThreads(preparedJob, channel, connection, options)
-        : { status: "needs_login", message: "Threads API adapter is not configured on this worker." };
-    } else if (connection.platform === "reddit" && this.store.getOAuthToken(channel.id, "reddit")) {
-      result = await submitRedditPostViaOAuth(this.store, preparedJob, channel, Boolean(options.dryRun));
-    } else {
-      result = await this.edgeAdapter.execute(preparedJob, channel, connection, options);
+    try {
+      if (connection.adapter === "webhook") {
+        result = await this.webhookAdapter.execute(preparedJob, channel, connection, options);
+      } else if (connection.adapter === "youtube_api") {
+        result = await this.youtubeApiAdapter.execute(preparedJob, channel, connection, options);
+      } else if (
+        connection.adapter === "instagram_graph_api"
+        || (connection.platform === "instagram" && this.store.getOAuthToken(channel.id, "instagram"))
+      ) {
+        result = this.metaApiAdapter
+          ? await this.metaApiAdapter.executeInstagram(preparedJob, channel, connection, options)
+          : { status: "needs_login", message: "Instagram Graph API adapter is not configured on this worker." };
+      } else if (
+        connection.adapter === "threads_api"
+        || (connection.platform === "threads" && this.store.getOAuthToken(channel.id, "threads"))
+      ) {
+        result = this.metaApiAdapter
+          ? await this.metaApiAdapter.executeThreads(preparedJob, channel, connection, options)
+          : { status: "needs_login", message: "Threads API adapter is not configured on this worker." };
+      } else if (connection.platform === "reddit" && this.store.getOAuthToken(channel.id, "reddit")) {
+        result = await submitRedditPostViaOAuth(this.store, preparedJob, channel, Boolean(options.dryRun));
+      } else {
+        result = await this.edgeAdapter.execute(preparedJob, channel, connection, options);
+      }
+    } catch (err) {
+      if (options.dryRun) throw err;
+      // Nobody can tell from here whether it is public, so no automatic retry. Left as 'running',
+      // nobody could run it again before the next restart either.
+      const reason = err instanceof Error ? err.message : String(err);
+      result = {
+        status: "needs_human_action",
+        message: `Check on the platform whether this post is public before you run it again. Publishing broke off: ${reason}`,
+      };
     }
 
     const finishedAt = new Date().toISOString();
@@ -250,6 +269,25 @@ export class PublishWorker {
         });
       }
       this.store.touchConnectionVerified(channel.id, job.platform, finishedAt);
+    }
+
+    // Someone cancelled or deleted this post during the upload. Unless it is public now, that counts:
+    // an automatic retry or the next sign-in would publish it after all.
+    const isOut = result.status === "published" || result.status === "scheduled";
+    const statusAfter = this.store.getJob(job.id)?.status;
+    if (!isOut && statusAfter !== "running") {
+      if (statusAfter) {
+        this.store.recordAttempt({
+          jobId: job.id,
+          adapter: connection.adapter,
+          startedAt,
+          finishedAt,
+          outcome: result.status,
+          screenshotFile: result.screenshotFile,
+          message: result.message,
+        });
+      }
+      return result;
     }
 
     const shouldAutoRetry =
@@ -375,7 +413,7 @@ export class PublishWorker {
         checkIn();
         const [job] = this.store.listRunnableJobs(nowIso, { jobId: id });
         if (!job) continue;
-        const result = await this.runSingleJob(job, options);
+        const result = await this.runSingleJob(job, { ...options, beforeStart: checkIn });
         results.push({ jobId: job.id, platform: job.platform, result });
       }
     } finally {

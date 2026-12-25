@@ -48,6 +48,8 @@ import type {
 
 const TERMINAL_DONE_STATUSES = new Set<JobStatus>(["scheduled", "published"]);
 
+const BUSY_TIMEOUT_MS = 5000;
+
 export function computeFileSha256(filePath: string): Promise<string> {
   return new Promise((resolveHash, rejectHash) => {
     const hash = createHash("sha256");
@@ -141,7 +143,7 @@ export class VesperaStore {
   ) {
     this.db = new DatabaseSync(dbPath);
     // The server writes every minute, so the CLI has to wait for a moment instead of failing.
-    this.db.exec("PRAGMA busy_timeout = 5000;");
+    this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.migrate();
@@ -1333,12 +1335,13 @@ export class VesperaStore {
   }
 
   /**
-   * Saves a post only if it still has the status it was loaded with. Another run or another process
-   * can hold, cancel or start it at any moment, and an older copy must not undo that.
+   * Saves a post only if nobody changed it since it was loaded. Another run or another process can
+   * hold, cancel, move or start it at any moment, and an older copy must not undo that.
    */
-  saveJobIfUnchanged(job: PublishJob, loadedStatus: JobStatus): boolean {
+  saveJobIfUnchanged(job: PublishJob, loaded: PublishJob): boolean {
     return this.inTransaction(() => {
-      if (this.getJob(job.id)?.status !== loadedStatus) return false;
+      const current = this.getJob(job.id);
+      if (current?.status !== loaded.status || current.updatedAt !== loaded.updatedAt) return false;
       this.saveJob(job);
       return true;
     });
@@ -1591,7 +1594,14 @@ export class VesperaStore {
     });
     // SQLite writes to a second file (-wal) first. If only the main file of a backup is put back, a
     // time left in that second file would make the old database look alive. So empty it every time.
-    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    // While another program reads the database that is not possible. Do not wait for it: everything
+    // would stand still, and the next check tries again.
+    this.db.exec("PRAGMA busy_timeout = 0;");
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } finally {
+      this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`);
+    }
     if (held.length > 0) console.warn(`[hold] Put ${countPosts(held.length)} on hold: overdue when Vespera came back.`);
     return held;
   }
@@ -1828,6 +1838,7 @@ export class VesperaStore {
       }
     }
 
+    if (held > 0) this.requestHeldAlert();
     return {
       totalJobs: this.listJobs().length,
       created,

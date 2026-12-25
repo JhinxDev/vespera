@@ -2,7 +2,7 @@ import { ChevronDown, CirclePause, Film } from "lucide-react";
 import { useId, useMemo, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { api, formatRelativeDateLabel, formatTime12h } from "../api";
-import { DOUBLE_CLICK_MS, doubleClickIsOver } from "../doubleClick";
+import { DOUBLE_CLICK_MS, doubleClickIsOver, ignoreTapsBriefly } from "../doubleClick";
 import { groupJobsByVideo } from "../jobGroups";
 import type { BootstrapPayload, OfflineBreak, PublishJob } from "../types";
 import { PlatformIcon } from "./PlatformIcon";
@@ -60,6 +60,8 @@ interface Question {
   action: "release" | "cancel";
   jobIds: string[];
   askedAt: number;
+  /** The question shows what is true now, and a double click is over. */
+  isReady: boolean;
 }
 
 interface HeldPostsActionsProps {
@@ -82,10 +84,13 @@ export function HeldPostsActions({ jobs, releaseHint, children, onNotify, onRefr
   // An answer counts only for exactly the posts it was asked for.
   if (question && !busy && question.jobIds.join() !== jobs.map(job => job.id).join()) setQuestion(null);
 
-  function ask(action: Question["action"]) {
-    setQuestion({ action, jobIds: jobs.map(job => job.id), askedAt: performance.now() });
-    // What a release does depends on Auto-Post, and someone may have switched it elsewhere.
-    void onRefresh();
+  async function ask(action: Question["action"]) {
+    const asked = { action, jobIds: jobs.map(job => job.id), askedAt: performance.now(), isReady: false };
+    setQuestion(asked);
+    // What a release does depends on Auto-Post, and someone may have switched it elsewhere. So nobody
+    // can say yes before the question shows what is true now.
+    await Promise.all([onRefresh(), doubleClickIsOver()]);
+    setQuestion(current => (current === asked ? { ...asked, isReady: true } : current));
   }
 
   function close({ action }: Question) {
@@ -93,6 +98,8 @@ export function HeldPostsActions({ jobs, releaseHint, children, onNotify, onRefr
       setQuestion(null);
       setBusy(false);
     });
+    // What was below comes up now, and it can hold a button that publishes.
+    ignoreTapsBriefly();
     if (document.activeElement !== document.body) return;
     const button = document.getElementById(`${id}-${action}`);
     if (button instanceof HTMLButtonElement && !button.disabled) button.focus();
@@ -136,7 +143,7 @@ export function HeldPostsActions({ jobs, releaseHint, children, onNotify, onRefr
             type="button"
             id={`${id}-cancel`}
             disabled={jobs.length === 0}
-            onClick={() => ask("cancel")}
+            onClick={() => void ask("cancel")}
             className={secondary}
           >
             Cancel {posts}
@@ -145,7 +152,7 @@ export function HeldPostsActions({ jobs, releaseHint, children, onNotify, onRefr
             type="button"
             id={`${id}-release`}
             disabled={jobs.length === 0}
-            onClick={() => ask("release")}
+            onClick={() => void ask("release")}
             className={primary}
           >
             Release {posts}
@@ -160,19 +167,28 @@ export function HeldPostsActions({ jobs, releaseHint, children, onNotify, onRefr
   const verb = isRelease ? "Release" : "Cancel";
   const repeating = jobs.filter(job => job.payload.repeatIntervalDays).length;
 
-  function answer(handler: () => void) {
-    if (question && performance.now() - question.askedAt >= DOUBLE_CLICK_MS) handler();
-  }
-
   const confirmButton = (
-    <button type="button" disabled={busy} onClick={() => answer(() => void apply(question))} className={primary}>
+    <button
+      type="button"
+      disabled={busy || !question.isReady}
+      onClick={() => void apply(question)}
+      className={primary}
+    >
       {busy
         ? isRelease ? "Releasing..." : "Cancelling..."
         : `${verb} ${isOne ? "post" : countPosts(question.jobIds.length)}`}
     </button>
   );
   const keepButton = (
-    <button type="button" autoFocus disabled={busy} onClick={() => answer(() => close(question))} className={secondary}>
+    <button
+      type="button"
+      autoFocus
+      disabled={busy}
+      onClick={() => {
+        if (performance.now() - question.askedAt >= DOUBLE_CLICK_MS) close(question);
+      }}
+      className={secondary}
+    >
       Keep on hold
     </button>
   );

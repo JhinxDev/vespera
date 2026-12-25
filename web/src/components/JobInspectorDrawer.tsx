@@ -70,6 +70,7 @@ export function JobInspectorDrawer({
   const [publishAt, setPublishAt] = useState("");
   const [publishNowIfPastSlot, setPublishNowIfPastSlot] = useState(true);
   const [aiDisclosure, setAiDisclosure] = useState(true);
+  const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [lightboxShot, setLightboxShot] = useState<string | null>(null);
@@ -100,6 +101,7 @@ export function JobInspectorDrawer({
     setPublishAt(job.publishAt);
     setPublishNowIfPastSlot(job.publishNowIfPastSlot);
     setAiDisclosure(job.payload.aiDisclosure ?? true);
+    setHasUnsavedEdits(false);
     setFeedback(null);
     setReplaceFile(null);
     setReplaceDeleteOld(true);
@@ -109,7 +111,9 @@ export function JobInspectorDrawer({
       .get<{ ok: boolean; attempts: PublishAttempt[] }>(`/api/jobs/${job.id}`)
       .then(res => setAttempts(res.attempts ?? []))
       .catch(() => setAttempts([]));
-  }, [job]);
+    // Every refresh of the page brings a new copy. Only a post that really changed may replace what
+    // someone is typing.
+  }, [job?.id, job?.updatedAt]);
 
   useEffect(() => {
     if (!job) return;
@@ -427,7 +431,9 @@ export function JobInspectorDrawer({
               <HeldPostsActions
                 key={job.id}
                 jobs={[job]}
-                releaseHint={releaseHint}
+                releaseHint={
+                  hasUnsavedEdits ? `${releaseHint} Save your changes below first, or they are lost.` : releaseHint
+                }
                 onNotify={(tone, text) => onNotify?.(tone, text)}
                 onRefresh={onUpdated}
                 onFocusLost={() => dialogRef.current?.focus()}
@@ -582,7 +588,7 @@ export function JobInspectorDrawer({
             </div>
           )}
 
-          <div className="space-y-3">
+          <div className="space-y-3" onChange={() => setHasUnsavedEdits(true)}>
             <div>
               <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">Title / Hook</label>
               <input

@@ -23,6 +23,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { api } from "./api";
 import { AnalyticsView } from "./components/AnalyticsView";
 import { ApiMcpView } from "./components/ApiMcpView";
@@ -42,9 +43,9 @@ import { PlatformIcon } from "./components/PlatformIcon";
 import { QueueView, type QueueStatusFilter } from "./components/QueueView";
 import { ToastStack, type ToastItem, type ToastTone } from "./components/ToastStack";
 import { VesperaLogo } from "./components/VesperaLogo";
-import { DOUBLE_CLICK_MS, doubleClickIsOver } from "./doubleClick";
+import { DOUBLE_CLICK_MS, doubleClickIsOver, ignoreTapsBriefly } from "./doubleClick";
 import { getSiblingJobs, groupJobsByVideo } from "./jobGroups";
-import type { BootstrapPayload, LiveBrowserSession, PlatformDefinition, PublishJob } from "./types";
+import type { BootstrapPayload, LiveBrowserSession, PlatformDefinition, PublishJob, SchedulerStatus } from "./types";
 
 export type NavView = "overview" | "calendar" | "queue" | "analytics" | "comments" | "channels" | "automations" | "api";
 
@@ -137,7 +138,7 @@ export function App() {
   const [liveSession, setLiveSession] = useState<LiveBrowserSession | null>(null);
   const [schedulerBusy, setSchedulerBusy] = useState(false);
   /** When someone asked to turn Auto-Post on while posts are overdue. Null while nobody asks. */
-  const [autoPostAskedAt, setAutoPostAskedAt] = useState<number | null>(null);
+  const [autoPostQuestion, setAutoPostQuestion] = useState<{ dueCount: number; askedAt: number } | null>(null);
   const syncedTimerRef = useRef<number | null>(null);
   const requestCountRef = useRef(0);
   const shownRequestRef = useRef(0);
@@ -233,6 +234,7 @@ export function App() {
         syncedTimerRef.current = window.setTimeout(() => setJustSynced(false), 1800);
       }
     } catch (err) {
+      if (request < shownRequestRef.current) return;
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
       if (manual) pushToast("error", `Refresh failed: ${msg}`);
@@ -322,12 +324,15 @@ export function App() {
   const newestHeldAt = heldJobs.reduce((newest, j) => (j.heldAt && j.heldAt > newest ? j.heldAt : newest), "");
   const heldNoticeOpen = heldNoticeHiddenFor === null || newestHeldAt > heldNoticeHiddenFor;
 
-  // Turning Auto-Post on publishes these right away, so both buttons for it ask first.
-  const overdueWaitForAutoPost = Boolean(data && !data.scheduler?.enabled && overdueQueuedCount > 0);
-  if (autoPostAskedAt !== null && !overdueWaitForAutoPost) setAutoPostAskedAt(null);
+  if (autoPostQuestion && data?.scheduler?.enabled) setAutoPostQuestion(null);
 
   function answerAutoPost(handler: () => void) {
-    if (autoPostAskedAt !== null && performance.now() - autoPostAskedAt >= DOUBLE_CLICK_MS) handler();
+    if (autoPostQuestion && performance.now() - autoPostQuestion.askedAt >= DOUBLE_CLICK_MS) handler();
+  }
+
+  function keepAutoPostPaused() {
+    setAutoPostQuestion(null);
+    ignoreTapsBriefly();
   }
 
   function setHeldNoticeOpen(open: boolean) {
@@ -407,26 +412,53 @@ export function App() {
     }
   }
 
-  async function handleToggleAutoPost() {
-    if (!data?.scheduler) return;
+  async function setAutoPost(enabled: boolean) {
+    const safeToMove = doubleClickIsOver();
+    await api.post("/api/scheduler", { enabled });
+    await safeToMove;
+    await loadData(false);
+    pushToast(
+      enabled ? "success" : "info",
+      enabled
+        ? "Auto-Post enabled: Vespera will dispatch due jobs every 60 seconds."
+        : "Auto-Post paused: queued jobs will wait until triggered manually.",
+    );
+  }
+
+  /** Switches the Auto-Post buttons off while something runs. */
+  async function runAutoPostStep(step: () => Promise<void>) {
+    const button = document.activeElement;
     setSchedulerBusy(true);
     try {
-      const nextEnabled = !data.scheduler.enabled;
-      const safeToMove = doubleClickIsOver();
-      await api.post("/api/scheduler", { enabled: nextEnabled });
-      await safeToMove;
-      await loadData(false);
-      pushToast(
-        nextEnabled ? "success" : "info",
-        nextEnabled
-          ? "Auto-Post enabled: Vespera will dispatch due jobs every 60 seconds."
-          : "Auto-Post paused: queued jobs will wait until triggered manually.",
-      );
+      await step();
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
-    } finally {
-      setSchedulerBusy(false);
     }
+    flushSync(() => setSchedulerBusy(false));
+    ignoreTapsBriefly();
+    // A button that was switched off or is gone has lost the keyboard focus, so give it a place again.
+    if (document.activeElement !== document.body) return;
+    const place = button instanceof HTMLElement && button.isConnected ? button : document.querySelector("main");
+    place?.focus({ preventScroll: true });
+  }
+
+  /**
+   * Turning Auto-Post on publishes everything that is due, so that asks first. Only the server knows
+   * what is due: this page can be minutes old, and the browser can be in another time zone.
+   */
+  async function handleAutoPostButton() {
+    let dueCount = 0;
+    await runAutoPostStep(async () => {
+      if (data?.scheduler?.enabled) return setAutoPost(false);
+      const { scheduler } = await api.getFresh<{ scheduler: SchedulerStatus }>("/api/scheduler");
+      // Someone turned it on elsewhere, so only show that.
+      if (scheduler.enabled) return loadData(false);
+      dueCount = scheduler.dueCount;
+      if (dueCount === 0) await setAutoPost(true);
+    });
+    if (dueCount === 0) return;
+    flushSync(() => setAutoPostQuestion({ dueCount, askedAt: performance.now() }));
+    document.getElementById(AUTO_POST_BUTTON_ID)?.focus();
   }
 
   async function handleLiveBrowserClosed(outcome?: { verified: boolean; results?: LiveVerifyResult[] }) {
@@ -756,11 +788,7 @@ export function App() {
               <button
                 type="button"
                 disabled={schedulerBusy}
-                onClick={() => {
-                  if (!overdueWaitForAutoPost) return void handleToggleAutoPost();
-                  setAutoPostAskedAt(performance.now());
-                  document.getElementById(AUTO_POST_BUTTON_ID)?.focus();
-                }}
+                onClick={() => void handleAutoPostButton()}
                 title={data.scheduler.enabled ? "Auto-Post is active (click to pause)" : "Auto-Post is paused (click to enable)"}
                 className={`vsp-transition hidden md:inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-[13px] font-semibold disabled:opacity-60 ${
                   data.scheduler.enabled
@@ -846,32 +874,37 @@ export function App() {
             />
           )}
 
-          {overdueWaitForAutoPost && (
-            <div className="mb-3 vsp-card flex flex-wrap items-center justify-between gap-2.5 border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-[13px]">
+          {data && !data.scheduler?.enabled && (autoPostQuestion || overdueQueuedCount > 0) && (
+            <div
+              onKeyDown={e => {
+                if (e.key === "Escape" && !schedulerBusy) keepAutoPostPaused();
+              }}
+              className="mb-3 vsp-card flex flex-wrap items-center justify-between gap-2.5 border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-[13px]"
+            >
               <div className="flex items-center gap-2 text-[var(--text-primary)]">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--status-amber)]" />
                 <span aria-live="polite">
-                  {autoPostAskedAt === null ? (
+                  {autoPostQuestion ? (
                     <>
-                      <strong>Auto-Post is paused</strong> with{" "}
-                      <strong className="font-mono-num">{overdueQueuedCount}</strong> overdue queued video(s) past their scheduled slot.
+                      <strong>Enable Auto-Post?</strong>{" "}
+                      {autoPostQuestion.dueCount === 1
+                        ? "1 overdue post goes public within the next few minutes."
+                        : `${autoPostQuestion.dueCount} overdue posts go public one after another, starting within the next few minutes.`}
                     </>
                   ) : (
                     <>
-                      <strong>Enable Auto-Post?</strong>{" "}
-                      {overdueQueuedCount === 1
-                        ? "The overdue video goes public within the next few minutes, unless its account is paused."
-                        : `The ${overdueQueuedCount} overdue videos go public one after another, starting within the next few minutes, unless their account is paused.`}
+                      <strong>Auto-Post is paused</strong> with{" "}
+                      <strong className="font-mono-num">{overdueQueuedCount}</strong> overdue queued video(s) past their scheduled slot.
                     </>
                   )}
                 </span>
               </div>
               <div className="ml-auto flex gap-2">
-                {autoPostAskedAt !== null && (
+                {autoPostQuestion && (
                   <button
                     type="button"
                     disabled={schedulerBusy}
-                    onClick={() => answerAutoPost(() => void handleToggleAutoPost())}
+                    onClick={() => answerAutoPost(() => void runAutoPostStep(() => setAutoPost(true)))}
                     className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
                   >
                     Enable and publish
@@ -883,22 +916,22 @@ export function App() {
                   id={AUTO_POST_BUTTON_ID}
                   disabled={schedulerBusy}
                   onClick={() => {
-                    if (autoPostAskedAt === null) setAutoPostAskedAt(performance.now());
-                    else answerAutoPost(() => setAutoPostAskedAt(null));
+                    if (autoPostQuestion) answerAutoPost(keepAutoPostPaused);
+                    else void handleAutoPostButton();
                   }}
                   className={`inline-flex min-w-36 items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold disabled:opacity-60 ${
-                    autoPostAskedAt === null
-                      ? "border-amber-500 bg-amber-500 text-slate-950 hover:bg-amber-400"
-                      : "border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    autoPostQuestion
+                      ? "border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                      : "border-amber-500 bg-amber-500 text-slate-950 hover:bg-amber-400"
                   }`}
                 >
-                  {autoPostAskedAt === null ? (
+                  {autoPostQuestion ? (
+                    "Keep paused"
+                  ) : (
                     <>
                       <Play className="h-3.5 w-3.5" />
                       Enable Auto-Post
                     </>
-                  ) : (
-                    "Keep paused"
                   )}
                 </button>
               </div>

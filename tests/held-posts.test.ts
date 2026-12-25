@@ -128,6 +128,17 @@ function passTime(t: TestContext, minutes: number): void {
   t.mock.timers.setTime(Date.now() + minutes * 60_000);
 }
 
+/** Adds a webhook for posts on hold and returns the alerts it gets. */
+function collectAlerts(t: TestContext, store: VesperaStore): Array<{ count: number; message: string }> {
+  store.upsertWebhook({ name: "Alerts", targetUrl: "https://example.invalid/alerts", events: ["job.held"], enabled: true });
+  const alerts: Array<{ count: number; message: string }> = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: { body: string }) => {
+    alerts.push((JSON.parse(init.body) as { data: { count: number; message: string } }).data);
+    return new Response("ok");
+  });
+  return alerts;
+}
+
 /** A database with one post that was missed during a two hour break, seen just before the next start. */
 function missOnePost(t: TestContext, dir: string): void {
   useClock(t);
@@ -524,6 +535,21 @@ test("the CLI waits for a moment when the server writes to the database", t => {
   assert.deepEqual({ ...store.db.prepare("PRAGMA busy_timeout").get() }, { timeout: 5000 });
 });
 
+test("a check does not wait for another program that reads the database", t => {
+  const dir = tempDir(t);
+  const { store } = boot(t, dir);
+  addChannel(store);
+  store.checkIn();
+  const reader = new DatabaseSync(join(dir, "vespera.sqlite"));
+  onEnd(t, () => reader.close());
+  reader.exec("BEGIN;");
+  reader.prepare("SELECT COUNT(*) FROM jobs").get();
+  const startedAt = performance.now();
+  store.checkIn();
+  assert.ok(performance.now() - startedAt < 2000);
+  assert.deepEqual({ ...store.db.prepare("PRAGMA busy_timeout").get() }, { timeout: 5000 });
+});
+
 test("nothing goes out when Vespera cannot tell what it missed", async t => {
   const dir = tempDir(t);
   missOnePost(t, dir);
@@ -638,6 +664,76 @@ test("a post that changes while its file is checked does not go out", async t =>
   assert.deepEqual(adapter.sent, []);
 });
 
+test("a new time or text that comes while the file is checked counts", async t => {
+  useClock(t);
+  const { store, adapter, worker } = boot(t, tempDir(t));
+  addChannel(store);
+  const moved = addPost(store, "moved", at(-1));
+  addPost(store, "with a typo", at(-1));
+  const check = t.mock.method(store, "verifyMediaIntegrity", async (job: PublishJob) => {
+    passTime(t, 1);
+    store.updateJob(job.id, job.id === moved.id ? { publishAt: at(600) } : { title: "corrected" });
+    return { ok: true };
+  });
+  const results = await worker.runDueJobs();
+  assert.deepEqual(adapter.sent, []);
+  assert.match(results[0].result.message, /someone changed this post/);
+
+  check.mock.restore();
+  await worker.runDueJobs();
+  assert.deepEqual(adapter.sent, ["corrected"]);
+  assert.equal(statusOf(store, "moved"), "queued");
+});
+
+test("a post goes on hold when the computer sleeps while its file is checked", async t => {
+  useClock(t);
+  const { store, adapter, worker } = boot(t, tempDir(t));
+  addChannel(store);
+  addPost(store, "large file", at(-1));
+  t.mock.method(store, "verifyMediaIntegrity", async () => {
+    passTime(t, 480);
+    return { ok: true };
+  });
+  await worker.runDueJobs();
+  assert.deepEqual(adapter.sent, []);
+  assert.deepEqual(heldTitles(store), ["large file"]);
+});
+
+test("a post whose upload breaks off waits for someone to look, and the next one goes out", async t => {
+  useClock(t);
+  const { store, adapter, worker } = boot(t, tempDir(t));
+  addChannel(store);
+  const broken = addPost(store, "breaks off", at(-2));
+  addPost(store, "next", at(-1));
+  const publish = adapter.respond;
+  adapter.respond = job => {
+    if (job.id === broken.id) throw new Error("net::ERR_CONNECTION_RESET");
+    return publish(job);
+  };
+  await worker.runDueJobs();
+  await worker.runDueJobs();
+  assert.deepEqual(adapter.sent, ["breaks off", "next"]);
+  const stopped = store.getJob(broken.id)!;
+  assert.equal(stopped.status, "needs_human_action");
+  assert.match(stopped.lastError ?? "", /^Check on the platform whether this post is public.*ERR_CONNECTION_RESET/);
+
+  adapter.respond = publish;
+  assert.equal((await worker.runSingleJob(stopped)).status, "published");
+});
+
+test("a dry run that breaks off says so and changes nothing", async t => {
+  useClock(t);
+  const { store, adapter, worker } = boot(t, tempDir(t));
+  addChannel(store);
+  const { id } = addPost(store, "only checked", at(-1));
+  const before = store.getJob(id)!;
+  adapter.execute = async () => {
+    throw new Error("Browser closed");
+  };
+  await assert.rejects(worker.runSingleJob(before, { dryRun: true }), /Browser closed/);
+  assert.deepEqual(store.getJob(id), before);
+});
+
 test("a limit does not count posts that just went on hold", async t => {
   const dir = tempDir(t);
   missOnePost(t, dir);
@@ -682,6 +778,44 @@ test("a post that was cancelled during an earlier upload does not go out", async
   assert.equal((await worker.runDueJobs()).length, 1);
   assert.deepEqual(adapter.sent, ["first"]);
   assert.equal(statusOf(store, "second"), "cancelled");
+});
+
+test("a failed upload does not bring back a post that was cancelled in the meantime", async t => {
+  useClock(t);
+  const { store, adapter, scheduler } = boot(t, tempDir(t));
+  addChannel(store);
+  const ends: Record<string, ExecutionResult> = {
+    "times out": { status: "failed", message: "Request timed out" },
+    "is signed out": { status: "needs_login", message: "Logged out" },
+    "is deleted": { status: "failed", message: "Request timed out" },
+    "goes out": { status: "published", message: "Recorded." },
+  };
+  for (const title of Object.keys(ends)) addPost(store, title, at(1));
+  adapter.respond = job => {
+    if (job.title === "is deleted") store.deleteJob(job.id);
+    else store.updateJob(job.id, { status: "cancelled" });
+    return ends[job.title];
+  };
+  store.setSetting("auto_scheduler_enabled", "true");
+  scheduler.start();
+  await runFor(t, 5);
+  // Signing in puts posts back in the queue that wait for it.
+  store.saveSessionCheck({
+    channelId: "studio",
+    platform: "discord",
+    status: "signed_in",
+    expectedHandle: "studio",
+    checkedAt: new Date().toISOString(),
+  });
+  await runFor(t, 60);
+  assert.deepEqual(adapter.sent, Object.keys(ends));
+  assert.equal(statusOf(store, "times out"), "cancelled");
+  assert.equal(statusOf(store, "is signed out"), "cancelled");
+  assert.equal(statusOf(store, "is deleted"), undefined);
+  // What is public is public, whatever someone wanted.
+  assert.equal(statusOf(store, "goes out"), "published");
+  const timedOut = store.listJobs().find(job => job.title === "times out")!;
+  assert.deepEqual(store.listAttempts(timedOut.id).map(attempt => attempt.outcome), ["failed"]);
 });
 
 test("a post that signing in puts back in the queue is held too, unless someone asked for it", async t => {
@@ -753,7 +887,10 @@ test("an import after a long break holds what was due before it", async t => {
   const dir = tempDir(t);
   missOnePost(t, dir);
   const { store, scheduler } = boot(t, dir);
+  const alerts = collectAlerts(t, store);
   scheduler.start();
+  await runFor(t, 1);
+  assert.deepEqual(alerts.map(alert => alert.count), [1]);
   const deliverable = (title: string, publishAt: string): PublishingManifest["deliverables"][number] => ({
     channelId: "studio",
     videoId: title,
@@ -779,6 +916,8 @@ test("an import after a long break holds what was due before it", async t => {
   assert.deepEqual(heldTitles(store), ["due before", "missed"]);
   assert.equal(statusOf(store, "known as public"), "published");
   assert.equal(statusOf(store, "due later"), "queued");
+  await runFor(t, 5);
+  assert.deepEqual(alerts.map(alert => alert.count), [1, 2]);
 });
 
 test("moving or retrying a held post does not release it", async t => {
@@ -821,9 +960,15 @@ test("new feed items are held once after a long break", async t => {
 
   const { store, scheduler } = boot(t, dir);
   scheduler.start();
+  store.upsertWebhook({ name: "Alerts", targetUrl: "https://example.invalid/alerts", events: ["job.held"], enabled: true });
   let feedXml = "";
   let feedStatus = 503;
-  t.mock.method(globalThis, "fetch", async () => new Response(feedXml, { status: feedStatus }));
+  let alerts = 0;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url.endsWith("/feed.xml")) return new Response(feedXml, { status: feedStatus });
+    alerts += 1;
+    return new Response("ok");
+  });
   const sync = () => syncRssFeed(store, store.listRssFeeds()[0]);
   assert.match((await sync()).error ?? "", /503/);
   feedStatus = 200;
@@ -833,6 +978,7 @@ test("new feed items are held once after a long break", async t => {
   feedXml = "<rss><item><guid>a</guid><title>Item A</title></item></rss>";
   assert.deepEqual(await sync(), { feedId: store.listRssFeeds()[0].id, queued: 0, held: 1, itemsSeen: 1 });
   assert.equal(statusOf(store, "Item A"), "held");
+  assert.equal(alerts, 1);
   // Feed posts do not go out late by themselves. Whoever releases one wants exactly that.
   const [itemA] = store.listJobs({ status: "held" });
   assert.equal(itemA.publishNowIfPastSlot, false);
@@ -872,17 +1018,31 @@ test("an alert goes out once for all held posts, also while Auto-Post is paused"
   scheduler.setEnabled(false);
   addPost(store, "second", at(90));
   store.db.prepare("UPDATE jobs SET created_at = ?").run(at(0));
-  store.upsertWebhook({ name: "Alerts", targetUrl: "https://example.invalid/alerts", events: ["job.held"], enabled: true });
-  const alerts: Array<{ count: number; message: string }> = [];
-  t.mock.method(globalThis, "fetch", async (_url: unknown, init: { body: string }) => {
-    alerts.push((JSON.parse(init.body) as { data: { count: number; message: string } }).data);
-    return new Response("ok");
-  });
+  const alerts = collectAlerts(t, store);
   scheduler.start();
   await runFor(t, 10);
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0].count, 2);
   assert.match(alerts[0].message, /2 posts are on hold.*did not go out by themselves/);
+});
+
+test("posts that go on hold while an alert is on its way get their own", async t => {
+  const dir = tempDir(t);
+  missOnePost(t, dir);
+  const { store, scheduler } = boot(t, dir);
+  store.upsertWebhook({ name: "Alerts", targetUrl: "https://example.invalid/alerts", events: ["job.held"], enabled: true });
+  const counts: number[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: { body: string }) => {
+    counts.push((JSON.parse(init.body) as { data: { count: number } }).data.count);
+    if (counts.length === 1) {
+      addPost(store, "second", at(90), { status: "held" });
+      store.requestHeldAlert();
+    }
+    return new Response("ok");
+  });
+  scheduler.start();
+  await runFor(t, 10);
+  assert.deepEqual(counts, [1, 2]);
 });
 
 test("an alert that nobody accepted goes out again, also after a restart", async t => {
@@ -987,7 +1147,8 @@ test("REST lists, releases and cancels held posts and blocks the ways around", a
   }
   assert.equal((await call("POST", `/api/jobs/${ids.get("one")}/run`, { dryRun: true })).status, 200);
   assert.equal((await call("PATCH", `/api/jobs/${ids.get("one")}`, { title: "one", publishAt: at(61) })).status, 200);
-  await call("POST", "/api/jobs/bulk", { action: "retry", jobIds: [...ids.values()] });
+  const retry = await call("POST", "/api/jobs/bulk", { action: "retry", jobIds: [...ids.values()] });
+  assert.deepEqual([retry.body.affected, retry.body.onHold], [0, 3]);
   await call("POST", "/api/scheduler", { runNow: true });
   assert.deepEqual(heldTitles(store), ["one", "three", "two"]);
   assert.deepEqual(adapter.sent, []);

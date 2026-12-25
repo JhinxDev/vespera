@@ -1345,7 +1345,9 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 400, { ok: false, error: "Unsupported bulk action." });
           return;
         }
-        sendJson(res, 200, { ok: true, action, affected });
+        // Neither a retry nor a new time takes a post off hold, so say how many stay there.
+        const onHold = jobIds.filter(id => store.getJob(id)?.status === "held").length;
+        sendJson(res, 200, { ok: true, action, affected, onHold });
         return;
       }
 

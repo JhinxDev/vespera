@@ -248,22 +248,17 @@ export function QueueView({
         body.targetDate = rescheduleDate;
         body.publishAt = buildChannelZonedIso(rescheduleDate, rescheduleTime, tz);
       }
-      const res = await api.post<{ ok: boolean; affected: number }>("/api/jobs/bulk", body);
-      // Neither a retry nor a new time takes a post off hold.
-      const stillHeld =
-        action === "retry" || action === "reschedule"
-          ? data.jobs.filter(j => j.status === "held" && targetIds.includes(j.id)).length
-          : 0;
+      const res = await api.post<{ ok: boolean; affected: number; onHold: number }>("/api/jobs/bulk", body);
       setSelectedGroupKeys([]);
       setRescheduleOpen(false);
       await onRefresh();
       const updated = `Updated ${res.affected} platform slot(s).`;
-      if (stillHeld > 0) {
+      if (res.onHold > 0) {
         onNotify(
           "warning",
-          stillHeld === 1
+          res.onHold === 1
             ? `${updated} 1 post stays on hold until you release it.`
-            : `${updated} ${stillHeld} posts stay on hold until you release them.`,
+            : `${updated} ${res.onHold} posts stay on hold until you release them.`,
         );
       } else {
         onNotify(res.affected > 0 ? "success" : "info", updated);

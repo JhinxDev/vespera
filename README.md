@@ -144,8 +144,8 @@ You change the limit under **Automations > Watchdog & Sync > Hold Missed Posts**
 
 To put back a backup of the database:
 
-1. Stop Vespera and replace `vespera.sqlite` in the data folder.
-2. Delete `vespera.sqlite-wal` and `vespera.sqlite-shm` if they are there. They belong to the newer database.
+1. Stop Vespera. Move `vespera.sqlite` out of the data folder, and also `vespera.sqlite-wal` and `vespera.sqlite-shm` if they are there. Those two belong to the newer database and must not stay.
+2. Copy `vespera.sqlite` from the backup into the data folder. If the backup has a `vespera.sqlite-wal` next to it, copy that one too, because it holds the latest changes.
 3. Start Vespera 1.13 or newer. Overdue posts go on hold.
 4. Check which of them are public already, then release or cancel them.
 

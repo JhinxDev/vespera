@@ -614,7 +614,8 @@ export interface SchedulerStatus {
   lastTickAt?: string;
   lastRunCount: number;
   lastError?: string;
-  dueCount?: number;
+  /** Posts that go out as soon as Auto-Post is on. */
+  dueCount: number;
   overdueCount?: number;
   lastBreak?: OfflineBreak;
 }
