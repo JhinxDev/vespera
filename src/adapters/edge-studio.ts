@@ -993,7 +993,7 @@ async function waitForPlatformHydration(page: Page, platform: string): Promise<v
   };
   const sel = selectorMap[platform] ?? "main, form, body";
   await page.locator(sel).first().waitFor({ state: "attached", timeout: 12_000 }).catch(() => {});
-  await page.waitForFunction(() => (document.body?.innerText ?? "").trim().length > 25, { timeout: 8_000 }).catch(() => {});
+  await page.waitForFunction(() => (document.body?.innerText ?? "").trim().length > 25, undefined, { timeout: 8_000 }).catch(() => {});
   await page.waitForTimeout(1200);
 }
 

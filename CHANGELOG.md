@@ -5,6 +5,7 @@ All notable changes to Vespera are documented in this file.
 ## Unreleased
 
 - **Dependency Updates & README Header**: updated `typescript` to `7.1.2`, `playwright` to `1.66.1`, `lucide-react` to `1.94.0`, `@types/react` to `19.3.4`, and `tsx` to `4.23.16`, and brought the README header in line with the public repository standard.
+- **Platform Page Wait Limit**: the 8 second limit on waiting for a social platform page to show its content is now applied. It was passed in the wrong position, so slow pages could hold a check for the full 30 second default.
 
 ## 1.12.0 - 2026-12-20
 
