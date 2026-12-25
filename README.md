@@ -1,25 +1,32 @@
-<div align="center">
+<p align="center">
+  <img src="web/public/vespera-icon.svg" width="88" height="88" alt="Vespera" />
+</p>
 
-<img src="web/public/vespera-icon.svg" width="96" height="96" alt="Vespera icon" />
+<h1 align="center">Vespera</h1>
 
-# Vespera
+<p align="center">
+  <strong>Self-hosted, zero-subscription social media publishing workbench, direct video uploader, and AI/MCP creator studio.</strong>
+</p>
 
-**Self-hosted, zero-subscription social media publishing workbench, direct video uploader, and AI/MCP creator studio.**
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-FF3B5C?style=flat-square" alt="License: MIT" /></a>
+  <a href="https://github.com/JhinxDev/vespera/releases/latest"><img src="https://img.shields.io/github/v/release/JhinxDev/vespera?style=flat-square&color=7C5CFF" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/status-Beta-7C5CFF?style=flat-square" alt="Status: Beta" />
+  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D24.0.0-339933?style=flat-square" alt="Node.js 24+" /></a>
+  <a href="https://github.com/JhinxDev/vespera/actions/workflows/ci.yml"><img src="https://github.com/JhinxDev/vespera/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="https://github.com/JhinxDev/vespera/pkgs/container/vespera"><img src="https://img.shields.io/badge/ghcr.io-jhinxdev%2Fvespera-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Container" /></a>
+</p>
 
-[![MIT License](https://img.shields.io/badge/license-MIT-FF3B5C?style=flat-square)](LICENSE)
-![Status: Beta](https://img.shields.io/badge/status-Beta-7C5CFF?style=flat-square)
-[![Node.js >=24](https://img.shields.io/badge/Node.js-%3E%3D24.0.0-339933?style=flat-square)](https://nodejs.org/)
-[![Container](https://img.shields.io/badge/ghcr.io-jhinxdev%2Fvespera-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/JhinxDev/vespera/pkgs/container/vespera)
-[![Latest Release](https://img.shields.io/github/v/release/JhinxDev/vespera?style=flat-square&color=7C5CFF)](https://github.com/JhinxDev/vespera/releases/latest)
-[![CI](https://github.com/JhinxDev/vespera/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/JhinxDev/vespera/actions/workflows/ci.yml)
+<p align="center">
+  <a href="#quick-start-docker">Quick Start</a> ·
+  <a href="#connecting-platforms-live-browser-session-sync--oauth2">Connecting Platforms</a> ·
+  <a href="#api--mcp-highlights">API &amp; MCP</a> ·
+  <a href="https://github.com/JhinxDev/vespera/pkgs/container/vespera">GHCR Package</a> ·
+  <a href="https://github.com/JhinxDev/vespera/releases/latest">Releases</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
-[Quick Start](#quick-start-docker) · [Connecting Platforms](#connecting-platforms-live-browser-session-sync--oauth2) · [API & MCP](#api--mcp-highlights) · [GHCR Package](https://github.com/JhinxDev/vespera/pkgs/container/vespera) · [Releases](https://github.com/JhinxDev/vespera/releases/latest)
-
-</div>
-
----
-
-Built as a **Beta early release** with Node.js 24 (`node:sqlite`), Playwright Chromium/Edge contexts, React 19, Tailwind CSS v4, a REST + HMAC-SHA256 Webhook API, and an MCP stdio server (`vespera_*`).
+**Vespera** is a workbench for scheduling and uploading videos and posts to YouTube, TikTok, Instagram, X and other platforms from your own server, with a REST API and an MCP server for AI agents. It is a Beta early release that runs locally or in a lightweight Docker container backed by SQLite, so media, job history and sessions stay on your own hardware and no accounts or credentials are bundled. Built by a solo developer; report edge cases or bugs on [GitHub Issues](https://github.com/JhinxDev/vespera/issues).
 
 ![Vespera Overview](docs/vespera-overview.png)
 
@@ -116,7 +123,7 @@ npm run mcp                        # Start stdio MCP server for AI agents
 
 - **Scheduler:** `GET /api/scheduler` and `POST /api/scheduler` (`{ enabled, runNow, dryRun }`)
 - **Direct Media Upload:** `POST /api/media/upload?kind=video|cover&filename=<name>`
-- **Live Browser (noVNC):** `GET /api/live-browser`, `POST /api/live-browser/start`, `POST /api/live-browser/stop`, and `/live-browser/`
+- **Live Browser (KasmVNC, noVNC fallback):** `GET /api/live-browser`, `POST /api/live-browser/start`, `POST /api/live-browser/stop`, and `/live-browser/`
 - **Session State Sync:** `POST /api/channels/:id/session-state` (requires Bearer API token)
 - **OAuth2:** `GET /api/oauth/config`, `GET /api/oauth/:platform/start?channelId=<id>`
 - **Webhooks & API Keys:** Outbound HMAC-SHA256 headers (`X-Vespera-Event`, `X-Vespera-Signature`) and scoped `vsp_live_*` Bearer keys
