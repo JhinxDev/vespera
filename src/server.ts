@@ -12,7 +12,7 @@ import {
 import { normalizeYouTubeBenchmarkHandle, syncChannelBenchmark } from "./analytics/benchmarks.js";
 import { collectChannelAnalytics } from "./analytics/collector.js";
 import { buildVideoIntelligence } from "./analytics/intelligence.js";
-import { dispatchWebhookEvent, sendTestWebhook, syncRssFeed } from "./automations/engine.js";
+import { announceHeldPosts, dispatchWebhookEvent, sendTestWebhook, syncRssFeed } from "./automations/engine.js";
 import { generateCommentReplySuggestions } from "./comments/ai-replies.js";
 import {
   reactToChannelComment,
@@ -21,6 +21,7 @@ import {
 } from "./comments/collector.js";
 import type { RuntimeConfig } from "./config.js";
 import type { VesperaStore } from "./db.js";
+import { changeHeldPosts, getHeldPosts, HELD_POST_MESSAGE, type HeldPostsAction } from "./held-posts.js";
 import {
   buildOAuthStartUrl,
   getOAuthProviderStatus,
@@ -43,6 +44,7 @@ import type {
   LearningCategory,
   LearningConfidence,
   LearningStatus,
+  OfflineBreak,
   PublishingManifest,
   SessionCheckResult,
   YouTubeVisibility,
@@ -152,6 +154,8 @@ export interface SchedulerStatus {
   lastError?: string;
   dueCount: number;
   overdueCount: number;
+  heldCount: number;
+  lastBreak?: OfflineBreak;
 }
 
 export interface SchedulerManager {
@@ -190,7 +194,19 @@ export function createSchedulerManager(
     lastError,
     dueCount: store.countDueQueuedJobs(),
     overdueCount: store.countOverdueQueuedJobs(),
+    heldCount: store.countHeldJobs(),
+    lastBreak: store.getLastBreak(),
   });
+
+  // Not part of tick(): that one does nothing while Auto-Post is paused or an upload is running, and
+  // Vespera is not off during that time.
+  function checkIn(): void {
+    try {
+      void announceHeldPosts(store, store.checkIn());
+    } catch (err) {
+      console.error(`[scheduler] check-in error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
 
   async function tick(opts: { forceRun?: boolean; dryRun?: boolean } = {}): Promise<{ ran: number; results: unknown[] }> {
     if (running) return { ran: 0, results: [] };
@@ -252,7 +268,9 @@ export function createSchedulerManager(
       intervalSeconds = Math.max(10, Math.round(intervalMs / 1000));
       if (timer) clearInterval(timer);
       if (startupTimer) clearTimeout(startupTimer);
+      checkIn();
       timer = setInterval(() => {
+        checkIn();
         void tick();
       }, intervalMs);
       timer.unref?.();
@@ -1315,6 +1333,20 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         return;
       }
 
+      // ---------------- Held posts ----------------
+
+      if (pathname === "/api/held-posts" && method === "GET") {
+        sendJson(res, 200, { ok: true, ...getHeldPosts(store) });
+        return;
+      }
+
+      const heldActionMatch = /^\/api\/held-posts\/(release|cancel)$/.exec(pathname);
+      if (heldActionMatch && method === "POST") {
+        const body = await readBodyJson<{ jobIds?: string[]; all?: boolean }>(req);
+        sendJson(res, 200, { ok: true, ...changeHeldPosts(store, heldActionMatch[1] as HeldPostsAction, body) });
+        return;
+      }
+
       const jobMatch = /^\/api\/jobs\/([a-zA-Z0-9_-]+)$/.exec(pathname);
       if (jobMatch && method === "GET") {
         const job = store.getJob(jobMatch[1]);
@@ -1328,7 +1360,24 @@ export function createVesperaServer(deps: ServerDependencies): Server {
 
       if (jobMatch && method === "PATCH") {
         const body = await readBodyJson<Record<string, unknown>>(req);
-        const updated = store.updateJob(jobMatch[1], {
+        const current = store.getJob(jobMatch[1]);
+        if (!current) {
+          sendJson(res, 404, { ok: false, error: "Job not found" });
+          return;
+        }
+        const isHeld = current.status === "held";
+        if (isHeld && (body.status === "queued" || body.status === "running")) {
+          sendJson(res, 409, { ok: false, error: HELD_POST_MESSAGE });
+          return;
+        }
+        if (!isHeld && body.status === "held") {
+          sendJson(res, 400, { ok: false, error: "Vespera puts posts on hold by itself. Use 'draft' to keep a post back." });
+          return;
+        }
+        const backInQueue = body.status === "queued" && current.status !== "queued";
+        const newTime = body.publishAt !== undefined && String(body.publishAt) !== current.publishAt;
+        const updated = store.updateJob(current.id, {
+          confirmedAt: !isHeld && (backInQueue || newTime) ? new Date().toISOString() : undefined,
           title: body.title !== undefined ? String(body.title) : undefined,
           status: body.status !== undefined ? (String(body.status) as JobStatus) : undefined,
           targetDate: body.targetDate !== undefined ? String(body.targetDate) : undefined,
@@ -1358,9 +1407,15 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 404, { ok: false, error: "Job not found" });
           return;
         }
-        assertNoLiveBrowserCollision(job.channelId);
         const body = await readBodyJson<{ dryRun?: boolean; headless?: boolean }>(req);
-        const result = await worker.runSingleJob(job, {
+        if (job.status === "held" && !body.dryRun) {
+          sendJson(res, 409, { ok: false, error: HELD_POST_MESSAGE });
+          return;
+        }
+        assertNoLiveBrowserCollision(job.channelId);
+        // Someone asks for this post right now, so an automatic retry of it must not end up on hold.
+        const requested = body.dryRun ? job : { ...job, confirmedAt: new Date().toISOString() };
+        const result = await worker.runSingleJob(requested, {
           dryRun: Boolean(body.dryRun),
           headless: body.headless,
         });

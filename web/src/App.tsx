@@ -37,6 +37,7 @@ import { NewChannelModal } from "./components/NewChannelModal";
 import { NewPostModal } from "./components/NewPostModal";
 import { NotificationCenter } from "./components/NotificationCenter";
 import { OverviewView } from "./components/OverviewView";
+import { describeRelease, HELD_POSTS_ID, HeldPostsNotice } from "./components/HeldPostsNotice";
 import { PlatformIcon } from "./components/PlatformIcon";
 import { QueueView, type QueueStatusFilter } from "./components/QueueView";
 import { ToastStack, type ToastItem, type ToastTone } from "./components/ToastStack";
@@ -106,6 +107,13 @@ export function App() {
       return localStorage.getItem("vespera-sidebar-collapsed") === "true";
     } catch {
       return false;
+    }
+  });
+  const [heldNoticeHiddenFor, setHeldNoticeHiddenFor] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem("vespera-held-notice-hidden-for");
+    } catch {
+      return null;
     }
   });
   const [data, setData] = useState<BootstrapPayload | null>(null);
@@ -297,6 +305,22 @@ export function App() {
   const overdueQueuedCount = useMemo(() => {
     return groupedAllVideos.filter(g => g.isOverdue).length;
   }, [groupedAllVideos]);
+
+  const heldJobs = useMemo(() => (data?.jobs ?? []).filter(j => j.status === "held"), [data]);
+  // Hiding the notice lasts until another post goes on hold.
+  const newestHeldAt = heldJobs.reduce((newest, j) => (j.heldAt && j.heldAt > newest ? j.heldAt : newest), "");
+  const heldNoticeOpen = heldNoticeHiddenFor !== newestHeldAt;
+
+  function setHeldNoticeOpen(open: boolean) {
+    const hiddenFor = open ? null : newestHeldAt;
+    setHeldNoticeHiddenFor(hiddenFor);
+    try {
+      if (hiddenFor === null) localStorage.removeItem("vespera-held-notice-hidden-for");
+      else localStorage.setItem("vespera-held-notice-hidden-for", hiddenFor);
+    } catch {
+      // Ignore storage failures.
+    }
+  }
 
   const attentionGroups = useMemo(() => {
     return groupedAllVideos.filter(g => g.hasAttention);
@@ -735,6 +759,7 @@ export function App() {
               <NotificationCenter
                 data={data}
                 attentionJobsCount={attentionGroups.length}
+                heldJobsCount={heldJobs.length}
                 brokenConnectionsCount={brokenConnections.length}
                 onNavigateComments={(chId, focusId) => {
                   if (chId) selectWorkspace(chId);
@@ -746,6 +771,10 @@ export function App() {
                   navigateView("queue");
                 }}
                 onNavigateChannels={() => navigateView("channels")}
+                onShowHeldPosts={() => {
+                  setHeldNoticeOpen(true);
+                  document.getElementById(HELD_POSTS_ID)?.focus();
+                }}
                 onNotify={pushToast}
                 onRefresh={() => loadData(false)}
               />
@@ -778,6 +807,17 @@ export function App() {
             <div className="mb-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-[13px] text-rose-300">
               {error}
             </div>
+          )}
+
+          {data && (
+            <HeldPostsNotice
+              data={data}
+              open={heldNoticeOpen}
+              onToggle={() => setHeldNoticeOpen(!heldNoticeOpen)}
+              onSelectJob={setSelectedJob}
+              onNotify={pushToast}
+              onRefresh={() => loadData(false)}
+            />
           )}
 
           {data && !data.scheduler?.enabled && overdueQueuedCount > 0 && (
@@ -1085,6 +1125,7 @@ export function App() {
         platformDef={activePlatformDef}
         siblingJobs={selectedSiblingJobs}
         platforms={data?.platforms}
+        releaseHint={data && selectedJob ? describeRelease([selectedJob], data) : undefined}
         onSwitchJob={setSelectedJob}
         onClose={() => setSelectedJob(null)}
         onOpenLiveBrowser={setLiveSession}

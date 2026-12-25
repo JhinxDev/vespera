@@ -69,6 +69,8 @@ export function statusColorClasses(status: string): string {
       return "bg-emerald-500/12 text-emerald-400 border-emerald-500/30";
     case "scheduled":
       return "bg-sky-500/12 text-sky-400 border-sky-500/30";
+    case "held":
+      return "bg-[var(--status-violet)]/12 text-[var(--status-violet)] border-[var(--status-violet)]/30";
     case "queued":
     case "draft":
     case "unconnected":

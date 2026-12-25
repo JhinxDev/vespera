@@ -23,21 +23,27 @@ export function jobUrgencyRank(status: JobStatus): number {
       return 0;
     case "failed":
       return 1;
-    case "running":
+    case "held":
       return 2;
-    case "queued":
+    case "running":
       return 3;
-    case "scheduled":
+    case "queued":
       return 4;
-    case "draft":
+    case "scheduled":
       return 5;
-    case "published":
+    case "draft":
       return 6;
-    case "cancelled":
+    case "published":
       return 7;
-    default:
+    case "cancelled":
       return 8;
+    default:
+      return 9;
   }
+}
+
+export function jobStatusLabel(status: JobStatus): string {
+  return status === "held" ? "on hold" : status.replace(/_/g, " ");
 }
 
 export function statusDotClass(status: JobStatus): string {
@@ -46,6 +52,8 @@ export function statusDotClass(status: JobStatus): string {
       return "bg-emerald-400";
     case "scheduled":
       return "bg-sky-400";
+    case "held":
+      return "bg-[var(--status-violet)]";
     case "queued":
       return "bg-amber-400";
     case "running":
@@ -78,6 +86,7 @@ export interface VideoGroup {
   status: JobStatus;
   hasAttention: boolean;
   hasFailed: boolean;
+  hasHeld: boolean;
   hasQueued: boolean;
   hasPublished: boolean;
   hasDraft: boolean;
@@ -126,6 +135,7 @@ export function groupJobsByVideo(jobs: PublishJob[], nowMs = Date.now()): VideoG
     );
     const hasAttention = issueJobs.length > 0;
     const hasFailed = activeJobs.some(j => j.status === "failed");
+    const hasHeld = activeJobs.some(j => j.status === "held");
     const hasQueued = activeJobs.some(
       j => j.status === "queued" || j.status === "scheduled" || j.status === "running",
     );
@@ -165,6 +175,7 @@ export function groupJobsByVideo(jobs: PublishJob[], nowMs = Date.now()): VideoG
       status,
       hasAttention,
       hasFailed,
+      hasHeld,
       hasQueued,
       hasPublished,
       hasDraft,

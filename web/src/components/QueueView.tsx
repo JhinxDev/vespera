@@ -14,6 +14,7 @@ import {
   buildVideoMetricIndex,
   formatCompactMetric,
   groupJobsByVideo,
+  jobStatusLabel,
   jobUrgencyRank,
   resolveGroupPerformance,
   statusDotClass,
@@ -34,7 +35,7 @@ interface Props {
   onRefresh: () => Promise<void>;
 }
 
-export type QueueStatusFilter = "all" | "queued" | "published" | "attention" | "failed" | "draft" | "cancelled";
+export type QueueStatusFilter = "all" | "queued" | "held" | "published" | "attention" | "failed" | "draft" | "cancelled";
 
 export function QueueView({
   data,
@@ -112,6 +113,7 @@ export function QueueView({
 
   const queueCounts = useMemo(() => {
     let queued = 0;
+    let held = 0;
     let published = 0;
     let attention = 0;
     let failed = 0;
@@ -130,14 +132,16 @@ export function QueueView({
       } else if (g.status === "published") {
         published += 1;
       }
+      if (g.hasHeld) held += 1;
       if (g.hasAttention) attention += 1;
       if (g.hasFailed) failed += 1;
       if (g.hasDraft) draft += 1;
     }
 
     return {
-      all: queued + published + draft + attention,
+      all: groupedVideos.length - cancelled,
       queued,
+      held,
       published,
       attention,
       failed,
@@ -160,6 +164,7 @@ export function QueueView({
 
         if (statusFilter === "attention" && !g.hasAttention) return false;
         else if (statusFilter === "queued" && !g.hasQueued) return false;
+        else if (statusFilter === "held" && !g.hasHeld) return false;
         else if (statusFilter === "published" && (g.status !== "published" || g.hasQueued || g.hasAttention)) return false;
         else if (statusFilter === "failed" && !g.hasFailed) return false;
         else if (statusFilter === "draft" && !g.hasDraft) return false;
@@ -177,7 +182,7 @@ export function QueueView({
         const ra = jobUrgencyRank(a.status);
         const rb = jobUrgencyRank(b.status);
         if (ra !== rb) return ra - rb;
-        if (ra <= 5) return a.publishAt.localeCompare(b.publishAt);
+        if (ra <= jobUrgencyRank("draft")) return a.publishAt.localeCompare(b.publishAt);
         return b.publishAt.localeCompare(a.publishAt);
       });
   }, [groupedVideos, query, statusFilter, channelById]);
@@ -390,7 +395,7 @@ export function QueueView({
                   key={j.id}
                   type="button"
                   onClick={() => onSelectJob(j)}
-                  title={`${pDef?.name ?? j.platform} (${j.handle}) · ${j.status.replace(/_/g, " ")}`}
+                  title={`${pDef?.name ?? j.platform} (${j.handle}) · ${jobStatusLabel(j.status)}`}
                   className="vsp-transition relative rounded p-0.5 hover:bg-[var(--bg-elevated)]"
                 >
                   <PlatformIcon platformId={j.platform} platform={pDef} size="sm" />
@@ -437,7 +442,7 @@ export function QueueView({
             className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold uppercase ${statusColorClasses(group.status)}`}
           >
             {badgePrefix}
-            {group.status === "published" ? "Live" : group.status.replace(/_/g, " ")}
+            {group.status === "published" ? "Live" : jobStatusLabel(group.status)}
           </button>
         </div>
       </div>
@@ -447,6 +452,9 @@ export function QueueView({
   const filterTabs: Array<{ id: QueueStatusFilter; label: string; count: number }> = [
     { id: "all", label: "All", count: queueCounts.all },
     { id: "queued", label: "Queued", count: queueCounts.queued },
+    ...(queueCounts.held > 0 || statusFilter === "held"
+      ? [{ id: "held" as const, label: "On Hold", count: queueCounts.held }]
+      : []),
     { id: "published", label: "Published", count: queueCounts.published },
     ...(queueCounts.attention > 0 || statusFilter === "attention"
       ? [{ id: "attention" as const, label: "Needs Attention", count: queueCounts.attention }]
@@ -729,7 +737,7 @@ export function QueueView({
                 className="h-4 w-4 rounded accent-[var(--accent-primary)]"
               />
               <span className="text-sm font-semibold capitalize text-[var(--text-primary)]">
-                {statusFilter.replace(/_/g, " ")} ({rows.length})
+                {statusFilter === "held" ? "On Hold" : statusFilter} ({rows.length})
               </span>
             </div>
             <span className="font-mono-num text-xs text-[var(--text-muted)]">

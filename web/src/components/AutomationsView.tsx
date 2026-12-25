@@ -1,4 +1,4 @@
-import { Bell, Plus, RefreshCw, Send, ShieldCheck, Sparkles, Trash2 } from "lucide-react";
+import { Bell, CirclePause, Plus, RefreshCw, Send, ShieldCheck, Sparkles, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, formatRelativeTime } from "../api";
 import type { AiProviderKind, AutomationSettings, BootstrapPayload } from "../types";
@@ -15,6 +15,7 @@ const WEBHOOK_EVENT_OPTIONS = [
   { id: "job.failed", label: "Job Failed" },
   { id: "job.needs_login", label: "Needs Login" },
   { id: "job.needs_human_action", label: "Needs Action / 2FA" },
+  { id: "job.held", label: "Posts On Hold" },
   { id: "job.retrying", label: "Auto-Retry Scheduled" },
   { id: "session.expired", label: "Session Expired (Watchdog)" },
   { id: "session.challenge", label: "Session Challenge" },
@@ -44,6 +45,7 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
     commentsAutoSyncEnabled: data.automationSettings?.commentsAutoSyncEnabled ?? true,
     commentsAutoSyncMinutes: data.automationSettings?.commentsAutoSyncMinutes ?? 60,
     commentsAutoSyncLastAt: data.automationSettings?.commentsAutoSyncLastAt,
+    holdAfterOfflineMinutes: data.automationSettings?.holdAfterOfflineMinutes ?? 30,
   }));
   const [watchdogBusy, setWatchdogBusy] = useState(false);
 
@@ -73,7 +75,7 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
   const [rssChannel, setRssChannel] = useState(data.channels[0]?.id ?? "");
   const [hookName, setHookName] = useState("");
   const [hookUrl, setHookUrl] = useState("");
-  const [hookEvents, setHookEvents] = useState<string[]>(["job.failed", "job.needs_login", "session.expired", "job.needs_human_action"]);
+  const [hookEvents, setHookEvents] = useState<string[]>(["job.failed", "job.needs_login", "session.expired", "job.needs_human_action", "job.held"]);
   const [testingHookId, setTestingHookId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -172,6 +174,7 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
         rssAutoSyncMinutes: settingsDraft.rssAutoSyncMinutes,
         commentsAutoSyncEnabled: settingsDraft.commentsAutoSyncEnabled,
         commentsAutoSyncMinutes: settingsDraft.commentsAutoSyncMinutes,
+        holdAfterOfflineMinutes: settingsDraft.holdAfterOfflineMinutes,
       });
       await onRefresh();
       onNotify("success", "Saved Watchdog & Sync automation settings.");
@@ -377,6 +380,31 @@ export function AutomationsView({ data, onNotify, onRefresh }: Props) {
                     max={1440}
                     value={settingsDraft.commentsAutoSyncMinutes}
                     onChange={e => setSettingsDraft(s => ({ ...s, commentsAutoSyncMinutes: Number(e.target.value) || 60 }))}
+                    className="vsp-input w-16 rounded-lg px-2 py-1 text-center text-xs"
+                  />
+                  <span className="text-[var(--text-muted)]">min</span>
+                </div>
+              </div>
+
+              <div className="vsp-subcard flex flex-wrap items-center justify-between gap-3 p-3.5">
+                <div className="flex items-center gap-2.5">
+                  <CirclePause className="h-4 w-4 shrink-0 text-[var(--status-violet)]" aria-hidden="true" />
+                  <div>
+                    <div className="font-semibold text-[var(--text-primary)]">Hold Missed Posts</div>
+                    <div className="text-xs text-[var(--text-secondary)]">
+                      When Vespera was off for longer than this, posts that came due wait until you release them.
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 tabular-nums">
+                  <span className="text-[var(--text-muted)]">After</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={10080}
+                    aria-label="Hold missed posts after this many minutes off"
+                    value={settingsDraft.holdAfterOfflineMinutes}
+                    onChange={e => setSettingsDraft(s => ({ ...s, holdAfterOfflineMinutes: Number(e.target.value) || 30 }))}
                     className="vsp-input w-16 rounded-lg px-2 py-1 text-center text-xs"
                   />
                   <span className="text-[var(--text-muted)]">min</span>

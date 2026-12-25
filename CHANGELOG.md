@@ -4,6 +4,11 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.13.0 - 2026-12-25
+
+- **Missed Posts Go on Hold**: a restored backup or a long outage can no longer publish old posts by itself. Vespera now saves every minute that it is running. If it was off for longer than 30 minutes (`Hold Missed Posts` under `Automations`, 5 minutes to 7 days), every waiting post that came due before the start goes on hold and stays there, also after more restarts, until you release or cancel it. The scheduler, `Run Due`, the CLI `worker` command and `vespera_run_due_jobs` all skip posts on hold. After a short restart, posts go out as before. Missed repeats are skipped, and new RSS items found after such a break go on hold too.
+- **Release or Cancel Everywhere**: a notice in the web app lists the posts on hold by video and platform and asks before it releases or cancels anything. The queue has an `On Hold` tab, and the bell, calendar, overview and post drawer show the new status. The same actions are available over REST (`GET /api/held-posts`, `POST /api/held-posts/release`, `POST /api/held-posts/cancel`), CLI (`held`, `release-held`, `cancel-held`, all with `--json`) and MCP (`vespera_list_held_posts`, `vespera_release_held_posts`, `vespera_cancel_held_posts`). Webhooks can report the new event `job.held`.
+- **First Start After This Update**: posts that are already overdue go on hold once, because older versions did not save when they last ran. A backup made with 1.12 or older also brings back a version that holds nothing, so pause Auto-Post before you start it.
 - **Dependency Updates & README Header**: updated `typescript` to `7.1.2`, `playwright` to `1.66.1`, `lucide-react` to `1.94.0`, `@types/react` to `19.3.4`, and `tsx` to `4.23.16`, and brought the README header in line with the public repository standard.
 - **Platform Page Wait Limit**: the 8 second limit on waiting for a social platform page to show its content is now applied. It was passed in the wrong position, so slow pages could hold a check for the full 30 second default.
 

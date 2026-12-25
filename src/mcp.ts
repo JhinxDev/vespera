@@ -8,6 +8,7 @@ import {
   replyToChannelComment,
   syncChannelComments,
 } from "./comments/collector.js";
+import { changeHeldPosts, getHeldPosts, getHeldPostsHint } from "./held-posts.js";
 import { getOAuthProviderStatus } from "./oauth.js";
 import type { VesperaStore } from "./db.js";
 import type {
@@ -113,7 +114,8 @@ const TOOLS = [
   },
   {
     name: "vespera_run_due_jobs",
-    description: "Run due publishing jobs cleanly with optional dryRun mode and limit.",
+    description:
+      "Run due publishing jobs cleanly with optional dryRun mode and limit. Posts on hold are skipped, see vespera_list_held_posts.",
     inputSchema: {
       type: "object",
       properties: {
@@ -121,6 +123,40 @@ const TOOLS = [
         platform: { type: "string" },
         dryRun: { type: "boolean" },
         limit: { type: "number" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "vespera_list_held_posts",
+    description:
+      "List posts on hold. They were due while Vespera was off, so they did not go out. After a restored backup some of them may be public already.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "vespera_release_held_posts",
+    description:
+      "Put posts on hold back in the queue, by jobIds or all: true. With Auto-Post on, this publishes them in public within minutes. Use it only for posts the owner approved after checking that they are not public yet, and pass confirm: true.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        jobIds: { type: "array", items: { type: "string" } },
+        all: { type: "boolean" },
+        confirm: { type: "boolean" },
+      },
+      required: ["confirm"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "vespera_cancel_held_posts",
+    description:
+      "Cancel posts on hold, by jobIds or all: true, for example because they are public already. They stay in the list as cancelled.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        jobIds: { type: "array", items: { type: "string" } },
+        all: { type: "boolean" },
       },
       additionalProperties: false,
     },
@@ -352,6 +388,7 @@ export async function handleMcpRequest(
     const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
     try {
       let data: unknown;
+      let hint: string | undefined;
       if (name === "vespera_status") {
         data = {
           summary: store.statusSummary(),
@@ -421,6 +458,16 @@ export async function handleMcpRequest(
           dryRun: Boolean(args.dryRun),
           limit: typeof args.limit === "number" ? args.limit : undefined,
         });
+        hint = getHeldPostsHint(store);
+      } else if (name === "vespera_list_held_posts") {
+        data = getHeldPosts(store);
+      } else if (name === "vespera_release_held_posts") {
+        if (args.confirm !== true) {
+          throw new Error("Pass confirm: true to release posts. They are published in public when Auto-Post is on.");
+        }
+        data = changeHeldPosts(store, "release", args);
+      } else if (name === "vespera_cancel_held_posts") {
+        data = changeHeldPosts(store, "cancel", args);
       } else if (name === "vespera_get_playbook") {
         const channelId = args.channelId ? String(args.channelId) : undefined;
         const status = args.status ? (String(args.status) as LearningStatus) : undefined;
@@ -561,7 +608,9 @@ export async function handleMcpRequest(
         return fail(-32601, `Unknown MCP tool: ${name}`);
       }
 
-      return reply({ content: [{ type: "text", text: JSON.stringify(data, null, 2) }] });
+      const content = [{ type: "text", text: JSON.stringify(data, null, 2) }];
+      if (hint) content.push({ type: "text", text: `${hint} See vespera_list_held_posts.` });
+      return reply({ content });
     } catch (error) {
       return reply({
         isError: true,

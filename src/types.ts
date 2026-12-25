@@ -18,6 +18,7 @@ export type SessionState =
 export type JobStatus =
   | "draft"
   | "queued"
+  | "held"
   | "running"
   | "scheduled"
   | "published"
@@ -103,6 +104,15 @@ export interface AutomationSettings {
   commentsAutoSyncEnabled: boolean;
   commentsAutoSyncMinutes: number;
   commentsAutoSyncLastAt?: string;
+  /** Posts that came due while Vespera was off for longer than this are held. */
+  holdAfterOfflineMinutes: number;
+}
+
+/** The last time Vespera was off for longer than the limit. */
+export interface OfflineBreak {
+  /** Missing when the database does not say when Vespera last ran. */
+  startedAt?: string;
+  endedAt: string;
 }
 
 export interface ChannelConfig {
@@ -179,6 +189,10 @@ export interface PublishJob {
   createdAt: string;
   updatedAt: string;
   executedAt?: string;
+  /** When Vespera last put this post on hold. */
+  heldAt?: string;
+  /** When someone last asked for this post to go out: a release, a retry or a new time. */
+  confirmedAt?: string;
 }
 
 export interface PublishAttempt {
@@ -187,7 +201,7 @@ export interface PublishAttempt {
   adapter: AdapterKind;
   startedAt: string;
   finishedAt: string;
-  outcome: JobStatus | "dry_run_ok" | "reconciled_receipt" | "remote_deleted";
+  outcome: JobStatus | "released" | "dry_run_ok" | "reconciled_receipt" | "remote_deleted";
   remoteId?: string;
   remoteUrl?: string;
   screenshotFile?: string;
@@ -256,6 +270,8 @@ export interface RssFeedRecord {
   lastGuid?: string;
   lastError?: string;
   enabled: boolean;
+  /** Set by a long break until the feed was read once, because those items may be public already. */
+  holdNextItems: boolean;
   createdAt: string;
   updatedAt: string;
 }

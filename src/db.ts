@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { HOLD_AFTER_OFFLINE_MINUTES, wasOffTooLong } from "./held-posts.js";
 import { getBuiltinPlatform, mergePlatformRegistry } from "./platforms/registry.js";
 import type {
   AdapterKind,
@@ -30,6 +31,7 @@ import type {
   LearningCategory,
   LearningConfidence,
   LearningStatus,
+  OfflineBreak,
   PlatformDefinition,
   PostingSet,
   PublishAttempt,
@@ -138,6 +140,8 @@ export class VesperaStore {
     private readonly profilesDir: string,
   ) {
     this.db = new DatabaseSync(dbPath);
+    // The server writes every minute, so the CLI has to wait for a moment instead of failing.
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.migrate();
@@ -147,7 +151,20 @@ export class VesperaStore {
     this.db.close();
   }
 
+  private inTransaction<T>(run: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const result = run();
+      this.db.exec("COMMIT;");
+      return result;
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK;");
+      throw error;
+    }
+  }
+
   private migrate(): void {
+    const isNewDatabase = !this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'jobs'").get();
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS groups (
         id TEXT PRIMARY KEY,
@@ -509,6 +526,17 @@ export class VesperaStore {
     if (!jobColumns.some(col => col.name === "next_retry_at")) {
       this.db.exec("ALTER TABLE jobs ADD COLUMN next_retry_at TEXT;");
     }
+    if (!jobColumns.some(col => col.name === "held_at")) {
+      this.db.exec("ALTER TABLE jobs ADD COLUMN held_at TEXT;");
+    }
+    if (!jobColumns.some(col => col.name === "confirmed_at")) {
+      this.db.exec("ALTER TABLE jobs ADD COLUMN confirmed_at TEXT;");
+    }
+
+    const feedColumns = this.db.prepare("PRAGMA table_info(rss_feeds)").all() as Array<{ name?: string }>;
+    if (!feedColumns.some(col => col.name === "hold_next_items")) {
+      this.db.exec("ALTER TABLE rss_feeds ADD COLUMN hold_next_items INTEGER NOT NULL DEFAULT 0;");
+    }
 
     const metricColumns = this.db.prepare("PRAGMA table_info(analytics_video_metrics)").all() as Array<{ name?: string }>;
     if (!metricColumns.some(col => col.name === "viewed_vs_swiped_pct")) {
@@ -531,6 +559,9 @@ export class VesperaStore {
         .run();
       this.setSetting("migration_clear_explore_share_pct_v192", "1");
     }
+
+    // A new database cannot have missed anything. An older one without this value might have.
+    if (isNewDatabase) this.setSetting("last_alive_at", new Date().toISOString());
   }
 
   // ---------------- Platforms ----------------
@@ -1105,6 +1136,8 @@ export class VesperaStore {
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
       executedAt: row.executed_at ? String(row.executed_at) : undefined,
+      heldAt: row.held_at ? String(row.held_at) : undefined,
+      confirmedAt: row.confirmed_at ? String(row.confirmed_at) : undefined,
     };
   }
 
@@ -1147,8 +1180,8 @@ export class VesperaStore {
         platform, handle, adapter, target_date, publish_at, publish_now_if_past_slot,
         video_path, video_sha256, video_bytes, cover_path, cover_sha256, status,
         remote_id, remote_url, last_error, next_retry_at, evidence_paths_json, attempts_count,
-        payload_json, created_at, updated_at, executed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        payload_json, created_at, updated_at, executed_at, held_at, confirmed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         title = excluded.title,
         platform = excluded.platform,
@@ -1171,7 +1204,9 @@ export class VesperaStore {
         attempts_count = excluded.attempts_count,
         payload_json = excluded.payload_json,
         updated_at = excluded.updated_at,
-        executed_at = excluded.executed_at
+        executed_at = excluded.executed_at,
+        held_at = excluded.held_at,
+        confirmed_at = excluded.confirmed_at
     `).run(
       job.id,
       job.idempotencyKey,
@@ -1202,6 +1237,8 @@ export class VesperaStore {
       job.createdAt,
       job.updatedAt,
       job.executedAt ?? null,
+      job.heldAt ?? null,
+      job.confirmedAt ?? null,
     );
   }
 
@@ -1243,6 +1280,7 @@ export class VesperaStore {
       payload: input.payload ?? {},
       createdAt: now,
       updatedAt: now,
+      heldAt: input.status === "held" ? now : undefined,
     };
     this.saveJob(job);
     return { job, created: true };
@@ -1262,6 +1300,7 @@ export class VesperaStore {
       lastError: string | null;
       nextRetryAt: string | null;
       attemptsCount: number;
+      confirmedAt: string;
     }>,
   ): PublishJob | undefined {
     const job = this.getJob(id);
@@ -1279,6 +1318,7 @@ export class VesperaStore {
       lastError: patch.lastError === undefined ? job.lastError : patch.lastError ?? undefined,
       nextRetryAt: patch.nextRetryAt === undefined ? job.nextRetryAt : patch.nextRetryAt ?? undefined,
       attemptsCount: patch.attemptsCount !== undefined ? patch.attemptsCount : job.attemptsCount,
+      confirmedAt: patch.confirmedAt ?? job.confirmedAt,
       updatedAt: new Date().toISOString(),
     };
     this.saveJob(updated);
@@ -1309,11 +1349,11 @@ export class VesperaStore {
     let changed = 0;
     const stmt = this.db.prepare(`
       UPDATE jobs
-      SET status = 'queued', last_error = NULL, next_retry_at = NULL, attempts_count = 0, updated_at = ?
+      SET status = 'queued', last_error = NULL, next_retry_at = NULL, attempts_count = 0, confirmed_at = ?, updated_at = ?
       WHERE id = ? AND status IN ('failed', 'needs_login', 'needs_human_action', 'cancelled', 'draft')
     `);
     for (const id of ids) {
-      changed += Number(stmt.run(now, id).changes ?? 0);
+      changed += Number(stmt.run(now, now, id).changes ?? 0);
     }
     return changed;
   }
@@ -1339,17 +1379,19 @@ export class VesperaStore {
     return changed;
   }
 
+  /** Moves posts to a new time. A held post keeps its hold: only a release may let it go out. */
   bulkRescheduleJobs(jobIds: string[], targetDate: string, publishAt: string): number {
     const now = new Date().toISOString();
     let changed = 0;
     const stmt = this.db.prepare(`
       UPDATE jobs
       SET target_date = ?, publish_at = ?, status = CASE WHEN status IN ('failed', 'needs_human_action', 'cancelled', 'draft') THEN 'queued' ELSE status END,
+          confirmed_at = CASE WHEN status = 'held' THEN confirmed_at ELSE ? END,
           next_retry_at = NULL, last_error = NULL, updated_at = ?
       WHERE id = ? AND status NOT IN ('published', 'running')
     `);
     for (const id of jobIds) {
-      changed += Number(stmt.run(targetDate, publishAt, now, id).changes ?? 0);
+      changed += Number(stmt.run(targetDate, publishAt, now, now, id).changes ?? 0);
     }
     return changed;
   }
@@ -1461,6 +1503,112 @@ export class VesperaStore {
       const publishMs = Date.parse(job.publishAt);
       return Number.isFinite(publishMs) && publishMs < cutoff;
     }).length;
+  }
+
+  // ---------------- Held posts ----------------
+
+  countHeldJobs(): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS count FROM jobs WHERE status = 'held'").get() as { count: number };
+    return Number(row.count);
+  }
+
+  getLastBreak(): OfflineBreak | undefined {
+    const endedAt = this.getSetting("last_break_ended_at");
+    if (!endedAt) return undefined;
+    return { startedAt: this.getSetting("last_break_started_at") || undefined, endedAt };
+  }
+
+  /**
+   * Finds the queued posts that were due before the last long break ended and that nobody has asked
+   * for since. It looks at every queued post, so it also catches one that goes back to the queue by
+   * itself later, for example after a sign-in. Changes nothing.
+   */
+  findMissedJobs(nowIso = new Date().toISOString()): { newBreak: boolean; jobs: PublishJob[] } {
+    const nowMs = Date.parse(nowIso);
+    const limit = this.getAutomationSettings().holdAfterOfflineMinutes;
+    const newBreak = wasOffTooLong(this.getSetting("last_alive_at"), nowMs, limit);
+    const breakEndMs = newBreak ? nowMs : Date.parse(this.getSetting("last_break_ended_at") ?? "");
+    if (!Number.isFinite(breakEndMs)) return { newBreak, jobs: [] };
+
+    const jobs = this.listJobs({ status: "queued" }).filter(job => {
+      const askedAfterBreak = Date.parse(job.confirmedAt ?? job.createdAt) >= breakEndMs;
+      return Date.parse(job.publishAt) <= breakEndMs && !askedAfterBreak;
+    });
+    return { newBreak, jobs };
+  }
+
+  /**
+   * Saves that Vespera is running, and holds every post it missed. The scheduler does this at the
+   * start and then every minute, and each run of due posts does it first.
+   *
+   * Both belong in one step. The saved time is the only sign of a break, so saving it without
+   * holding the missed posts would let them all go out. Never write it anywhere else.
+   */
+  checkIn(nowIso = new Date().toISOString()): PublishJob[] {
+    const nowMs = Date.parse(nowIso);
+    if (!Number.isFinite(nowMs)) throw new Error(`Invalid time '${nowIso}'.`);
+    return this.inTransaction(() => {
+      const { newBreak, jobs } = this.findMissedJobs(nowIso);
+      if (newBreak) {
+        const lastAliveAt = this.getSetting("last_alive_at") ?? "";
+        this.setSetting("last_break_started_at", Date.parse(lastAliveAt) < nowMs ? lastAliveAt : "");
+        this.setSetting("last_break_ended_at", nowIso);
+        this.db.prepare("UPDATE rss_feeds SET hold_next_items = 1").run();
+      }
+      const held = jobs.map(job => {
+        const next: PublishJob = { ...job, status: "held", heldAt: nowIso, updatedAt: nowIso };
+        this.saveJob(next);
+        this.recordHoldStep(next, "held", "Put on hold: this post was due before Vespera came back.", nowIso);
+        return next;
+      });
+      this.setSetting("last_alive_at", nowIso);
+      return held;
+    });
+  }
+
+  /** Puts held posts back in the queue. They go out late on purpose, so the past slot no longer stops them. */
+  releaseHeldJobs(jobIds: string[], nowIso = new Date().toISOString()): PublishJob[] {
+    return this.changeHeldJobs(jobIds, job => {
+      const next: PublishJob = {
+        ...job,
+        status: "queued",
+        publishNowIfPastSlot: job.publishNowIfPastSlot || Date.parse(job.publishAt) <= Date.parse(nowIso),
+        lastError: undefined,
+        nextRetryAt: undefined,
+        attemptsCount: 0,
+        confirmedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      this.recordHoldStep(next, "released", "Released from hold.", nowIso);
+      return next;
+    });
+  }
+
+  cancelHeldJobs(jobIds: string[], nowIso = new Date().toISOString()): PublishJob[] {
+    return this.changeHeldJobs(jobIds, job => {
+      const next: PublishJob = { ...job, status: "cancelled", nextRetryAt: undefined, updatedAt: nowIso };
+      this.recordHoldStep(next, "cancelled", "Cancelled while on hold.", nowIso);
+      return next;
+    });
+  }
+
+  /** Changes only posts that are on hold at this moment, and returns those. */
+  private changeHeldJobs(jobIds: string[], change: (job: PublishJob) => PublishJob): PublishJob[] {
+    return this.inTransaction(() => {
+      const changed: PublishJob[] = [];
+      for (const id of jobIds) {
+        const job = this.getJob(id);
+        if (job?.status !== "held") continue;
+        const next = change(job);
+        this.saveJob(next);
+        changed.push(next);
+      }
+      return changed;
+    });
+  }
+
+  private recordHoldStep(job: PublishJob, outcome: PublishAttempt["outcome"], message: string, nowIso: string): void {
+    this.recordAttempt({ jobId: job.id, adapter: job.adapter, startedAt: nowIso, finishedAt: nowIso, outcome, message });
   }
 
   recoverStaleRunningJobs(): PublishJob[] {
@@ -1791,12 +1939,15 @@ export class VesperaStore {
       lastGuid: r.last_guid ? String(r.last_guid) : undefined,
       lastError: r.last_error ? String(r.last_error) : undefined,
       enabled: Boolean(r.enabled),
+      holdNextItems: Boolean(r.hold_next_items),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
     }));
   }
 
-  upsertRssFeed(input: Omit<RssFeedRecord, "id" | "createdAt" | "updatedAt"> & { id?: string }): RssFeedRecord {
+  upsertRssFeed(
+    input: Omit<RssFeedRecord, "id" | "holdNextItems" | "createdAt" | "updatedAt"> & { id?: string },
+  ): RssFeedRecord {
     const id = input.id ?? randomUUID();
     const now = new Date().toISOString();
     this.db.prepare(`
@@ -1827,11 +1978,22 @@ export class VesperaStore {
     return this.listRssFeeds().find(f => f.id === id)!;
   }
 
-  updateRssFeedSync(id: string, patch: { lastCheckedAt: string; lastGuid?: string; lastError?: string | null }): void {
+  updateRssFeedSync(
+    id: string,
+    patch: { lastCheckedAt: string; lastGuid?: string; lastError?: string | null; holdNextItems?: false },
+  ): void {
     this.db.prepare(`
-      UPDATE rss_feeds SET last_checked_at = ?, last_guid = COALESCE(?, last_guid), last_error = ?, updated_at = ?
+      UPDATE rss_feeds SET last_checked_at = ?, last_guid = COALESCE(?, last_guid), last_error = ?,
+        hold_next_items = COALESCE(?, hold_next_items), updated_at = ?
       WHERE id = ?
-    `).run(patch.lastCheckedAt, patch.lastGuid ?? null, patch.lastError ?? null, patch.lastCheckedAt, id);
+    `).run(
+      patch.lastCheckedAt,
+      patch.lastGuid ?? null,
+      patch.lastError ?? null,
+      patch.holdNextItems === false ? 0 : null,
+      patch.lastCheckedAt,
+      id,
+    );
   }
 
   deleteRssFeed(id: string): boolean {
@@ -2659,6 +2821,12 @@ export class VesperaStore {
       commentsAutoSyncEnabled: readBool("comments_auto_sync_enabled", true),
       commentsAutoSyncMinutes: readPositiveInt("comments_auto_sync_minutes", 60, 10, 1440),
       commentsAutoSyncLastAt: this.getSetting("comments_auto_sync_last_at"),
+      holdAfterOfflineMinutes: readPositiveInt(
+        "hold_after_offline_minutes",
+        HOLD_AFTER_OFFLINE_MINUTES.default,
+        HOLD_AFTER_OFFLINE_MINUTES.min,
+        HOLD_AFTER_OFFLINE_MINUTES.max,
+      ),
     };
   }
 
@@ -2701,6 +2869,13 @@ export class VesperaStore {
     }
     if (typeof patch.commentsAutoSyncLastAt === "string") {
       this.setSetting("comments_auto_sync_last_at", patch.commentsAutoSyncLastAt);
+    }
+    if (typeof patch.holdAfterOfflineMinutes === "number" && Number.isFinite(patch.holdAfterOfflineMinutes)) {
+      const { min, max } = HOLD_AFTER_OFFLINE_MINUTES;
+      this.setSetting(
+        "hold_after_offline_minutes",
+        String(Math.min(max, Math.max(min, Math.round(patch.holdAfterOfflineMinutes)))),
+      );
     }
     return this.getAutomationSettings();
   }
@@ -3297,6 +3472,7 @@ export class VesperaStore {
     const counts: Record<string, number> = {
       draft: 0,
       queued: 0,
+      held: 0,
       running: 0,
       scheduled: 0,
       published: 0,

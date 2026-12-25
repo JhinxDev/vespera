@@ -5,6 +5,7 @@ import {
   buildVideoMetricIndex,
   formatCompactMetric,
   groupJobsByVideo,
+  jobStatusLabel,
   resolveGroupPerformance,
   statusDotClass,
   type VideoGroup,
@@ -264,7 +265,7 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                             key={job.id}
                             type="button"
                             onClick={() => onSelectJob(job)}
-                            title={`${pDef?.name ?? job.platform} (${job.handle}) · ${job.status.replace(/_/g, " ")}`}
+                            title={`${pDef?.name ?? job.platform} (${job.handle}) · ${jobStatusLabel(job.status)}`}
                             className="relative rounded p-0.5 hover:bg-[var(--bg-elevated)]"
                           >
                             <PlatformIcon platformId={job.platform} platform={pDef} size="sm" />
@@ -281,11 +282,11 @@ export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJ
                       onClick={() => onSelectJob(group.primaryJob)}
                       className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold uppercase ${statusColorClasses(group.status)}`}
                     >
-                      {group.isOverdue
+                      {group.isOverdue && !group.hasHeld
                         ? "Overdue"
                         : group.status === "published"
                           ? "Live"
-                          : group.status.replace(/_/g, " ")}
+                          : jobStatusLabel(group.status)}
                     </button>
                   </div>
                 </div>

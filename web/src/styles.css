@@ -21,6 +21,7 @@
   --status-sky: #38bdf8;
   --status-amber: #f59e0b;
   --status-rose: #f43f5e;
+  --status-violet: #a78bfa;
   color-scheme: dark;
 }
 
@@ -43,6 +44,7 @@
   --status-sky: #0284c7;
   --status-amber: #d97706;
   --status-rose: #e11d48;
+  --status-violet: #7c3aed;
   color-scheme: light;
 }
 

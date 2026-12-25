@@ -1,4 +1,4 @@
-import { CheckCircle2, ChevronDown, ChevronRight, ExternalLink, Monitor, Play, RefreshCw, ShieldAlert, Trash2, Upload, X } from "lucide-react";
+import { CheckCircle2, ChevronDown, ChevronRight, CirclePause, ExternalLink, Monitor, Play, RefreshCw, ShieldAlert, Trash2, Upload, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
   api,
@@ -8,8 +8,9 @@ import {
   formatRelativeTime,
   statusColorClasses,
 } from "../api";
-import { statusDotClass } from "../jobGroups";
+import { jobStatusLabel, statusDotClass } from "../jobGroups";
 import type { JobStatus, LiveBrowserSession, PlatformDefinition, PublishAttempt, PublishJob, YouTubeVisibility } from "../types";
+import { HeldPostsActions } from "./HeldPostsNotice";
 import { PlatformIcon } from "./PlatformIcon";
 import { PlatformBadge } from "./PlatformPill";
 import type { NotifyFn } from "./ToastStack";
@@ -19,6 +20,8 @@ interface Props {
   platformDef?: PlatformDefinition;
   siblingJobs?: PublishJob[];
   platforms?: PlatformDefinition[];
+  /** What happens when this post is released from hold. */
+  releaseHint?: string;
   onSwitchJob?: (job: PublishJob) => void;
   onClose: () => void;
   onOpenLiveBrowser?: (session: LiveBrowserSession) => void;
@@ -46,6 +49,7 @@ export function JobInspectorDrawer({
   platformDef,
   siblingJobs,
   platforms,
+  releaseHint,
   onSwitchJob,
   onClose,
   onOpenLiveBrowser,
@@ -330,7 +334,7 @@ export function JobInspectorDrawer({
               <div className="flex items-center gap-2">
                 <span className="truncate text-sm font-semibold">{job.handle}</span>
                 <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusColorClasses(job.status)}`}>
-                  {job.status.replace(/_/g, " ")}
+                  {jobStatusLabel(job.status)}
                 </span>
                 {job.platform === "youtube" && job.payload.visibility && job.payload.visibility !== "public" && (
                   <span className="rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
@@ -366,7 +370,7 @@ export function JobInspectorDrawer({
                   key={sib.id}
                   type="button"
                   onClick={() => onSwitchJob(sib)}
-                  title={`${pDef?.name ?? sib.platform} (${sib.handle}) · ${sib.status.replace(/_/g, " ")}`}
+                  title={`${pDef?.name ?? sib.platform} (${sib.handle}) · ${jobStatusLabel(sib.status)}`}
                   className={`vsp-transition inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium ${
                     isCurrent
                       ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--text-primary)] font-semibold"
@@ -412,6 +416,26 @@ export function JobInspectorDrawer({
               <span className="truncate tabular-nums">{job.remoteUrl}</span>
               <ExternalLink className="h-3.5 w-3.5 shrink-0 ml-2" />
             </a>
+          )}
+
+          {job.status === "held" && releaseHint && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-[var(--status-violet)]/40 bg-[var(--status-violet)]/8 p-3.5 text-[13px]">
+              <CirclePause className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-violet)]" aria-hidden="true" />
+              <HeldPostsActions
+                jobs={[job]}
+                releaseHint={releaseHint}
+                onNotify={(tone, text) => {
+                  setFeedback({ ok: tone === "success", text });
+                  onNotify?.(tone, text);
+                }}
+                onRefresh={onUpdated}
+              >
+                <p className="leading-relaxed text-[var(--text-secondary)]">
+                  <strong className="font-semibold text-[var(--text-primary)]">This post is on hold.</strong> Vespera was
+                  off for a while and did not publish it late. Check that it is not public yet, then release or cancel it.
+                </p>
+              </HeldPostsActions>
+            </div>
           )}
 
           {job.nextRetryAt && job.status === "queued" && Date.parse(job.nextRetryAt) > Date.now() && (
@@ -487,7 +511,7 @@ export function JobInspectorDrawer({
                 )}
 
                 <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                  {(diagnosis?.suggestRetry ?? true) && (
+                  {(diagnosis?.suggestRetry ?? true) && job.status !== "held" && (
                     <button
                       type="button"
                       disabled={busy !== null}
@@ -583,9 +607,10 @@ export function JobInspectorDrawer({
                   onChange={e => setStatus(e.target.value as JobStatus)}
                   className="vsp-input w-full rounded-lg px-2.5 py-2 text-xs"
                 >
-                  {JOB_STATUS_OPTIONS.map(opt => (
+                  {/* Only a release puts a held post back in the queue. */}
+                  {JOB_STATUS_OPTIONS.map(opt => (job.status === "held" && opt === "queued" ? "held" : opt)).map(opt => (
                     <option key={opt} value={opt}>
-                      {opt.replace(/_/g, " ")}
+                      {jobStatusLabel(opt)}
                     </option>
                   ))}
                 </select>
@@ -880,15 +905,17 @@ export function JobInspectorDrawer({
               <Trash2 className="h-3.5 w-3.5" />
             </button>
           </div>
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() => handleRun(false)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
-          >
-            <Play className="h-3.5 w-3.5" />
-            {busy === "run" ? "Running..." : "Publish / Schedule"}
-          </button>
+          {job.status !== "held" && (
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => handleRun(false)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5" />
+              {busy === "run" ? "Running..." : "Publish / Schedule"}
+            </button>
+          )}
         </div>
       </div>
 

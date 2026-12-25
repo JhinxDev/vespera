@@ -1,4 +1,4 @@
-import { AlertTriangle, Bell, Check, CheckCheck, MessageSquare, RefreshCw } from "lucide-react";
+import { AlertTriangle, Bell, Check, CheckCheck, CirclePause, MessageSquare, RefreshCw } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { BootstrapPayload, ChannelComment, PlatformDefinition } from "../types";
@@ -8,10 +8,12 @@ import type { NotifyFn } from "./ToastStack";
 interface Props {
   data: BootstrapPayload;
   attentionJobsCount: number;
+  heldJobsCount: number;
   brokenConnectionsCount: number;
   onNavigateComments: (channelId?: string, focusCommentId?: string) => void;
   onNavigateQueue: () => void;
   onNavigateChannels: () => void;
+  onShowHeldPosts: () => void;
   onNotify: NotifyFn;
   onRefresh: () => Promise<void>;
 }
@@ -33,10 +35,12 @@ function formatRelativeTime(iso?: string): string {
 export function NotificationCenter({
   data,
   attentionJobsCount,
+  heldJobsCount,
   brokenConnectionsCount,
   onNavigateComments,
   onNavigateQueue,
   onNavigateChannels,
+  onShowHeldPosts,
   onNotify,
   onRefresh,
 }: Props) {
@@ -64,7 +68,7 @@ export function NotificationCenter({
   }, [items]);
 
   const alertCount = attentionJobsCount + brokenConnectionsCount;
-  const badgeTotal = summary.unreadCount + alertCount;
+  const badgeTotal = summary.unreadCount + alertCount + heldJobsCount;
 
   function closePopover() {
     try {
@@ -181,6 +185,27 @@ export function NotificationCenter({
         </div>
 
         <div className="divide-y divide-[var(--border-subtle)]">
+          {heldJobsCount > 0 && (
+            <div className="flex items-center justify-between gap-2 bg-[var(--status-violet)]/8 px-4 py-2.5 text-xs">
+              <div className="flex min-w-0 items-center gap-2 text-[var(--status-violet)]">
+                <CirclePause className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate font-medium">
+                  {heldJobsCount} post{heldJobsCount === 1 ? "" : "s"} on hold
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  closePopover();
+                  onShowHeldPosts();
+                }}
+                className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                Show
+              </button>
+            </div>
+          )}
+
           {alertCount > 0 && (
             <div className="flex items-center justify-between gap-2 bg-rose-500/8 px-4 py-2.5 text-xs">
               <div className="flex min-w-0 items-center gap-2 text-[var(--status-rose)]">

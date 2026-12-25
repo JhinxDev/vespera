@@ -1,5 +1,6 @@
 import { signWebhookPayload } from "../adapters/webhook.js";
 import type { VesperaStore } from "../db.js";
+import { countPosts, describeHeldPosts } from "../held-posts.js";
 import type { PublishJob, RssFeedRecord } from "../types.js";
 
 export interface ParsedFeedItem {
@@ -60,19 +61,22 @@ export function parseRssOrAtomXml(xml: string): ParsedFeedItem[] {
 export async function syncRssFeed(
   store: VesperaStore,
   feed: RssFeedRecord,
-): Promise<{ feedId: string; queued: number; itemsSeen: number; error?: string }> {
+): Promise<{ feedId: string; queued: number; held: number; itemsSeen: number; error?: string }> {
   const now = new Date().toISOString();
   try {
     const res = await fetch(feed.feedUrl, { headers: { "User-Agent": "Vespera/1.0" } });
     if (!res.ok) {
       const err = `RSS fetch failed: HTTP ${res.status}`;
       store.updateRssFeedSync(feed.id, { lastCheckedAt: now, lastError: err });
-      return { feedId: feed.id, queued: 0, itemsSeen: 0, error: err };
+      return { feedId: feed.id, queued: 0, held: 0, itemsSeen: 0, error: err };
     }
     const xml = await res.text();
     const items = parseRssOrAtomXml(xml);
     let queued = 0;
+    const held: PublishJob[] = [];
     const targetDate = now.slice(0, 10);
+    // After a long break an older database may not know that these items went out already.
+    const newItemStatus = !feed.autoPublish ? "draft" : feed.holdNextItems ? "held" : "queued";
 
     for (const item of items.slice(0, 3)) {
       if (item.guid === feed.lastGuid) break;
@@ -88,7 +92,7 @@ export async function syncRssFeed(
           targetDate,
           publishAt: `${targetDate}T${feed.defaultTime}:00`,
           publishNowIfPastSlot: false,
-          status: feed.autoPublish ? "queued" : "draft",
+          status: newItemStatus,
           payload: {
             title: item.title.slice(0, 100),
             description: copy,
@@ -96,7 +100,9 @@ export async function syncRssFeed(
             postText: copy.slice(0, 280),
           },
         });
-        if (created.created) queued += 1;
+        if (!created.created) continue;
+        if (created.job.status === "held") held.push(created.job);
+        else queued += 1;
       }
     }
 
@@ -104,12 +110,14 @@ export async function syncRssFeed(
       lastCheckedAt: now,
       lastGuid: items[0]?.guid ?? feed.lastGuid,
       lastError: null,
+      holdNextItems: false,
     });
-    return { feedId: feed.id, queued, itemsSeen: items.length };
+    await announceHeldPosts(store, held);
+    return { feedId: feed.id, queued, held: held.length, itemsSeen: items.length };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     store.updateRssFeedSync(feed.id, { lastCheckedAt: now, lastError: msg });
-    return { feedId: feed.id, queued: 0, itemsSeen: 0, error: msg };
+    return { feedId: feed.id, queued: 0, held: 0, itemsSeen: 0, error: msg };
   }
 }
 
@@ -131,6 +139,8 @@ function getDiscordEmbedMeta(event: string): { title: string; color: number } {
       return { title: "Wrong Channel / Account Active", color: 0xf43f5e };
     case "job.retrying":
       return { title: "Publish Auto-Retry Scheduled", color: 0xf59e0b };
+    case "job.held":
+      return { title: "Posts On Hold", color: 0x7c3aed };
     case "job.published":
       return { title: "Post Published Live", color: 0x10b981 };
     case "job.scheduled":
@@ -227,6 +237,22 @@ export async function dispatchWebhookEvent(
     }
   }
   return sent;
+}
+
+/** Tells the owner once per batch that posts are on hold. Never throws: an alert must not stop the scheduler. */
+export async function announceHeldPosts(store: VesperaStore, held: PublishJob[]): Promise<void> {
+  if (held.length === 0) return;
+  console.warn(`[hold] Put ${countPosts(held.length)} on hold because Vespera was off.`);
+  const shown = held.slice(0, 10).map(job => `• ${job.title} (${job.platform})`);
+  if (held.length > shown.length) shown.push(`and ${held.length - shown.length} more`);
+  await dispatchWebhookEvent(store, "job.held", {
+    count: held.length,
+    jobIds: held.map(job => job.id),
+    message: [
+      `${describeHeldPosts(held.length)} Open Vespera to release or cancel ${held.length === 1 ? "it" : "them"}.`,
+      ...shown,
+    ].join("\n"),
+  }).catch(() => {});
 }
 
 export async function sendTestWebhook(
@@ -384,7 +410,13 @@ export function applyPostPublishAutomations(store: VesperaStore, job: PublishJob
   const count = job.payload.repeatCount ?? 0;
   const maxRepeats = job.payload.repeatMax ?? 0;
   if (repeatDays > 0 && (maxRepeats === 0 || count < maxRepeats)) {
-    const nextDate = new Date(Date.parse(job.publishAt) + repeatDays * 86_400_000);
+    const dueMs = Date.parse(job.publishAt);
+    const repeatMs = repeatDays * 86_400_000;
+    // A post that waited on hold continues with its next slot from now on. The slots it missed are
+    // skipped, otherwise releasing one post would set off a row of late repeats.
+    const wasMissed = dueMs <= Date.parse(store.getLastBreak()?.endedAt ?? "");
+    const steps = wasMissed ? Math.max(1, Math.floor((Date.now() - dueMs) / repeatMs) + 1) : 1;
+    const nextDate = new Date(dueMs + steps * repeatMs);
     if (Number.isFinite(nextDate.getTime())) {
       const targetDate = nextDate.toISOString().slice(0, 10);
       store.enqueueJob({

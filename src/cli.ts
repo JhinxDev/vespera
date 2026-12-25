@@ -6,12 +6,16 @@ import { YouTubeApiAdapter } from "./adapters/youtube-api.js";
 import { collectChannelAnalytics } from "./analytics/collector.js";
 import { resolveRuntimeConfig } from "./config.js";
 import { VesperaStore } from "./db.js";
+import { changeHeldPosts, describeHeldPosts, getHeldPosts, getHeldPostsHint } from "./held-posts.js";
 import { LiveBrowserManager } from "./live-browser.js";
 import { startMcpStdioServer } from "./mcp.js";
 import { getOAuthProviderStatus } from "./oauth.js";
 import { createSchedulerManager, createVesperaServer } from "./server.js";
 import type { ExistingReceipt, PublishingManifest, YouTubeVisibility } from "./types.js";
 import { PublishWorker } from "./worker.js";
+
+/** Flags that never take a value, so `release-held --json <id>` keeps the id. */
+const SWITCHES = new Set(["all", "json"]);
 
 function parseArgs(argv: string[]) {
   const [command = "status", ...rest] = argv;
@@ -22,7 +26,7 @@ function parseArgs(argv: string[]) {
     if (token.startsWith("--")) {
       const key = token.slice(2);
       const next = rest[i + 1];
-      if (!next || next.startsWith("--")) {
+      if (!next || next.startsWith("--") || SWITCHES.has(key)) {
         flags[key] = true;
       } else {
         flags[key] = next;
@@ -33,6 +37,43 @@ function parseArgs(argv: string[]) {
     }
   }
   return { command, positional, flags };
+}
+
+function runHeldPostsCommand(store: VesperaStore, command: string, ids: string[], asJson: boolean, all: boolean): void {
+  if (command === "held") {
+    const report = getHeldPosts(store);
+    if (asJson) {
+      console.log(JSON.stringify({ ok: true, ...report }, null, 2));
+      return;
+    }
+    if (report.count === 0) {
+      console.log("No posts are on hold.");
+      return;
+    }
+    console.log(`${describeHeldPosts(report.count)}\n`);
+    for (const job of report.jobs) {
+      console.log(`${job.id}  ${job.publishAt}  ${job.channelId}/${job.platform}  ${job.title}`);
+    }
+    console.log("\nCheck that a post is not public yet before you release it.");
+    console.log("Release:  vespera release-held <id...>  or --all");
+    console.log("Cancel:   vespera cancel-held <id...>   or --all");
+    return;
+  }
+
+  try {
+    const change = changeHeldPosts(store, command === "release-held" ? "release" : "cancel", { jobIds: ids, all });
+    if (asJson) {
+      console.log(JSON.stringify({ ok: true, ...change }, null, 2));
+      return;
+    }
+    console.log(change.message);
+    if (change.skippedIds.length > 0) console.log(`Not on hold: ${change.skippedIds.join(", ")}`);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (asJson) console.log(JSON.stringify({ ok: false, error: message }, null, 2));
+    else console.error(message);
+    process.exitCode = 1;
+  }
 }
 
 async function main() {
@@ -210,6 +251,14 @@ async function main() {
       limit: typeof flags.limit === "string" ? Number(flags.limit) : undefined,
     });
     console.log(JSON.stringify(results, null, 2));
+    const hint = getHeldPostsHint(store);
+    if (hint) console.error(`${hint} List them with 'vespera held'.`);
+    store.close();
+    return;
+  }
+
+  if (command === "held" || command === "release-held" || command === "cancel-held") {
+    runHeldPostsCommand(store, command, positional, flags.json === true, flags.all === true);
     store.close();
     return;
   }

@@ -1,6 +1,6 @@
 # Vespera Design System (`DESIGN.md`)
 
-Updated: 2026-12-16
+Updated: 2026-12-25
 
 ## 1. Visual Direction & Brand Identity
 
@@ -43,6 +43,7 @@ Updated: 2026-12-16
 - Scheduled: `#38BDF8`
 - Queued / Draft / Waiting: `#F59E0B`
 - Running: `#3B82F6`
+- On Hold: `#A78BFA` dark, `#7C3AED` light (`--status-violet`)
 - Needs Login / Action / Failed: `#F43F5E`
 
 ## 3. Typography & Numeric Discipline
@@ -59,6 +60,10 @@ Updated: 2026-12-16
   - `CHANNELS`: Channels & Connect
   - `SYSTEM`: Automations, API & MCP
   - Slim top bar with `⌘K` / `Ctrl+K` grouped-video Command Search Modal, workspace scope switcher, theme switch, Notification Center bell popover, and refresh control. Main canvas fills full fluid width (`w-full`) so wide monitors are used cleanly and collapsing the sidebar immediately widens all views.
+- **Posts on Hold Notice (`HeldPostsNotice`, first block above every view):**
+  - Shown only while posts are on hold. Violet hairline border and header tint, one plain sentence on what happened, then the posts grouped by video with one checkbox per platform. Nothing is preselected, and one action bar (`Cancel posts`, `Release posts`) serves the whole list.
+  - Both actions ask first, inline and without a modal, and say what will happen (Auto-Post on, paused, or account paused). `Keep on hold` takes focus and the place of the pressed button, so a double click never publishes. The post drawer uses the same `HeldPostsActions`.
+  - `Hide` folds the notice to one line until another post goes on hold. The bell lists it as well.
 - **Queue (`/queue`) & Calendar (`/calendar`) Grouped Video Architecture:**
   - Every queued/published video is grouped once across platforms (10 queued, 45 published instead of 30 / 127 per-platform job duplicates), showing bunched clickable platform icons with live status dots and opening a sibling Platform Switcher inside `JobInspectorDrawer`.
   - Queue eliminates redundant KPI cards, wide dead-space table strips, and file-size noise in favor of a 2-column split panel (`Up Next · Queued` on left, `Published` with views & retention on right in `All`, or a 2-column compact grid on filtered tabs).

@@ -5,8 +5,14 @@ import type { AdapterExecutionOptions } from "./adapters/types.js";
 import type { MetaApiAdapter } from "./adapters/meta-api.js";
 import type { WebhookAdapter } from "./adapters/webhook.js";
 import type { YouTubeApiAdapter } from "./adapters/youtube-api.js";
-import { applyChannelSignature, applyPostPublishAutomations, dispatchWebhookEvent } from "./automations/engine.js";
+import {
+  announceHeldPosts,
+  applyChannelSignature,
+  applyPostPublishAutomations,
+  dispatchWebhookEvent,
+} from "./automations/engine.js";
 import type { VesperaStore } from "./db.js";
+import { HELD_POST_MESSAGE } from "./held-posts.js";
 import { submitRedditPostViaOAuth } from "./oauth.js";
 import type {
   ExecutionResult,
@@ -73,6 +79,10 @@ export class PublishWorker {
     if (!channel) {
       return { status: "failed", message: `Unknown channel '${job.channelId}'.` };
     }
+    // Read it again: the caller may have loaded the post before it was put on hold.
+    if (!options.dryRun && this.store.getJob(job.id)?.status === "held") {
+      return { status: "held", message: HELD_POST_MESSAGE };
+    }
     const busyFn = options.isChannelBusy ?? this.channelBusyCheck;
     if (busyFn?.(channel.id)) {
       return {
@@ -94,7 +104,8 @@ export class PublishWorker {
       const finishedAt = new Date().toISOString();
       const updated: PublishJob = {
         ...job,
-        status: "failed",
+        // A dry run may find a problem, but it must not take a post off hold.
+        status: job.status === "held" ? "held" : "failed",
         lastError: integrity.reason,
         attemptsCount: job.attemptsCount + 1,
         updatedAt: finishedAt,
@@ -327,16 +338,29 @@ export class PublishWorker {
 
   async runDueJobs(options: WorkerRunOptions = {}): Promise<Array<{ jobId: string; platform: string; result: ExecutionResult }>> {
     const busyFn = options.isChannelBusy ?? this.channelBusyCheck;
+    const nowIso = options.nowIso ?? new Date().toISOString();
+    // Always first, and never caught here: if Vespera cannot tell what it missed, nothing may go out.
+    // A dry run changes nothing, so it only leaves out what a real run would put on hold.
+    let missedIds = new Set<string>();
+    if (options.dryRun) {
+      missedIds = new Set(this.store.findMissedJobs(nowIso).jobs.map(job => job.id));
+    } else {
+      await announceHeldPosts(this.store, this.store.checkIn(nowIso));
+    }
     const runnable = this.store
-      .listRunnableJobs(options.nowIso, {
+      .listRunnableJobs(nowIso, {
         channelId: options.channelId,
         platform: options.platform,
         jobId: options.jobId,
       })
-      .filter(job => !busyFn?.(job.channelId));
+      .filter(job => !missedIds.has(job.id) && !busyFn?.(job.channelId));
     const limited = options.limit && options.limit > 0 ? runnable.slice(0, options.limit) : runnable;
     const results: Array<{ jobId: string; platform: string; result: ExecutionResult }> = [];
-    for (const job of limited) {
+    for (const { id } of limited) {
+      // Earlier posts in this list can take minutes. Skip this one if it was cancelled, moved or put
+      // on hold in the meantime.
+      const [job] = this.store.listRunnableJobs(nowIso, { jobId: id });
+      if (!job) continue;
       const result = await this.runSingleJob(job, options);
       results.push({ jobId: job.id, platform: job.platform, result });
     }
