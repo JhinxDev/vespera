@@ -272,10 +272,11 @@ export class PublishWorker {
     }
 
     // Someone cancelled or deleted this post during the upload. Unless it is public now, that counts:
-    // an automatic retry or the next sign-in would publish it after all.
+    // an automatic retry or the next sign-in would publish it after all. 'queued' does not count. It can
+    // come along when someone saves the post, and another upload right away could publish it twice.
     const isOut = result.status === "published" || result.status === "scheduled";
     const statusAfter = this.store.getJob(job.id)?.status;
-    if (!isOut && statusAfter !== "running") {
+    if (!isOut && statusAfter !== "running" && statusAfter !== "queued") {
       if (statusAfter) {
         this.store.recordAttempt({
           jobId: job.id,
@@ -286,6 +287,17 @@ export class PublishWorker {
           screenshotFile: result.screenshotFile,
           message: result.message,
         });
+      }
+      if (result.status === "needs_human_action") {
+        // It may be public all the same, and whoever cancelled it has to know that.
+        this.store.updateJob(job.id, { lastError: result.message });
+        await dispatchWebhookEvent(this.store, "job.needs_human_action", {
+          jobId: job.id,
+          channelId: job.channelId,
+          platform: job.platform,
+          title: job.title,
+          message: formatFriendlyError(result.message) || result.message,
+        }).catch(() => {});
       }
       return result;
     }

@@ -9,7 +9,15 @@ import {
   statusColorClasses,
 } from "../api";
 import { jobStatusLabel, statusDotClass } from "../jobGroups";
-import type { JobStatus, LiveBrowserSession, PlatformDefinition, PublishAttempt, PublishJob, YouTubeVisibility } from "../types";
+import type {
+  BootstrapPayload,
+  JobStatus,
+  LiveBrowserSession,
+  PlatformDefinition,
+  PublishAttempt,
+  PublishJob,
+  YouTubeVisibility,
+} from "../types";
 import { HeldPostsActions } from "./HeldPostsNotice";
 import { PlatformIcon } from "./PlatformIcon";
 import { PlatformBadge } from "./PlatformPill";
@@ -17,11 +25,10 @@ import type { NotifyFn } from "./ToastStack";
 
 interface Props {
   job: PublishJob | null;
+  data: BootstrapPayload | null;
   platformDef?: PlatformDefinition;
   siblingJobs?: PublishJob[];
   platforms?: PlatformDefinition[];
-  /** What happens when this post is released from hold. */
-  releaseHint?: string;
   onSwitchJob?: (job: PublishJob) => void;
   onClose: () => void;
   onOpenLiveBrowser?: (session: LiveBrowserSession) => void;
@@ -46,10 +53,10 @@ function isSafeEvidenceName(name?: string): name is string {
 
 export function JobInspectorDrawer({
   job,
+  data,
   platformDef,
   siblingJobs,
   platforms,
-  releaseHint,
   onSwitchJob,
   onClose,
   onOpenLiveBrowser,
@@ -102,7 +109,6 @@ export function JobInspectorDrawer({
     setPublishNowIfPastSlot(job.publishNowIfPastSlot);
     setAiDisclosure(job.payload.aiDisclosure ?? true);
     setHasUnsavedEdits(false);
-    setFeedback(null);
     setReplaceFile(null);
     setReplaceDeleteOld(true);
     setConfirmRemoteDelete(false);
@@ -114,6 +120,9 @@ export function JobInspectorDrawer({
     // Every refresh of the page brings a new copy. Only a post that really changed may replace what
     // someone is typing.
   }, [job?.id, job?.updatedAt]);
+
+  // Saving or running a post changes it, so what came of that stays until another post is opened.
+  useEffect(() => setFeedback(null), [job?.id]);
 
   useEffect(() => {
     if (!job) return;
@@ -147,11 +156,13 @@ export function JobInspectorDrawer({
             : { caption: copy };
       await api.patch(`/api/jobs/${job.id}`, {
         title,
-        status,
         targetDate,
         publishAt,
         publishNowIfPastSlot,
-        ...(status === "queued" ? { lastError: null, nextRetryAt: null } : {}),
+        // Only a status that someone picked. The one that was there before could put a post back in the
+        // queue that has gone out in the meantime.
+        ...(status !== job.status && { status }),
+        ...(status !== job.status && status === "queued" && { lastError: null, nextRetryAt: null }),
         payload: {
           title,
           ...copyPatch,
@@ -425,15 +436,14 @@ export function JobInspectorDrawer({
             </a>
           )}
 
-          {job.status === "held" && releaseHint && (
+          {job.status === "held" && data && (
             <div className="flex items-start gap-2.5 rounded-xl border border-[var(--status-violet)]/40 bg-[var(--status-violet)]/8 p-3.5 text-[13px]">
               <CirclePause className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-violet)]" aria-hidden="true" />
               <HeldPostsActions
                 key={job.id}
                 jobs={[job]}
-                releaseHint={
-                  hasUnsavedEdits ? `${releaseHint} Save your changes below first, or they are lost.` : releaseHint
-                }
+                data={data}
+                releaseNote={hasUnsavedEdits ? "Save your changes below first, or they are lost." : undefined}
                 onNotify={(tone, text) => onNotify?.(tone, text)}
                 onRefresh={onUpdated}
                 onFocusLost={() => dialogRef.current?.focus()}
@@ -588,7 +598,13 @@ export function JobInspectorDrawer({
             </div>
           )}
 
-          <div className="space-y-3" onChange={() => setHasUnsavedEdits(true)}>
+          <div
+            className="space-y-3"
+            onChange={() => {
+              setHasUnsavedEdits(true);
+              setFeedback(current => (current?.ok ? null : current));
+            }}
+          >
             <div>
               <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">Title / Hook</label>
               <input

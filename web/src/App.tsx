@@ -22,7 +22,7 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { api } from "./api";
 import { AnalyticsView } from "./components/AnalyticsView";
@@ -38,12 +38,12 @@ import { NewChannelModal } from "./components/NewChannelModal";
 import { NewPostModal } from "./components/NewPostModal";
 import { NotificationCenter } from "./components/NotificationCenter";
 import { OverviewView } from "./components/OverviewView";
-import { describeRelease, HELD_POSTS_ID, HeldPostsNotice } from "./components/HeldPostsNotice";
+import { HELD_POSTS_ID, HeldPostsNotice } from "./components/HeldPostsNotice";
 import { PlatformIcon } from "./components/PlatformIcon";
 import { QueueView, type QueueStatusFilter } from "./components/QueueView";
 import { ToastStack, type ToastItem, type ToastTone } from "./components/ToastStack";
 import { VesperaLogo } from "./components/VesperaLogo";
-import { DOUBLE_CLICK_MS, doubleClickIsOver, ignoreTapsBriefly } from "./doubleClick";
+import { DOUBLE_CLICK_MS, ignoreTapsBriefly } from "./doubleClick";
 import { getSiblingJobs, groupJobsByVideo } from "./jobGroups";
 import type { BootstrapPayload, LiveBrowserSession, PlatformDefinition, PublishJob, SchedulerStatus } from "./types";
 
@@ -96,6 +96,13 @@ function buildRouteUrl(view: NavView, workspaceId: string): string {
   return path;
 }
 
+/** A button that was switched off or is gone has lost the keyboard focus, so this gives it a place again. */
+function keepFocus(button: Element | null) {
+  if (document.activeElement !== document.body) return;
+  const place = button instanceof HTMLElement && button.isConnected ? button : document.querySelector("main");
+  place?.focus({ preventScroll: true });
+}
+
 export function App() {
   const isConnectRoute =
     typeof window !== "undefined" && window.location.pathname.replace(/\/+$/, "") === "/connect";
@@ -138,7 +145,7 @@ export function App() {
   const [liveSession, setLiveSession] = useState<LiveBrowserSession | null>(null);
   const [schedulerBusy, setSchedulerBusy] = useState(false);
   /** When someone asked to turn Auto-Post on while posts are overdue. Null while nobody asks. */
-  const [autoPostQuestion, setAutoPostQuestion] = useState<{ dueCount: number; askedAt: number } | null>(null);
+  const [autoPostAskedAt, setAutoPostAskedAt] = useState<number | null>(null);
   const syncedTimerRef = useRef<number | null>(null);
   const requestCountRef = useRef(0);
   const shownRequestRef = useRef(0);
@@ -324,15 +331,20 @@ export function App() {
   const newestHeldAt = heldJobs.reduce((newest, j) => (j.heldAt && j.heldAt > newest ? j.heldAt : newest), "");
   const heldNoticeOpen = heldNoticeHiddenFor === null || newestHeldAt > heldNoticeHiddenFor;
 
-  if (autoPostQuestion && data?.scheduler?.enabled) setAutoPostQuestion(null);
+  const dueCount = data?.scheduler?.dueCount ?? 0;
+  const isAskingAutoPost = autoPostAskedAt !== null;
+  // Nothing left to ask: someone turned it on elsewhere, or nothing is due any more.
+  if (isAskingAutoPost && (data?.scheduler?.enabled || dueCount === 0)) setAutoPostAskedAt(null);
 
   function answerAutoPost(handler: () => void) {
-    if (autoPostQuestion && performance.now() - autoPostQuestion.askedAt >= DOUBLE_CLICK_MS) handler();
+    if (autoPostAskedAt !== null && performance.now() - autoPostAskedAt >= DOUBLE_CLICK_MS) handler();
   }
 
   function keepAutoPostPaused() {
-    setAutoPostQuestion(null);
-    ignoreTapsBriefly();
+    const button = document.activeElement;
+    flushSync(() => setAutoPostAskedAt(null));
+    void ignoreTapsBriefly();
+    keepFocus(button);
   }
 
   function setHeldNoticeOpen(open: boolean) {
@@ -362,6 +374,23 @@ export function App() {
         .map(c => ({ channel: ch, conn: c })),
     );
   }, [data]);
+
+  // What stands above the page. When a refresh changes it, another button comes up under the finger or
+  // a question says something new, so taps wait for a pause.
+  const above = data
+    ? JSON.stringify([
+        error,
+        heldJobs.map(j => j.id),
+        data.scheduler?.enabled,
+        isAskingAutoPost ? dueCount : overdueQueuedCount > 0,
+        attentionGroups.length > 0 || brokenConnections.length > 0,
+      ])
+    : null;
+  const shownAboveRef = useRef(above);
+  useLayoutEffect(() => {
+    if (shownAboveRef.current !== null && above !== shownAboveRef.current) void ignoreTapsBriefly();
+    shownAboveRef.current = above;
+  }, [above]);
 
   const failedOnlyCount = useMemo(
     () => attentionGroups.filter(g => g.hasFailed).length,
@@ -413,9 +442,7 @@ export function App() {
   }
 
   async function setAutoPost(enabled: boolean) {
-    const safeToMove = doubleClickIsOver();
     await api.post("/api/scheduler", { enabled });
-    await safeToMove;
     await loadData(false);
     pushToast(
       enabled ? "success" : "info",
@@ -435,30 +462,33 @@ export function App() {
       pushToast("error", err instanceof Error ? err.message : String(err));
     }
     flushSync(() => setSchedulerBusy(false));
-    ignoreTapsBriefly();
-    // A button that was switched off or is gone has lost the keyboard focus, so give it a place again.
-    if (document.activeElement !== document.body) return;
-    const place = button instanceof HTMLElement && button.isConnected ? button : document.querySelector("main");
-    place?.focus({ preventScroll: true });
+    void ignoreTapsBriefly();
+    keepFocus(button);
   }
 
   /**
    * Turning Auto-Post on publishes everything that is due, so that asks first. Only the server knows
    * what is due: this page can be minutes old, and the browser can be in another time zone.
+   * `confirmed` is the number of posts that someone already said yes to.
    */
-  async function handleAutoPostButton() {
-    let dueCount = 0;
+  async function turnAutoPostOn(confirmed = 0) {
+    let mustAsk = false;
     await runAutoPostStep(async () => {
-      if (data?.scheduler?.enabled) return setAutoPost(false);
       const { scheduler } = await api.getFresh<{ scheduler: SchedulerStatus }>("/api/scheduler");
-      // Someone turned it on elsewhere, so only show that.
-      if (scheduler.enabled) return loadData(false);
-      dueCount = scheduler.dueCount;
-      if (dueCount === 0) await setAutoPost(true);
+      mustAsk = !scheduler.enabled && scheduler.dueCount > 0 && scheduler.dueCount !== confirmed;
+      // The question needs the newest number. And if someone turned it on elsewhere, only show that.
+      if (mustAsk || scheduler.enabled) await loadData(false);
+      else await setAutoPost(true);
     });
-    if (dueCount === 0) return;
-    flushSync(() => setAutoPostQuestion({ dueCount, askedAt: performance.now() }));
+    if (!mustAsk) return;
+    if (confirmed > 0) pushToast("warning", "The number of overdue posts changed, so please read the question again.");
+    flushSync(() => setAutoPostAskedAt(performance.now()));
     document.getElementById(AUTO_POST_BUTTON_ID)?.focus();
+  }
+
+  function handleAutoPostButton() {
+    if (data?.scheduler?.enabled) void runAutoPostStep(() => setAutoPost(false));
+    else void turnAutoPostOn();
   }
 
   async function handleLiveBrowserClosed(outcome?: { verified: boolean; results?: LiveVerifyResult[] }) {
@@ -788,7 +818,7 @@ export function App() {
               <button
                 type="button"
                 disabled={schedulerBusy}
-                onClick={() => void handleAutoPostButton()}
+                onClick={handleAutoPostButton}
                 title={data.scheduler.enabled ? "Auto-Post is active (click to pause)" : "Auto-Post is paused (click to enable)"}
                 className={`vsp-transition hidden md:inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-[13px] font-semibold disabled:opacity-60 ${
                   data.scheduler.enabled
@@ -874,7 +904,7 @@ export function App() {
             />
           )}
 
-          {data && !data.scheduler?.enabled && (autoPostQuestion || overdueQueuedCount > 0) && (
+          {data && !data.scheduler?.enabled && (isAskingAutoPost || overdueQueuedCount > 0) && (
             <div
               onKeyDown={e => {
                 if (e.key === "Escape" && !schedulerBusy) keepAutoPostPaused();
@@ -884,12 +914,12 @@ export function App() {
               <div className="flex items-center gap-2 text-[var(--text-primary)]">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--status-amber)]" />
                 <span aria-live="polite">
-                  {autoPostQuestion ? (
+                  {isAskingAutoPost ? (
                     <>
                       <strong>Enable Auto-Post?</strong>{" "}
-                      {autoPostQuestion.dueCount === 1
+                      {dueCount === 1
                         ? "1 overdue post goes public within the next few minutes."
-                        : `${autoPostQuestion.dueCount} overdue posts go public one after another, starting within the next few minutes.`}
+                        : `${dueCount} overdue posts go public one after another, starting within the next few minutes.`}
                     </>
                   ) : (
                     <>
@@ -900,11 +930,11 @@ export function App() {
                 </span>
               </div>
               <div className="ml-auto flex gap-2">
-                {autoPostQuestion && (
+                {isAskingAutoPost && (
                   <button
                     type="button"
                     disabled={schedulerBusy}
-                    onClick={() => answerAutoPost(() => void runAutoPostStep(() => setAutoPost(true)))}
+                    onClick={() => answerAutoPost(() => void turnAutoPostOn(dueCount))}
                     className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
                   >
                     Enable and publish
@@ -916,16 +946,16 @@ export function App() {
                   id={AUTO_POST_BUTTON_ID}
                   disabled={schedulerBusy}
                   onClick={() => {
-                    if (autoPostQuestion) answerAutoPost(keepAutoPostPaused);
-                    else void handleAutoPostButton();
+                    if (isAskingAutoPost) answerAutoPost(keepAutoPostPaused);
+                    else handleAutoPostButton();
                   }}
                   className={`inline-flex min-w-36 items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold disabled:opacity-60 ${
-                    autoPostQuestion
+                    isAskingAutoPost
                       ? "border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                       : "border-amber-500 bg-amber-500 text-slate-950 hover:bg-amber-400"
                   }`}
                 >
-                  {autoPostQuestion ? (
+                  {isAskingAutoPost ? (
                     "Keep paused"
                   ) : (
                     <>
@@ -1219,10 +1249,10 @@ export function App() {
 
       <JobInspectorDrawer
         job={selectedJob}
+        data={data}
         platformDef={activePlatformDef}
         siblingJobs={selectedSiblingJobs}
         platforms={data?.platforms}
-        releaseHint={data && selectedJob ? describeRelease([selectedJob], data) : undefined}
         onSwitchJob={setSelectedJob}
         onClose={() => setSelectedJob(null)}
         onOpenLiveBrowser={setLiveSession}

@@ -128,12 +128,18 @@ function passTime(t: TestContext, minutes: number): void {
   t.mock.timers.setTime(Date.now() + minutes * 60_000);
 }
 
-/** Adds a webhook for posts on hold and returns the alerts it gets. */
-function collectAlerts(t: TestContext, store: VesperaStore): Array<{ count: number; message: string }> {
-  store.upsertWebhook({ name: "Alerts", targetUrl: "https://example.invalid/alerts", events: ["job.held"], enabled: true });
-  const alerts: Array<{ count: number; message: string }> = [];
+interface Alert {
+  title: string;
+  count: number;
+  message: string;
+}
+
+/** Adds a webhook and returns the alerts it gets. */
+function collectAlerts(t: TestContext, store: VesperaStore, event = "job.held"): Alert[] {
+  store.upsertWebhook({ name: "Alerts", targetUrl: "https://example.invalid/alerts", events: [event], enabled: true });
+  const alerts: Alert[] = [];
   t.mock.method(globalThis, "fetch", async (_url: unknown, init: { body: string }) => {
-    alerts.push((JSON.parse(init.body) as { data: { count: number; message: string } }).data);
+    alerts.push((JSON.parse(init.body) as { data: Alert }).data);
     return new Response("ok");
   });
   return alerts;
@@ -816,6 +822,56 @@ test("a failed upload does not bring back a post that was cancelled in the meant
   assert.equal(statusOf(store, "goes out"), "published");
   const timedOut = store.listJobs().find(job => job.title === "times out")!;
   assert.deepEqual(store.listAttempts(timedOut.id).map(attempt => attempt.outcome), ["failed"]);
+});
+
+test("a post that is saved during its upload does not go out a second time", async t => {
+  useClock(t);
+  const { store, adapter, scheduler } = boot(t, tempDir(t));
+  addChannel(store);
+  const ends: Record<string, () => ExecutionResult> = {
+    "is not sure": () => ({ status: "needs_human_action", message: "Nobody confirmed it." }),
+    "is refused": () => ({ status: "failed", message: "Daily upload limit reached." }),
+    "breaks off": () => {
+      throw new Error("socket hang up");
+    },
+  };
+  for (const title of Object.keys(ends)) addPost(store, title, at(1));
+  adapter.respond = job => {
+    // Whoever saves a post can send the status along that it had before the upload.
+    store.updateJob(job.id, { status: "queued" });
+    return ends[job.title]();
+  };
+  store.setSetting("auto_scheduler_enabled", "true");
+  scheduler.start();
+  await runFor(t, 60);
+  assert.deepEqual(adapter.sent, Object.keys(ends));
+  assert.equal(statusOf(store, "is not sure"), "needs_human_action");
+  assert.equal(statusOf(store, "is refused"), "failed");
+  assert.equal(statusOf(store, "breaks off"), "needs_human_action");
+});
+
+test("whoever cancels a post during its upload hears that it may be public", async t => {
+  useClock(t);
+  const { store, adapter, worker } = boot(t, tempDir(t));
+  addChannel(store);
+  const alerts = collectAlerts(t, store, "job.needs_human_action");
+  const unsure = addPost(store, "cancelled, not sure", at(-3));
+  addPost(store, "deleted, not sure", at(-2));
+  const refused = addPost(store, "cancelled, refused", at(-1));
+  adapter.respond = job => {
+    if (job.title.startsWith("deleted")) store.deleteJob(job.id);
+    else store.updateJob(job.id, { status: "cancelled" });
+    return job.id === refused.id
+      ? { status: "failed", message: "Daily upload limit reached." }
+      : { status: "needs_human_action", message: "Nobody confirmed it." };
+  };
+  await worker.runDueJobs();
+  assert.deepEqual(alerts.map(alert => alert.title), ["cancelled, not sure", "deleted, not sure"]);
+  assert.equal(store.getJob(unsure.id)?.status, "cancelled");
+  assert.equal(store.getJob(unsure.id)?.lastError, "Nobody confirmed it.");
+  // This one is surely not public, so there is nothing to look at.
+  assert.equal(store.getJob(refused.id)?.status, "cancelled");
+  assert.equal(store.getJob(refused.id)?.lastError, undefined);
 });
 
 test("a post that signing in puts back in the queue is held too, unless someone asked for it", async t => {
