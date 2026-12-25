@@ -12,7 +12,9 @@ import type { OfflineBreak, PublishJob } from "./types.js";
 export const HOLD_AFTER_OFFLINE_MINUTES = { default: 30, min: 5, max: 10_080 } as const;
 
 export const HELD_POST_MESSAGE =
-  "This post is on hold because Vespera was off for a while. Check that it is not public yet, then release it.";
+  "This post is on hold, because it was overdue when Vespera came back. Check that it is not public yet, then release it.";
+
+export const NO_HOLD_BY_HAND_MESSAGE = "Vespera puts posts on hold by itself. Use 'draft' to keep a post back.";
 
 /**
  * Judges a break by the time Vespera last said it was running. No time at all counts as a long break:
@@ -32,17 +34,11 @@ export interface HeldPostsReport {
   jobs: PublishJob[];
 }
 
-/**
- * While the server is stopped nobody has held the missed posts yet. Doing it here means a restored
- * database can be checked with the CLI before Vespera starts for the first time.
- */
-function holdMissedPosts(store: VesperaStore): void {
-  const { newBreak, jobs } = store.findMissedJobs();
-  if (newBreak || jobs.length > 0) store.checkIn();
-}
-
 export function getHeldPosts(store: VesperaStore): HeldPostsReport {
-  holdMissedPosts(store);
+  // While the server is stopped nobody has held the missed posts yet. Doing it here means a restored
+  // database can be checked with the CLI before Vespera starts for the first time.
+  const missed = store.findMissedJobs();
+  if (missed.newBreak || missed.jobs.length > 0) store.checkIn();
   const jobs = store.listJobs({ status: "held" });
   return {
     count: jobs.length,
@@ -86,20 +82,22 @@ export function changeHeldPosts(
   }
 
   const heldBefore = store.listJobs({ status: "held" }).map(job => job.id);
-  holdMissedPosts(store);
+  // Also counts as a sign of life. Without the server running, a released post would otherwise go
+  // back on hold at the next start, even right after the release.
+  store.checkIn();
   const wanted = all ? heldBefore : [...new Set(ids)];
   const jobs = action === "release" ? store.releaseHeldJobs(wanted) : store.cancelHeldJobs(wanted);
   if (!all && jobs.length === 0) {
     throw Object.assign(new Error("None of these posts is on hold."), { statusCode: 404 });
   }
   const changedIds = new Set(jobs.map(job => job.id));
-  return {
-    action,
-    count: jobs.length,
-    jobs,
-    skippedIds: wanted.filter(id => !changedIds.has(id)),
-    message: [describeChange(store, action, jobs), all ? describeNewlyHeld(store.countHeldJobs()) : ""].filter(Boolean).join(" "),
-  };
+  const skippedIds = wanted.filter(id => !changedIds.has(id));
+  const notes = [
+    describeChange(store, action, jobs),
+    skippedIds.length > 0 ? `Skipped ${countPosts(skippedIds.length)} that ${skippedIds.length === 1 ? "was" : "were"} not on hold.` : "",
+    all ? describeNewlyHeld(store.countHeldJobs()) : "",
+  ];
+  return { action, count: jobs.length, jobs, skippedIds, message: notes.filter(Boolean).join(" ") };
 }
 
 export function countPosts(count: number): string {
@@ -108,8 +106,8 @@ export function countPosts(count: number): string {
 
 export function describeHeldPosts(count: number): string {
   return count === 1
-    ? "1 post is on hold because Vespera was off for a while. It did not go out."
-    : `${count} posts are on hold because Vespera was off for a while. They did not go out.`;
+    ? "1 post is on hold. It was overdue when Vespera came back, so it did not go out by itself."
+    : `${count} posts are on hold. They were overdue when Vespera came back, so they did not go out by themselves.`;
 }
 
 function describeNewlyHeld(count: number): string {
@@ -118,17 +116,19 @@ function describeNewlyHeld(count: number): string {
 
 function describeChange(store: VesperaStore, action: HeldPostsAction, jobs: PublishJob[]): string {
   if (jobs.length === 0) return "No posts were on hold.";
-  if (action === "cancel") return `Cancelled ${countPosts(jobs.length)}.`;
+  if (action === "cancel") {
+    const repeating = jobs.filter(job => job.payload.repeatIntervalDays).length;
+    return `Cancelled ${countPosts(jobs.length)}.${repeating > 0 ? ` That also ends the repeats of ${countPosts(repeating)}.` : ""}`;
+  }
 
   const released = `Released ${countPosts(jobs.length)}.`;
+  const runnable = new Set(store.listRunnableJobs().map(job => job.id));
+  const goingOut = jobs.filter(job => runnable.has(job.id)).length;
+  if (goingOut === 0) return `${released} Nothing goes out yet: the time has not come, or the account is paused.`;
   if (store.getSetting("auto_scheduler_enabled") !== "true") {
     return `${released} Auto-Post is paused, so nothing goes out until you turn it on or run due posts.`;
   }
-  const runnable = new Set(store.listRunnableJobs().map(job => job.id));
-  const goingOut = jobs.filter(job => runnable.has(job.id)).length;
-  if (goingOut === jobs.length) {
-    return `${released} Vespera publishes ${goingOut === 1 ? "it" : "them"} within the next few minutes.`;
-  }
-  if (goingOut === 0) return `${released} Nothing goes out yet: the time has not come, or the account is paused.`;
-  return `${released} Vespera publishes ${goingOut} within the next few minutes. The rest wait for their time or a paused account.`;
+  const when = goingOut === 1 ? "within the next few minutes" : "one after another, starting within the next few minutes";
+  if (goingOut === jobs.length) return `${released} Vespera publishes ${goingOut === 1 ? "it" : "them"} ${when}.`;
+  return `${released} Vespera publishes ${goingOut} of them ${when}. The rest wait for their time or a paused account.`;
 }

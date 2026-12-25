@@ -130,7 +130,7 @@ const TOOLS = [
   {
     name: "vespera_list_held_posts",
     description:
-      "List posts on hold. They were due while Vespera was off, so they did not go out. After a restored backup some of them may be public already.",
+      "List posts on hold. They were overdue when Vespera came back after a break, so they did not go out by themselves. After a restored backup some of them may be public already.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {

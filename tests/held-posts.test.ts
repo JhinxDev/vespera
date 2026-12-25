@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -12,13 +12,19 @@ import { EdgeStudioAdapter } from "../src/adapters/edge-studio.js";
 import type { AdapterExecutionOptions } from "../src/adapters/types.js";
 import { WebhookAdapter } from "../src/adapters/webhook.js";
 import { YouTubeApiAdapter } from "../src/adapters/youtube-api.js";
-import { syncRssFeed } from "../src/automations/engine.js";
+import { announceHeldPosts, syncRssFeed } from "../src/automations/engine.js";
 import { resolveRuntimeConfig } from "../src/config.js";
 import { VesperaStore, type EnqueueJobInput } from "../src/db.js";
 import { changeHeldPosts, getHeldPosts, wasOffTooLong } from "../src/held-posts.js";
 import { handleMcpRequest } from "../src/mcp.js";
 import { createSchedulerManager, createVesperaServer } from "../src/server.js";
-import type { ChannelConfig, ChannelConnection, ExecutionResult, PublishJob } from "../src/types.js";
+import type {
+  ChannelConfig,
+  ChannelConnection,
+  ExecutionResult,
+  PublishingManifest,
+  PublishJob,
+} from "../src/types.js";
 import { PublishWorker } from "../src/worker.js";
 
 /** Notes what would have been published. Nothing leaves the process. */
@@ -128,7 +134,7 @@ function missOnePost(t: TestContext, dir: string): void {
   const before = boot(t, dir);
   addChannel(before.store);
   addPost(before.store, "missed", at(60));
-  addPost(before.store, "later", at(600));
+  addPost(before.store, "later", at(240));
   before.store.setSetting("auto_scheduler_enabled", "true");
   before.scheduler.start();
   before.shutDown();
@@ -183,10 +189,14 @@ test("a long outage holds what was missed, and later posts go out on time", asyn
   const [step] = store.listAttempts(store.listJobs({ status: "held" })[0].id);
   assert.equal(step.outcome, "held");
 
-  await runFor(t, 470);
+  await runFor(t, 115);
   assert.deepEqual(adapter.sent, []);
-  await runFor(t, 15);
+  await runFor(t, 10);
   assert.deepEqual(adapter.sent, ["later"]);
+  // Someone who adds a post for a time in the past wants it out now. It was not missed.
+  addPost(store, "added afterwards", at(100));
+  await runFor(t, 2);
+  assert.deepEqual(adapter.sent, ["later", "added afterwards"]);
   assert.deepEqual(heldTitles(store), ["missed"]);
 });
 
@@ -225,6 +235,35 @@ test("a restored database publishes nothing a second time", async t => {
   assert.deepEqual(restored.adapter.sent, []);
 });
 
+test("a leftover -wal file does not make a restored database look alive", async t => {
+  useClock(t);
+  const liveDir = tempDir(t);
+  const restoredDir = tempDir(t);
+  const live = boot(t, liveDir);
+  addChannel(live.store);
+  addPost(live.store, "first", at(60));
+  live.store.setSetting("auto_scheduler_enabled", "true");
+  live.scheduler.start();
+  await runFor(t, 10);
+  live.store.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+  cpSync(join(liveDir, "vespera.sqlite"), join(restoredDir, "vespera.sqlite"));
+  await runFor(t, 60);
+  assert.deepEqual(live.adapter.sent, ["first"]);
+  // SQLite empties the file by itself now and then. After that it holds only the newest changes.
+  live.store.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+  await runFor(t, 5);
+  // The computer crashes, and only the main file is restored.
+  cpSync(join(liveDir, "vespera.sqlite-wal"), join(restoredDir, "vespera.sqlite-wal"));
+  live.shutDown();
+
+  const restored = boot(t, restoredDir);
+  assert.equal(statusOf(restored.store, "first"), "queued");
+  restored.scheduler.start();
+  assert.deepEqual(heldTitles(restored.store), ["first"]);
+  await runFor(t, 10);
+  assert.deepEqual(restored.adapter.sent, []);
+});
+
 test("a database from before this feature holds its overdue posts at the first start", async t => {
   useClock(t);
   const dir = tempDir(t);
@@ -233,6 +272,9 @@ test("a database from before this feature holds its overdue posts at the first s
   addPost(before.store, "overdue", at(-600));
   addPost(before.store, "later", at(10));
   before.store.setSetting("auto_scheduler_enabled", "true");
+  for (const event of ["job.needs_human_action", "job.published"]) {
+    before.store.upsertWebhook({ name: event, targetUrl: "https://example.invalid/alerts", events: [event], enabled: false });
+  }
   before.shutDown();
   const old = new DatabaseSync(join(dir, "vespera.sqlite"));
   old.exec(`
@@ -248,6 +290,10 @@ test("a database from before this feature holds its overdue posts at the first s
   after.scheduler.start();
   assert.deepEqual(heldTitles(after.store), ["overdue"]);
   assert.deepEqual(after.scheduler.status().lastBreak, { startedAt: undefined, endedAt: at(1) });
+  assert.deepEqual(after.store.listWebhooks().map(hook => hook.events), [
+    ["job.needs_human_action", "job.held"],
+    ["job.published"],
+  ]);
   await runFor(t, 15);
   assert.deepEqual(after.adapter.sent, ["later"]);
 });
@@ -301,6 +347,23 @@ test("a released post goes out once, the others stay on hold", async t => {
   assert.deepEqual([...adapter.sent].sort(), ["one", "three", "two"]);
 });
 
+test("a post that is released while Vespera is off goes out after a start soon after", async t => {
+  const dir = tempDir(t);
+  missOnePost(t, dir);
+  const cliOnly = boot(t, dir);
+  assert.equal(getHeldPosts(cliOnly.store).count, 1);
+  passTime(t, 20);
+  assert.equal(changeHeldPosts(cliOnly.store, "release", { all: true }).count, 1);
+  cliOnly.shutDown();
+
+  passTime(t, 25);
+  const { store, adapter, scheduler } = boot(t, dir);
+  scheduler.start();
+  await runFor(t, 2);
+  assert.deepEqual(adapter.sent, ["missed"]);
+  assert.deepEqual(heldTitles(store), []);
+});
+
 test("a released post that is still waiting is held again after the next long outage", async t => {
   const dir = tempDir(t);
   missOnePost(t, dir);
@@ -332,6 +395,37 @@ test("a cancelled post never goes out", async t => {
   await runFor(t, 60);
   assert.deepEqual(adapter.sent, []);
   assert.throws(() => changeHeldPosts(store, "release", { jobIds: [store.listJobs()[0].id] }), /None of these posts is on hold/);
+});
+
+test("the answer says what a release or a cancel really does", async t => {
+  useClock(t);
+  const dir = tempDir(t);
+  const before = boot(t, dir);
+  addChannel(before.store);
+  for (const title of ["one", "two", "three", "four"]) addPost(before.store, title, at(30));
+  addPost(before.store, "weekly", at(30), { payload: { repeatIntervalDays: 7 } });
+  addPost(before.store, "paused account", at(30), { platform: "telegram" });
+  before.store.checkIn();
+  before.shutDown();
+  passTime(t, 120);
+
+  const { store } = boot(t, dir);
+  getHeldPosts(store);
+  const change = (action: "release" | "cancel", ...titles: string[]) =>
+    changeHeldPosts(store, action, {
+      jobIds: titles.map(title => store.listJobs().find(job => job.title === title)?.id ?? title),
+    }).message;
+  store.upsertConnection({ channelId: "studio", platform: "telegram", handle: "studio", adapter: "webhook", enabled: false });
+  // Turning Auto-Post on would not help here, so the answer must not suggest it.
+  assert.equal(
+    change("release", "paused account"),
+    "Released 1 post. Nothing goes out yet: the time has not come, or the account is paused.",
+  );
+  assert.match(change("release", "one"), /Auto-Post is paused, so nothing goes out/);
+  store.setSetting("auto_scheduler_enabled", "true");
+  assert.match(change("release", "two", "three"), /publishes them one after another, starting within the next few minutes/);
+  assert.equal(change("cancel", "weekly"), "Cancelled 1 post. That also ends the repeats of 1 post.");
+  assert.equal(change("cancel", "four", "one"), "Cancelled 1 post. Skipped 1 post that was not on hold.");
 });
 
 test("releasing needs either ids or an explicit all", async t => {
@@ -425,6 +519,11 @@ test("every way to run due posts skips held posts", async t => {
   });
 });
 
+test("the CLI waits for a moment when the server writes to the database", t => {
+  const { store } = boot(t, tempDir(t));
+  assert.deepEqual({ ...store.db.prepare("PRAGMA busy_timeout").get() }, { timeout: 5000 });
+});
+
 test("nothing goes out when Vespera cannot tell what it missed", async t => {
   const dir = tempDir(t);
   missOnePost(t, dir);
@@ -488,6 +587,88 @@ test("paused Auto-Post and a long upload do not look like an outage", async t =>
   assert.equal(scheduler.status().heldCount, 0);
 });
 
+test("a long upload in a run without the server does not look like an outage either", async t => {
+  useClock(t);
+  const { store, adapter, worker } = boot(t, tempDir(t));
+  addChannel(store);
+  addPost(store, "long upload", at(-2));
+  addPost(store, "next", at(-1));
+  let finishUpload = () => {};
+  adapter.respond = () =>
+    new Promise(resolve => {
+      finishUpload = () => resolve({ status: "published", message: "Recorded." });
+    });
+  const run = worker.runDueJobs();
+  await runFor(t, 90);
+  adapter.respond = () => ({ status: "published", message: "Recorded." });
+  finishUpload();
+  assert.equal((await run).length, 2);
+  assert.deepEqual(adapter.sent, ["long upload", "next"]);
+});
+
+test("the rest of a run goes on hold when the computer sleeps during an upload", async t => {
+  useClock(t);
+  const { store, adapter, worker } = boot(t, tempDir(t));
+  addChannel(store);
+  for (const [index, title] of ["one", "two", "three"].entries()) addPost(store, title, at(index - 10));
+  adapter.respond = job => {
+    if (job.title === "one") passTime(t, 480);
+    return { status: "published", message: "Recorded." };
+  };
+  assert.equal((await worker.runDueJobs()).length, 1);
+  assert.deepEqual(adapter.sent, ["one"]);
+  assert.deepEqual(heldTitles(store), ["three", "two"]);
+});
+
+test("a post that changes while its file is checked does not go out", async t => {
+  useClock(t);
+  const { store, adapter, worker } = boot(t, tempDir(t));
+  addChannel(store);
+  for (const [status, fileIsFine] of [["cancelled", true], ["held", true], ["cancelled", false]] as const) {
+    const title = `${status} ${fileIsFine}`;
+    const job = addPost(store, title, at(-1));
+    const check = t.mock.method(store, "verifyMediaIntegrity", async () => {
+      store.db.prepare("UPDATE jobs SET status = ? WHERE id = ?").run(status, job.id);
+      return { ok: fileIsFine, reason: fileIsFine ? undefined : "Missing video file" };
+    });
+    await worker.runDueJobs();
+    check.mock.restore();
+    assert.equal(statusOf(store, title), status);
+  }
+  assert.deepEqual(adapter.sent, []);
+});
+
+test("a limit does not count posts that just went on hold", async t => {
+  const dir = tempDir(t);
+  missOnePost(t, dir);
+  const { store, adapter, worker } = boot(t, dir);
+  addPost(store, "wanted now", at(120));
+  passTime(t, 1);
+  store.bulkRescheduleJobs([store.listJobs().find(job => job.title === "wanted now")!.id], "2026-06-01", at(121));
+  await worker.runDueJobs({ limit: 1 });
+  assert.deepEqual(adapter.sent, ["wanted now"]);
+  assert.deepEqual(heldTitles(store), ["missed"]);
+});
+
+test("two runs at the same moment publish a post once", async t => {
+  useClock(t);
+  const { store, adapter, worker } = boot(t, tempDir(t));
+  addChannel(store);
+  const job = addPost(store, "only once", at(-1));
+  await Promise.all([worker.runDueJobs(), worker.runDueJobs()]);
+  assert.deepEqual(adapter.sent, ["only once"]);
+
+  const publish = adapter.respond;
+  adapter.respond = async job => {
+    adapter.respond = publish;
+    // Someone presses the button a second time while the upload is still running.
+    assert.equal((await worker.runSingleJob(store.getJob(job.id)!)).status, "running");
+    return publish(job);
+  };
+  await worker.runSingleJob(store.getJob(job.id)!);
+  assert.deepEqual(adapter.sent, ["only once", "only once"]);
+});
+
 test("a post that was cancelled during an earlier upload does not go out", async t => {
   useClock(t);
   const { store, adapter, worker } = boot(t, tempDir(t));
@@ -543,6 +724,63 @@ test("a paused account hides nothing: its overdue posts are held as well", async
   assert.deepEqual(adapter.sent, []);
 });
 
+test("a dry run that finds a missing file keeps the post on hold", async t => {
+  const dir = tempDir(t);
+  missOnePost(t, dir);
+  const { store, worker, scheduler } = boot(t, dir);
+  scheduler.start();
+  const [job] = store.listJobs({ status: "held" });
+  store.saveJob({ ...job, videoPath: join(dir, "missing.mp4") });
+  assert.equal((await worker.runSingleJob(store.getJob(job.id)!, { dryRun: true })).status, "failed");
+  assert.equal(statusOf(store, "missed"), "held");
+  assert.match(store.getJob(job.id)?.lastError ?? "", /Missing video file/);
+});
+
+test("a clock that was ahead for a while does not put new posts on hold", async t => {
+  useClock(t);
+  const { store, adapter, scheduler } = boot(t, tempDir(t));
+  addChannel(store);
+  store.setSetting("last_break_ended_at", at(3 * 24 * 60));
+  store.setSetting("auto_scheduler_enabled", "true");
+  scheduler.start();
+  assert.equal(store.getLastBreak()?.endedAt, at(0));
+  addPost(store, "due", at(5));
+  await runFor(t, 10);
+  assert.deepEqual(adapter.sent, ["due"]);
+});
+
+test("an import after a long break holds what was due before it", async t => {
+  const dir = tempDir(t);
+  missOnePost(t, dir);
+  const { store, scheduler } = boot(t, dir);
+  scheduler.start();
+  const deliverable = (title: string, publishAt: string): PublishingManifest["deliverables"][number] => ({
+    channelId: "studio",
+    videoId: title,
+    currentVersionId: "v1",
+    episode: title,
+    title,
+    targetDate: publishAt.slice(0, 10),
+    publishAtToronto: publishAt,
+    files: { videoPath: "", videoSha256: "", videoBytes: 0 },
+    platforms: { discord: {} },
+  });
+  const manifest = {
+    deliverables: [
+      deliverable("due before", at(90)),
+      deliverable("known as public", at(91)),
+      deliverable("due later", at(500)),
+    ],
+  };
+  const receipt = { channelId: "studio", videoId: "known as public", platform: "discord", targetDate: at(91).slice(0, 10) };
+  const summary = store.importManifest(manifest, [{ ...receipt, status: "published" }]);
+  assert.equal(summary.created, 3);
+  assert.equal(summary.held, 1);
+  assert.deepEqual(heldTitles(store), ["due before", "missed"]);
+  assert.equal(statusOf(store, "known as public"), "published");
+  assert.equal(statusOf(store, "due later"), "queued");
+});
+
 test("moving or retrying a held post does not release it", async t => {
   const dir = tempDir(t);
   missOnePost(t, dir);
@@ -588,11 +826,18 @@ test("new feed items are held once after a long break", async t => {
   t.mock.method(globalThis, "fetch", async () => new Response(feedXml, { status: feedStatus }));
   const sync = () => syncRssFeed(store, store.listRssFeeds()[0]);
   assert.match((await sync()).error ?? "", /503/);
-
   feedStatus = 200;
+  feedXml = "<html><body>Back soon</body></html>";
+  assert.equal((await sync()).itemsSeen, 0);
+
   feedXml = "<rss><item><guid>a</guid><title>Item A</title></item></rss>";
   assert.deepEqual(await sync(), { feedId: store.listRssFeeds()[0].id, queued: 0, held: 1, itemsSeen: 1 });
   assert.equal(statusOf(store, "Item A"), "held");
+  // Feed posts do not go out late by themselves. Whoever releases one wants exactly that.
+  const [itemA] = store.listJobs({ status: "held" });
+  assert.equal(itemA.publishNowIfPastSlot, false);
+  changeHeldPosts(store, "release", { jobIds: [itemA.id] });
+  assert.equal(store.getJob(itemA.id)?.publishNowIfPastSlot, true);
 
   feedXml = "<rss><item><guid>b</guid><title>Item B</title></item><item><guid>a</guid><title>Item A</title></item></rss>";
   assert.equal((await sync()).queued, 1);
@@ -620,10 +865,11 @@ test("releasing a repeating post does not set off the repeats that were missed",
   assert.equal(Date.parse(next.publishAt), Date.parse(at(36 * day)));
 });
 
-test("an alert goes out once for all held posts", async t => {
+test("an alert goes out once for all held posts, also while Auto-Post is paused", async t => {
   const dir = tempDir(t);
   missOnePost(t, dir);
   const { store, scheduler } = boot(t, dir);
+  scheduler.setEnabled(false);
   addPost(store, "second", at(90));
   store.db.prepare("UPDATE jobs SET created_at = ?").run(at(0));
   store.upsertWebhook({ name: "Alerts", targetUrl: "https://example.invalid/alerts", events: ["job.held"], enabled: true });
@@ -636,7 +882,73 @@ test("an alert goes out once for all held posts", async t => {
   await runFor(t, 10);
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0].count, 2);
-  assert.match(alerts[0].message, /2 posts are on hold.*They did not go out/);
+  assert.match(alerts[0].message, /2 posts are on hold.*did not go out by themselves/);
+});
+
+test("an alert that nobody accepted goes out again, also after a restart", async t => {
+  const dir = tempDir(t);
+  missOnePost(t, dir);
+  const first = boot(t, dir);
+  first.store.upsertWebhook({ name: "Alerts", targetUrl: "https://example.invalid/alerts", events: ["job.held"], enabled: true });
+  const tries: string[] = [];
+  let network: "down" | "broken" | "up" = "down";
+  t.mock.method(globalThis, "fetch", async () => {
+    tries.push(network);
+    if (network === "down") throw new Error("getaddrinfo EAI_AGAIN");
+    return new Response("", { status: network === "up" ? 200 : 502 });
+  });
+  first.scheduler.start();
+  await runFor(t, 5);
+  assert.deepEqual(tries, ["down", "down", "down"]);
+  network = "broken";
+  await runFor(t, 5);
+  first.shutDown();
+
+  network = "up";
+  passTime(t, 15);
+  const second = boot(t, dir);
+  second.scheduler.start();
+  await runFor(t, 60);
+  assert.deepEqual(tries, ["down", "down", "down", "broken", "up"]);
+});
+
+test("an alert that never arrives stops after a while", async t => {
+  const dir = tempDir(t);
+  missOnePost(t, dir);
+  const { store, scheduler } = boot(t, dir);
+  store.upsertWebhook({ name: "Alerts", targetUrl: "https://example.invalid/alerts", events: ["job.held"], enabled: true });
+  const send = t.mock.method(globalThis, "fetch", async () => new Response("", { status: 404 }));
+  scheduler.start();
+  for (let hour = 0; hour < 48; hour++) {
+    await announceHeldPosts(store);
+    passTime(t, 60);
+  }
+  assert.equal(send.mock.callCount(), 10);
+});
+
+test("a run without the server sends the alert after its last post", async t => {
+  const dir = tempDir(t);
+  missOnePost(t, dir);
+  const { store, adapter, worker } = boot(t, dir);
+  store.upsertWebhook({ name: "Alerts", targetUrl: "https://example.invalid/alerts", events: ["job.held"], enabled: true });
+  addPost(store, "waiting for login", at(60), { status: "needs_login" });
+  store.db.prepare("UPDATE jobs SET created_at = ?").run(at(0));
+  const send = t.mock.method(globalThis, "fetch", async () => {
+    // A sign-in that finishes right now puts another missed post back in the queue.
+    store.saveSessionCheck({
+      channelId: "studio",
+      platform: "discord",
+      status: "signed_in",
+      expectedHandle: "studio",
+      checkedAt: new Date().toISOString(),
+    });
+    return new Response("ok");
+  });
+  assert.deepEqual(await worker.runDueJobs(), []);
+  assert.equal(send.mock.callCount(), 1);
+  await worker.runDueJobs();
+  assert.deepEqual(adapter.sent, []);
+  assert.deepEqual(heldTitles(store), ["missed", "waiting for login"]);
 });
 
 test("the limit is a setting", async t => {
@@ -658,6 +970,8 @@ test("REST lists, releases and cancels held posts and blocks the ways around", a
   for (const title of ["one", "two", "three"]) addPost(before.store, title, at(60));
   addPost(before.store, "failed", at(60), { status: "failed" });
   addPost(before.store, "draft", at(60), { status: "draft" });
+  addPost(before.store, "moved", at(600));
+  addPost(before.store, "moved with others", at(600));
   before.shutDown();
   passTime(t, 120);
 
@@ -668,7 +982,9 @@ test("REST lists, releases and cancels held posts and blocks the ways around", a
   const ids = new Map((list.body.jobs as PublishJob[]).map(job => [job.title, job.id]));
 
   assert.equal((await call("POST", `/api/jobs/${ids.get("one")}/run`, {})).status, 409);
-  assert.equal((await call("PATCH", `/api/jobs/${ids.get("one")}`, { status: "queued" })).status, 409);
+  for (const status of ["queued", "running", ["queued"]]) {
+    assert.equal((await call("PATCH", `/api/jobs/${ids.get("one")}`, { status })).status, 409);
+  }
   assert.equal((await call("POST", `/api/jobs/${ids.get("one")}/run`, { dryRun: true })).status, 200);
   assert.equal((await call("PATCH", `/api/jobs/${ids.get("one")}`, { title: "one", publishAt: at(61) })).status, 200);
   await call("POST", "/api/jobs/bulk", { action: "retry", jobIds: [...ids.values()] });
@@ -676,7 +992,9 @@ test("REST lists, releases and cancels held posts and blocks the ways around", a
   assert.deepEqual(heldTitles(store), ["one", "three", "two"]);
   assert.deepEqual(adapter.sent, []);
 
-  assert.equal((await call("POST", "/api/held-posts/release", {})).status, 400);
+  for (const body of [{}, null, { jobIds: "all" }]) {
+    assert.equal((await call("POST", "/api/held-posts/release", body)).status, 400);
+  }
   assert.equal((await call("POST", "/api/held-posts/release", { jobIds: ["unknown"] })).status, 404);
   const released = await call("POST", "/api/held-posts/release", { jobIds: [ids.get("one")] });
   assert.equal(released.body.count, 1);
@@ -691,8 +1009,23 @@ test("REST lists, releases and cancels held posts and blocks the ways around", a
   await call("PATCH", `/api/jobs/${draft.id}`, { status: "queued" });
   await call("POST", "/api/scheduler", { runNow: true });
   assert.deepEqual(adapter.sent, ["one", "draft"]);
+  const [moved, movedWithOthers] = ["moved", "moved with others"].map(title => store.listJobs().find(job => job.title === title)!.id);
+  const slot = { targetDate: at(119).slice(0, 10), publishAt: at(119) };
+  await call("PATCH", `/api/jobs/${moved}`, slot);
+  await call("POST", "/api/jobs/bulk", { action: "reschedule", jobIds: [movedWithOthers], ...slot });
+  await call("POST", "/api/scheduler", { runNow: true });
+  assert.deepEqual(adapter.sent.splice(2).sort(), ["moved", "moved with others"]);
+
+  // Nobody can put a post on hold by hand, and no request brings back everything that was cancelled.
   const [failed] = store.listJobs({ status: "failed" });
   assert.equal((await call("PATCH", `/api/jobs/${failed.id}`, { status: "held" })).status, 400);
+  const byHand = { channelId: "studio", platforms: ["discord"], title: "by hand", status: "held" };
+  assert.equal((await call("POST", "/api/jobs", byHand)).status, 400);
+  for (const body of [{ action: "retry" }, { action: "retry", jobIds: [] }, { action: "retry", channelId: "studio" }]) {
+    assert.equal((await call("POST", "/api/jobs/bulk", body)).status, 400);
+  }
+  assert.equal(statusOf(store, "two"), "cancelled");
+
   adapter.respond = () => ({ status: "failed", message: "Request timed out" });
   await call("POST", `/api/jobs/${failed.id}/run`, {});
   assert.equal(store.getJob(failed.id)?.status, "queued");
@@ -742,9 +1075,11 @@ test("CLI lists, releases and cancels held posts", async t => {
   assert.equal(report.count, 3);
   const id = (title: string) => report.jobs.find(job => job.title === title)?.id ?? "";
 
-  const nothing = await cli(dir, "release-held");
+  const [nothing, dryRun] = await Promise.all([cli(dir, "release-held"), cli(dir, "release-held", "--all", "--dry-run")]);
   assert.equal(nothing.code, 1);
   assert.match(nothing.stderr, /either their ids or all of them/);
+  assert.equal(dryRun.code, 1);
+  assert.match(dryRun.stderr, /Unknown option --dry-run. Nothing was changed/);
   const release = await cli(dir, "release-held", "--json", id("one"));
   assert.equal((JSON.parse(release.stdout) as { count: number }).count, 1);
   const cancel = await cli(dir, "cancel-held", "--all");
@@ -757,6 +1092,51 @@ test("CLI lists, releases and cancels held posts", async t => {
     "three cancelled",
     "two cancelled",
   ]);
+});
+
+test("only a server that really starts holds the missed posts", async t => {
+  const dir = tempDir(t);
+  const past = new Date(Date.now() - 7_200_000).toISOString();
+  const { store, shutDown } = boot(t, dir);
+  addChannel(store);
+  addPost(store, "missed", new Date(Date.now() - 3_600_000).toISOString());
+  addPost(store, "in another process", past, { status: "running" });
+  store.setSetting("last_alive_at", past);
+  store.db.prepare("UPDATE jobs SET created_at = ?").run(past);
+  shutDown();
+
+  const portInUse = createServer();
+  await new Promise<void>(resolve => portInUse.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = portInUse.address() as AddressInfo;
+  const failedStart = startCli(dir, ["serve"], { VESPERA_PORT: String(port) });
+  onEnd(t, () => failedStart.kill());
+  assert.notEqual(await new Promise(resolve => failedStart.once("exit", resolve)), 0);
+  await new Promise(resolve => portInUse.close(resolve));
+  const untouched = boot(t, dir);
+  assert.equal(untouched.store.getSetting("last_alive_at"), past);
+  assert.equal(statusOf(untouched.store, "in another process"), "running");
+  untouched.shutDown();
+
+  const server = startCli(dir, ["serve"], { VESPERA_PORT: String(port) });
+  onEnd(t, () => server.kill());
+  let output = "";
+  await new Promise<void>((resolve, reject) => {
+    server.once("exit", code => reject(new Error(`Vespera stopped with code ${code}: ${output}`)));
+    for (const stream of [server.stdout, server.stderr]) {
+      stream.on("data", chunk => {
+        output += chunk;
+        if (/Scheduler: .*\n/.test(output)) resolve();
+      });
+    }
+  });
+  assert.match(output, /Scheduler: PAUSED \(0 due, 0 overdue, 1 on hold\)/);
+  server.removeAllListeners("exit");
+  const stopped = new Promise(resolve => server.once("exit", resolve));
+  server.kill();
+  await stopped;
+  const after = boot(t, dir);
+  assert.deepEqual(heldTitles(after.store), ["missed"]);
+  assert.equal(statusOf(after.store, "in another process"), "needs_human_action");
 });
 
 test("a new database has missed nothing", t => {
@@ -795,15 +1175,23 @@ async function serve(t: TestContext, dir: string) {
   return { ...instance, call };
 }
 
-/** Runs the real CLI on the database in `dir`, and never on the one of whoever runs the tests. */
-function cli(dir: string, ...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+/** Starts the real CLI on the database in `dir`, and never on the one of whoever runs the tests. */
+function startCli(dir: string, args: string[], extraEnv: Record<string, string> = {}) {
   const { VESPERA_HOST: _host, VESPERA_PORT: _port, ...env } = process.env;
-  return new Promise(resolve => {
-    execFile(
-      process.execPath,
-      ["--import", import.meta.resolve("tsx"), fileURLToPath(new URL("../src/cli.ts", import.meta.url)), ...args],
-      { cwd: dir, env: { ...env, VESPERA_DATA_DIR: dir, VESPERA_CHANNELS_FILE: join(dir, "channels.json") } },
-      (error, stdout, stderr) => resolve({ code: error ? Number(error.code ?? 1) : 0, stdout, stderr }),
-    );
-  });
+  return spawn(
+    process.execPath,
+    ["--import", import.meta.resolve("tsx"), fileURLToPath(new URL("../src/cli.ts", import.meta.url)), ...args],
+    { cwd: dir, env: { ...env, VESPERA_DATA_DIR: dir, VESPERA_CHANNELS_FILE: join(dir, "channels.json"), ...extraEnv } },
+  );
+}
+
+/** Runs one CLI command to its end. */
+async function cli(dir: string, ...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  const child = startCli(dir, args);
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", chunk => (stdout += chunk));
+  child.stderr.on("data", chunk => (stderr += chunk));
+  const code = await new Promise<number | null>(resolve => child.once("close", resolve));
+  return { code: code ?? 1, stdout, stderr };
 }

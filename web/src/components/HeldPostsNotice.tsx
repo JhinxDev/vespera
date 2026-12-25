@@ -2,10 +2,11 @@ import { ChevronDown, CirclePause, Film } from "lucide-react";
 import { useId, useMemo, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { api, formatRelativeDateLabel, formatTime12h } from "../api";
+import { DOUBLE_CLICK_MS, doubleClickIsOver } from "../doubleClick";
 import { groupJobsByVideo } from "../jobGroups";
 import type { BootstrapPayload, OfflineBreak, PublishJob } from "../types";
 import { PlatformIcon } from "./PlatformIcon";
-import type { NotifyFn } from "./ToastStack";
+import type { NotifyFn, ToastTone } from "./ToastStack";
 
 export const HELD_POSTS_ID = "held-posts";
 
@@ -16,15 +17,18 @@ function formatMoment(iso: string): string {
 }
 
 function describeBreak(held: PublishJob[], lastBreak?: OfflineBreak): string {
-  const [these, them] = held.length === 1 ? ["this post", "it"] : ["these posts", "them"];
-  const outcome = `so it held ${these} instead of publishing ${them} late.`;
+  const isOne = held.length === 1;
   // Posts from an earlier break can still be on hold, so name the times only when they fit all of them.
-  const fitsAll = lastBreak && held.every(job => (job.heldAt ?? "") >= lastBreak.endedAt);
-  if (!fitsAll) return `Vespera was off for a while, ${outcome}`;
+  if (!lastBreak || held.some(job => (job.heldAt ?? "") < lastBreak.endedAt)) {
+    return isOne
+      ? "It was overdue when Vespera came back, so it did not go out by itself."
+      : "They were overdue when Vespera came back, so they did not go out by themselves.";
+  }
+  const outcome = `so it held ${isOne ? "this post" : "these posts"} instead of publishing ${isOne ? "it" : "them"} late.`;
   const end = formatMoment(lastBreak.endedAt);
   return lastBreak.startedAt
     ? `Vespera was off from ${formatMoment(lastBreak.startedAt)} to ${end}, ${outcome}`
-    : `Vespera was off for a while before it started on ${end}, ${outcome}`;
+    : `Vespera started on ${end} and could not tell how long it was off, ${outcome}`;
 }
 
 function isAccountPaused(job: PublishJob, channels: BootstrapPayload["channels"]): boolean {
@@ -32,20 +36,30 @@ function isAccountPaused(job: PublishJob, channels: BootstrapPayload["channels"]
   return !channel?.connections.find(c => c.platform === job.platform)?.enabled;
 }
 
+/** The browser may be in another time zone than Vespera, so a time without an offset counts as due. */
+function isDue(job: PublishJob): boolean {
+  return !/(z|[+-]\d\d:?\d\d)$/i.test(job.publishAt) || Date.parse(job.publishAt) <= Date.now();
+}
+
 /** Says what releasing these posts does, so nobody publishes something without knowing it. */
 export function describeRelease(jobs: PublishJob[], data: BootstrapPayload): string {
-  const [they, wait, are, go] = jobs.length === 1 ? ["it", "waits", "is", "goes"] : ["they", "wait", "are", "go"];
-  if (!data.scheduler?.enabled) {
-    return `Auto-Post is paused, so ${they} ${wait} in the queue until you turn it on or click Run Due.`;
-  }
-  const goingOut = jobs.filter(
-    job => Date.parse(job.publishAt) <= Date.now() && !isAccountPaused(job, data.channels),
-  ).length;
+  const isOne = jobs.length === 1;
+  const goingOut = jobs.filter(job => isDue(job) && !isAccountPaused(job, data.channels)).length;
   if (goingOut === 0) return "Nothing goes out yet: the time has not come, or the account is paused.";
-  const check = `Make sure ${they} ${are} not public yet.`;
+  if (!data.scheduler?.enabled) {
+    return `Auto-Post is paused, so ${isOne ? "it waits" : "they wait"} in the queue until you turn it on or click Run Due.`;
+  }
+  const when = goingOut === 1 ? "within a few minutes" : "one after another, starting within a few minutes";
+  const check = `Make sure ${isOne ? "it is" : "they are"} not public yet.`;
   return goingOut === jobs.length
-    ? `Auto-Post is on, so ${they} ${go} public within a few minutes. ${check}`
-    : `Auto-Post is on, so ${goingOut} of them ${goingOut === 1 ? "goes" : "go"} public within a few minutes. The rest wait for their time or a paused account. ${check}`;
+    ? `Auto-Post is on, so ${isOne ? "it goes" : "they go"} public ${when}. ${check}`
+    : `Auto-Post is on, so ${goingOut} of them ${goingOut === 1 ? "goes" : "go"} public ${when}. The rest wait for their time or a paused account. ${check}`;
+}
+
+interface Question {
+  action: "release" | "cancel";
+  jobIds: string[];
+  askedAt: number;
 }
 
 interface HeldPostsActionsProps {
@@ -55,40 +69,55 @@ interface HeldPostsActionsProps {
   children: ReactNode;
   onNotify: NotifyFn;
   onRefresh: () => Promise<void>;
-  onDone?: () => void;
+  /** Gives the keyboard focus a new place when the button that had it is gone. */
+  onFocusLost: () => void;
 }
 
 /** Release and cancel, for the list and for a single post. Both ask first. */
-export function HeldPostsActions({ jobs, releaseHint, children, onNotify, onRefresh, onDone }: HeldPostsActionsProps) {
-  const [question, setQuestion] = useState<{ action: "release" | "cancel"; jobIds: string } | null>(null);
+export function HeldPostsActions({ jobs, releaseHint, children, onNotify, onRefresh, onFocusLost }: HeldPostsActionsProps) {
+  const [question, setQuestion] = useState<Question | null>(null);
   const [busy, setBusy] = useState(false);
   const id = useId();
 
-  const jobIds = jobs.map(job => job.id).join();
   // An answer counts only for exactly the posts it was asked for.
-  const asking = question?.jobIds === jobIds ? question.action : null;
-  const isOne = jobs.length === 1;
-  const posts = isOne ? "post" : "posts";
-  const verb = asking === "release" ? "Release" : "Cancel";
+  if (question && !busy && question.jobIds.join() !== jobs.map(job => job.id).join()) setQuestion(null);
 
-  function keepOnHold() {
-    flushSync(() => setQuestion(null));
-    document.getElementById(`${id}-${asking}`)?.focus();
+  function ask(action: Question["action"]) {
+    setQuestion({ action, jobIds: jobs.map(job => job.id), askedAt: performance.now() });
+    // What a release does depends on Auto-Post, and someone may have switched it elsewhere.
+    void onRefresh();
   }
 
-  async function apply() {
+  function close({ action }: Question) {
+    flushSync(() => {
+      setQuestion(null);
+      setBusy(false);
+    });
+    if (document.activeElement !== document.body) return;
+    const button = document.getElementById(`${id}-${action}`);
+    if (button instanceof HTMLButtonElement && !button.disabled) button.focus();
+    else onFocusLost();
+  }
+
+  async function apply(asked: Question) {
     setBusy(true);
+    const safeToMove = doubleClickIsOver();
+    let tone: ToastTone;
+    let text: string;
     try {
-      const res = await api.post<{ message: string }>(`/api/held-posts/${asking}`, { jobIds: jobs.map(job => job.id) });
-      await onRefresh();
-      onNotify("success", res.message);
-      onDone?.();
+      const res = await api.post<{ message: string; skippedIds: string[] }>(`/api/held-posts/${asked.action}`, {
+        jobIds: asked.jobIds,
+      });
+      tone = res.skippedIds.length > 0 ? "warning" : "success";
+      text = res.message;
     } catch (err) {
-      await onRefresh();
-      onNotify("error", err instanceof Error ? err.message : String(err));
+      tone = "error";
+      text = err instanceof Error ? err.message : String(err);
     }
-    setQuestion(null);
-    setBusy(false);
+    await safeToMove;
+    await onRefresh();
+    onNotify(tone, text);
+    close(asked);
   }
 
   const button =
@@ -96,18 +125,18 @@ export function HeldPostsActions({ jobs, releaseHint, children, onNotify, onRefr
   const primary = `${button} bg-[var(--accent-primary)] font-semibold text-white enabled:hover:brightness-110`;
   const secondary = `${button} border border-[var(--border-strong)] bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)] enabled:hover:bg-[var(--bg-hover)]`;
 
-  // The two keys stop React from reusing the buttons: "Keep on hold" takes the place and the focus of
-  // "Release", so pressing twice never publishes anything.
-  if (!asking) {
+  // The two keys stop React from reusing the buttons for something else.
+  if (!question) {
+    const posts = jobs.length === 1 ? "post" : "posts";
     return (
       <div key="actions" className="flex flex-wrap items-center justify-between gap-3">
         {children}
-        <div className="flex w-full gap-2 sm:w-auto">
+        <div className="ml-auto flex w-full gap-2 sm:w-auto">
           <button
             type="button"
             id={`${id}-cancel`}
             disabled={jobs.length === 0}
-            onClick={() => setQuestion({ action: "cancel", jobIds })}
+            onClick={() => ask("cancel")}
             className={secondary}
           >
             Cancel {posts}
@@ -116,7 +145,7 @@ export function HeldPostsActions({ jobs, releaseHint, children, onNotify, onRefr
             type="button"
             id={`${id}-release`}
             disabled={jobs.length === 0}
-            onClick={() => setQuestion({ action: "release", jobIds })}
+            onClick={() => ask("release")}
             className={primary}
           >
             Release {posts}
@@ -126,6 +155,28 @@ export function HeldPostsActions({ jobs, releaseHint, children, onNotify, onRefr
     );
   }
 
+  const isOne = question.jobIds.length === 1;
+  const isRelease = question.action === "release";
+  const verb = isRelease ? "Release" : "Cancel";
+  const repeating = jobs.filter(job => job.payload.repeatIntervalDays).length;
+
+  function answer(handler: () => void) {
+    if (question && performance.now() - question.askedAt >= DOUBLE_CLICK_MS) handler();
+  }
+
+  const confirmButton = (
+    <button type="button" disabled={busy} onClick={() => answer(() => void apply(question))} className={primary}>
+      {busy
+        ? isRelease ? "Releasing..." : "Cancelling..."
+        : `${verb} ${isOne ? "post" : countPosts(question.jobIds.length)}`}
+    </button>
+  );
+  const keepButton = (
+    <button type="button" autoFocus disabled={busy} onClick={() => answer(() => close(question))} className={secondary}>
+      Keep on hold
+    </button>
+  );
+
   return (
     <div
       key="question"
@@ -134,27 +185,24 @@ export function HeldPostsActions({ jobs, releaseHint, children, onNotify, onRefr
       onKeyDown={e => {
         if (e.key !== "Escape" || busy) return;
         e.stopPropagation();
-        keepOnHold();
+        close(question);
       }}
       className="flex flex-wrap items-center justify-between gap-3"
     >
       <p id={`${id}-question`} className="min-w-0 max-w-[75ch] leading-relaxed text-[var(--text-secondary)]">
         <strong className="font-semibold text-[var(--text-primary)]">
-          {verb} {isOne ? "this post" : countPosts(jobs.length)}?
+          {verb} {isOne ? "this post" : countPosts(question.jobIds.length)}?
         </strong>{" "}
-        {asking === "release"
+        {isRelease
           ? releaseHint
           : `Vespera will not publish ${isOne ? "it" : "them"}. You find ${isOne ? "it" : "them"} in the queue under Cancelled.`}
+        {!isRelease && repeating > 0 && ` That also ends ${isOne ? "its repeats" : `the repeats of ${countPosts(repeating)}`}.`}
       </p>
-      <div className="flex w-full gap-2 sm:w-auto">
-        <button type="button" disabled={busy} onClick={() => void apply()} className={primary}>
-          {busy
-            ? asking === "release" ? "Releasing..." : "Cancelling..."
-            : `${verb} ${isOne ? "post" : countPosts(jobs.length)}`}
-        </button>
-        <button type="button" autoFocus disabled={busy} onClick={keepOnHold} className={secondary}>
-          Keep on hold
-        </button>
+      {/* "Keep on hold" takes the place of the button that asked, so clicking there again changes nothing. */}
+      <div className="ml-auto flex w-full gap-2 sm:w-auto">
+        {!isRelease && keepButton}
+        {confirmButton}
+        {isRelease && keepButton}
       </div>
     </div>
   );
@@ -162,6 +210,7 @@ export function HeldPostsActions({ jobs, releaseHint, children, onNotify, onRefr
 
 interface HeldPostsNoticeProps {
   data: BootstrapPayload;
+  activeChannelId: string;
   open: boolean;
   onToggle: () => void;
   onSelectJob: (job: PublishJob) => void;
@@ -170,7 +219,15 @@ interface HeldPostsNoticeProps {
 }
 
 /** Posts that Vespera missed while it was off. None of them goes out until someone releases it. */
-export function HeldPostsNotice({ data, open, onToggle, onSelectJob, onNotify, onRefresh }: HeldPostsNoticeProps) {
+export function HeldPostsNotice({
+  data,
+  activeChannelId,
+  open,
+  onToggle,
+  onSelectJob,
+  onNotify,
+  onRefresh,
+}: HeldPostsNoticeProps) {
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const held = useMemo(() => data.jobs.filter(job => job.status === "held"), [data.jobs]);
@@ -181,10 +238,19 @@ export function HeldPostsNotice({ data, open, onToggle, onSelectJob, onNotify, o
   const platformById = useMemo(() => new Map(data.platforms.map(p => [p.id, p])), [data.platforms]);
   const channelNameById = useMemo(() => new Map(data.channels.map(c => [c.id, c.name])), [data.channels]);
 
+  // Forget posts that are no longer on hold, or one that comes back later would be selected already.
+  const selected = held.filter(job => selectedIds.has(job.id));
+  if (selected.length < selectedIds.size) setSelectedIds(new Set(selected.map(job => job.id)));
+
   if (held.length === 0) return null;
 
-  // Someone else may have handled a selected post in the meantime.
-  const selected = held.filter(job => selectedIds.has(job.id));
+  // The list always shows every workspace, also while the rest of the page shows only one.
+  const isMoreThanActive = activeChannelId !== "all" && held.some(job => job.channelId !== activeChannelId);
+
+  function platformLabel(job: PublishJob): string {
+    const name = platformById.get(job.platform)?.name ?? job.platform;
+    return isAccountPaused(job, data.channels) ? `${name} (account paused)` : name;
+  }
 
   function select(jobs: PublishJob[], checked: boolean) {
     setSelectedIds(prev => {
@@ -239,7 +305,7 @@ export function HeldPostsNotice({ data, open, onToggle, onSelectJob, onNotify, o
                 <label className="flex shrink-0 cursor-pointer items-start gap-3">
                   <input
                     type="checkbox"
-                    aria-label={`Select ${video.title}`}
+                    aria-label={`Select ${video.title} on ${video.jobs.map(platformLabel).join(", ")}`}
                     checked={chosen === video.jobs.length}
                     ref={box => {
                       if (box) box.indeterminate = chosen > 0 && chosen < video.jobs.length;
@@ -269,13 +335,10 @@ export function HeldPostsNotice({ data, open, onToggle, onSelectJob, onNotify, o
                   </div>
                   <div className="mt-2 flex flex-wrap gap-1.5">
                     {video.jobs.map(job => {
-                      const platform = platformById.get(job.platform);
-                      const name = platform?.name ?? job.platform;
                       const content = (
                         <>
-                          <PlatformIcon platformId={job.platform} platform={platform} size="xs" />
-                          {name}
-                          {isAccountPaused(job, data.channels) && " (account paused)"}
+                          <PlatformIcon platformId={job.platform} platform={platformById.get(job.platform)} size="xs" />
+                          {platformLabel(job)}
                         </>
                       );
                       if (video.jobs.length === 1) {
@@ -292,7 +355,7 @@ export function HeldPostsNotice({ data, open, onToggle, onSelectJob, onNotify, o
                         >
                           <input
                             type="checkbox"
-                            aria-label={`Select ${video.title} on ${name}`}
+                            aria-label={`Select ${video.title} on ${platformLabel(job)}`}
                             checked={selectedIds.has(job.id)}
                             onChange={e => select([job], e.target.checked)}
                             className="h-3.5 w-3.5 accent-[var(--accent-primary)]"
@@ -314,9 +377,9 @@ export function HeldPostsNotice({ data, open, onToggle, onSelectJob, onNotify, o
             releaseHint={describeRelease(selected, data)}
             onNotify={onNotify}
             onRefresh={onRefresh}
-            onDone={() => {
-              setSelectedIds(new Set());
-              document.getElementById(HELD_POSTS_ID)?.focus({ preventScroll: true });
+            onFocusLost={() => {
+              const place = document.getElementById(HELD_POSTS_ID) ?? document.querySelector("main");
+              place?.focus({ preventScroll: true });
             }}
           >
             <label className="flex cursor-pointer items-center gap-2.5 text-[var(--text-primary)]">
@@ -329,7 +392,7 @@ export function HeldPostsNotice({ data, open, onToggle, onSelectJob, onNotify, o
                 onChange={e => select(held, e.target.checked)}
                 className="h-4 w-4 accent-[var(--accent-primary)]"
               />
-              Select all
+              {isMoreThanActive ? "Select all in every workspace" : "Select all"}
               <span className="tabular-nums text-[var(--text-secondary)]">
                 {selected.length} of {held.length} selected
               </span>

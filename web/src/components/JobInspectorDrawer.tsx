@@ -1,5 +1,5 @@
 import { CheckCircle2, ChevronDown, ChevronRight, CirclePause, ExternalLink, Monitor, Play, RefreshCw, ShieldAlert, Trash2, Upload, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   api,
   diagnoseJobError,
@@ -77,6 +77,7 @@ export function JobInspectorDrawer({
   const [replaceFile, setReplaceFile] = useState<File | null>(null);
   const [replaceDeleteOld, setReplaceDeleteOld] = useState(true);
   const [confirmRemoteDelete, setConfirmRemoteDelete] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!job) return;
@@ -322,10 +323,12 @@ export function JobInspectorDrawer({
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-[2px]" onClick={onClose}>
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-label={`Inspect ${job.title}`}
         onClick={e => e.stopPropagation()}
-        className="flex h-full w-full max-w-[460px] flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl"
+        className="flex h-full w-full max-w-[460px] flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl outline-none"
       >
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-4">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -422,17 +425,17 @@ export function JobInspectorDrawer({
             <div className="flex items-start gap-2.5 rounded-xl border border-[var(--status-violet)]/40 bg-[var(--status-violet)]/8 p-3.5 text-[13px]">
               <CirclePause className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-violet)]" aria-hidden="true" />
               <HeldPostsActions
+                key={job.id}
                 jobs={[job]}
                 releaseHint={releaseHint}
-                onNotify={(tone, text) => {
-                  setFeedback({ ok: tone === "success", text });
-                  onNotify?.(tone, text);
-                }}
+                onNotify={(tone, text) => onNotify?.(tone, text)}
                 onRefresh={onUpdated}
+                onFocusLost={() => dialogRef.current?.focus()}
               >
                 <p className="leading-relaxed text-[var(--text-secondary)]">
-                  <strong className="font-semibold text-[var(--text-primary)]">This post is on hold.</strong> Vespera was
-                  off for a while and did not publish it late. Check that it is not public yet, then release or cancel it.
+                  <strong className="font-semibold text-[var(--text-primary)]">This post is on hold.</strong> It was
+                  overdue when Vespera came back, so it did not go out by itself. Check that it is not public yet, then
+                  release or cancel it.
                 </p>
               </HeldPostsActions>
             </div>
@@ -480,7 +483,7 @@ export function JobInspectorDrawer({
                     {diagnosis?.detail && (
                       <p className="text-xs leading-relaxed text-rose-200/90">{diagnosis.detail}</p>
                     )}
-                    {diagnosis && diagnosis.nextSteps.length > 0 && (
+                    {diagnosis && diagnosis.nextSteps.length > 0 && job.status !== "held" && (
                       <ol className="list-decimal space-y-1 pl-4 text-xs text-rose-100/90">
                         {diagnosis.nextSteps.map((step, idx) => (
                           <li key={idx}>{step}</li>
@@ -510,40 +513,42 @@ export function JobInspectorDrawer({
                   </div>
                 )}
 
-                <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                  {(diagnosis?.suggestRetry ?? true) && job.status !== "held" && (
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() => void handleRun(false)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 ${busy === "run" ? "animate-spin" : ""}`} />
-                      {busy === "run" ? `Retrying ${pLabel}...` : `Retry ${pLabel} Now`}
-                    </button>
-                  )}
-                  {onOpenLiveBrowser && (job.status === "failed" || job.status === "needs_human_action" || job.status === "needs_login") && (
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() => void handleOpenLiveBrowser()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
-                    >
-                      <Monitor className="h-3.5 w-3.5" />
-                      {busy === "liveBrowser" ? "Starting Live Browser..." : `Open ${pLabel} in Live Browser`}
-                    </button>
-                  )}
-                  {job.status !== "cancelled" && (
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() => void handleSkipSlot()}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/35 bg-black/25 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-60"
-                    >
-                      {busy === "skip" ? "Skipping..." : `Skip ${pLabel} Slot`}
-                    </button>
-                  )}
-                </div>
+                {job.status !== "held" && (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {(diagnosis?.suggestRetry ?? true) && (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() => void handleRun(false)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${busy === "run" ? "animate-spin" : ""}`} />
+                        {busy === "run" ? `Retrying ${pLabel}...` : `Retry ${pLabel} Now`}
+                      </button>
+                    )}
+                    {onOpenLiveBrowser && (job.status === "failed" || job.status === "needs_human_action" || job.status === "needs_login") && (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() => void handleOpenLiveBrowser()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
+                      >
+                        <Monitor className="h-3.5 w-3.5" />
+                        {busy === "liveBrowser" ? "Starting Live Browser..." : `Open ${pLabel} in Live Browser`}
+                      </button>
+                    )}
+                    {job.status !== "cancelled" && (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() => void handleSkipSlot()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/35 bg-black/25 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-60"
+                      >
+                        {busy === "skip" ? "Skipping..." : `Skip ${pLabel} Slot`}
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 <div className="border-t border-rose-500/20 pt-2">
                   <button

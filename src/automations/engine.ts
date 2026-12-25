@@ -1,6 +1,6 @@
 import { signWebhookPayload } from "../adapters/webhook.js";
 import type { VesperaStore } from "../db.js";
-import { countPosts, describeHeldPosts } from "../held-posts.js";
+import { describeHeldPosts } from "../held-posts.js";
 import type { PublishJob, RssFeedRecord } from "../types.js";
 
 export interface ParsedFeedItem {
@@ -73,7 +73,7 @@ export async function syncRssFeed(
     const xml = await res.text();
     const items = parseRssOrAtomXml(xml);
     let queued = 0;
-    const held: PublishJob[] = [];
+    let held = 0;
     const targetDate = now.slice(0, 10);
     // After a long break an older database may not know that these items went out already.
     const newItemStatus = !feed.autoPublish ? "draft" : feed.holdNextItems ? "held" : "queued";
@@ -101,7 +101,7 @@ export async function syncRssFeed(
           },
         });
         if (!created.created) continue;
-        if (created.job.status === "held") held.push(created.job);
+        if (created.job.status === "held") held += 1;
         else queued += 1;
       }
     }
@@ -110,10 +110,14 @@ export async function syncRssFeed(
       lastCheckedAt: now,
       lastGuid: items[0]?.guid ?? feed.lastGuid,
       lastError: null,
-      holdNextItems: false,
+      // An answer without items, such as a maintenance page, says nothing about what is out already.
+      holdNextItems: items.length > 0 ? false : undefined,
     });
-    await announceHeldPosts(store, held);
-    return { feedId: feed.id, queued, held: held.length, itemsSeen: items.length };
+    if (held > 0) {
+      store.requestHeldAlert();
+      await announceHeldPosts(store);
+    }
+    return { feedId: feed.id, queued, held, itemsSeen: items.length };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     store.updateRssFeedSync(feed.id, { lastCheckedAt: now, lastError: msg });
@@ -191,6 +195,7 @@ export function buildWebhookRequestBody(
   });
 }
 
+/** Returns how many receivers accepted the event. */
 export async function dispatchWebhookEvent(
   store: VesperaStore,
   event: string,
@@ -224,7 +229,7 @@ export async function dispatchWebhookEvent(
         responseBody: text,
         deliveredAt,
       });
-      sent += 1;
+      if (res.ok) sent += 1;
     } catch (err) {
       store.recordWebhookDelivery({
         webhookId: hook.id,
@@ -239,20 +244,46 @@ export async function dispatchWebhookEvent(
   return sent;
 }
 
-/** Tells the owner once per batch that posts are on hold. Never throws: an alert must not stop the scheduler. */
-export async function announceHeldPosts(store: VesperaStore, held: PublishJob[]): Promise<void> {
-  if (held.length === 0) return;
-  console.warn(`[hold] Put ${countPosts(held.length)} on hold because Vespera was off.`);
-  const shown = held.slice(0, 10).map(job => `• ${job.title} (${job.platform})`);
-  if (held.length > shown.length) shown.push(`and ${held.length - shown.length} more`);
-  await dispatchWebhookEvent(store, "job.held", {
-    count: held.length,
-    jobIds: held.map(job => job.id),
-    message: [
-      `${describeHeldPosts(held.length)} Open Vespera to release or cancel ${held.length === 1 ? "it" : "them"}.`,
-      ...shown,
-    ].join("\n"),
-  }).catch(() => {});
+const HELD_ALERT_TRIES = 10;
+const alertOnItsWay = new WeakSet<VesperaStore>();
+
+/**
+ * Tells the owner that posts are on hold, if store.requestHeldAlert() asked for it. After a power cut
+ * the network often comes back later than Vespera, so an alert that nobody accepted goes out again
+ * after 1, 2, 4 and more minutes. Never throws: an alert must not stop the scheduler.
+ */
+export async function announceHeldPosts(store: VesperaStore): Promise<void> {
+  if (alertOnItsWay.has(store)) return;
+  alertOnItsWay.add(store);
+  try {
+    const nowMs = Date.now();
+    const dueMs = Date.parse(store.getSetting("held_alert_due_at") ?? "");
+    if (!(dueMs <= nowMs)) return;
+    const held = store.listJobs({ status: "held" });
+    const tries = Number(store.getSetting("held_alert_tries") ?? 0) + 1;
+    const tryAgain = held.length > 0 && tries < HELD_ALERT_TRIES;
+    // Counted before sending, so that it also ends if Vespera stops each time during a try.
+    store.setSetting("held_alert_tries", String(tries));
+    store.setSetting("held_alert_due_at", tryAgain ? new Date(nowMs + 2 ** (tries - 1) * 60_000).toISOString() : "");
+    if (held.length === 0) return;
+
+    const shown = held.slice(0, 10).map(job => `• ${job.title} (${job.platform})`);
+    if (held.length > shown.length) shown.push(`and ${held.length - shown.length} more`);
+    const accepted = await dispatchWebhookEvent(store, "job.held", {
+      count: held.length,
+      jobIds: held.map(job => job.id),
+      message: [
+        `${describeHeldPosts(held.length)} Open Vespera to release or cancel ${held.length === 1 ? "it" : "them"}.`,
+        ...shown,
+      ].join("\n"),
+    });
+    // Back at zero means that more posts went on hold while this one was on its way. They get their own.
+    if (accepted > 0 && store.getSetting("held_alert_tries") !== "0") store.setSetting("held_alert_due_at", "");
+  } catch (err) {
+    console.error(`[hold] alert error: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    alertOnItsWay.delete(store);
+  }
 }
 
 export async function sendTestWebhook(

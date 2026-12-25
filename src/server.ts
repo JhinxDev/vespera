@@ -21,7 +21,13 @@ import {
 } from "./comments/collector.js";
 import type { RuntimeConfig } from "./config.js";
 import type { VesperaStore } from "./db.js";
-import { changeHeldPosts, getHeldPosts, HELD_POST_MESSAGE, type HeldPostsAction } from "./held-posts.js";
+import {
+  changeHeldPosts,
+  getHeldPosts,
+  HELD_POST_MESSAGE,
+  type HeldPostsAction,
+  NO_HOLD_BY_HAND_MESSAGE,
+} from "./held-posts.js";
 import {
   buildOAuthStartUrl,
   getOAuthProviderStatus,
@@ -95,7 +101,7 @@ async function readBodyJson<T = Record<string, unknown>>(req: IncomingMessage): 
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return {} as T;
   try {
-    return JSON.parse(raw) as T;
+    return (JSON.parse(raw) ?? {}) as T;
   } catch {
     const err = new Error("Invalid JSON request body.") as Error & { statusCode?: number };
     err.statusCode = 400;
@@ -202,10 +208,11 @@ export function createSchedulerManager(
   // Vespera is not off during that time.
   function checkIn(): void {
     try {
-      void announceHeldPosts(store, store.checkIn());
+      store.checkIn();
     } catch (err) {
       console.error(`[scheduler] check-in error: ${err instanceof Error ? err.message : String(err)}`);
     }
+    void announceHeldPosts(store);
   }
 
   async function tick(opts: { forceRun?: boolean; dryRun?: boolean } = {}): Promise<{ ran: number; results: unknown[] }> {
@@ -1227,6 +1234,10 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 400, { ok: false, error: "channelId and platform(s) are required." });
           return;
         }
+        if (String(body.status) === "held") {
+          sendJson(res, 400, { ok: false, error: NO_HOLD_BY_HAND_MESSAGE });
+          return;
+        }
 
         const rawVisibility = body.visibility !== undefined ? String(body.visibility).trim().toLowerCase() : undefined;
         if (rawVisibility !== undefined && rawVisibility !== "public" && rawVisibility !== "unlisted" && rawVisibility !== "private") {
@@ -1311,6 +1322,11 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         let affected = 0;
 
         if (action === "retry") {
+          // Without either, this would publish everything that was ever cancelled.
+          if (jobIds.length === 0 && !body.filterStatus) {
+            sendJson(res, 400, { ok: false, error: "Say which posts to retry: jobIds or a filterStatus." });
+            return;
+          }
           affected = store.bulkRetryJobs(jobIds.length > 0 ? jobIds : undefined, {
             channelId: body.channelId,
             status: body.filterStatus,
@@ -1366,20 +1382,21 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           return;
         }
         const isHeld = current.status === "held";
-        if (isHeld && (body.status === "queued" || body.status === "running")) {
+        const nextStatus = body.status !== undefined ? (String(body.status) as JobStatus) : undefined;
+        if (isHeld && (nextStatus === "queued" || nextStatus === "running")) {
           sendJson(res, 409, { ok: false, error: HELD_POST_MESSAGE });
           return;
         }
-        if (!isHeld && body.status === "held") {
-          sendJson(res, 400, { ok: false, error: "Vespera puts posts on hold by itself. Use 'draft' to keep a post back." });
+        if (!isHeld && nextStatus === "held") {
+          sendJson(res, 400, { ok: false, error: NO_HOLD_BY_HAND_MESSAGE });
           return;
         }
-        const backInQueue = body.status === "queued" && current.status !== "queued";
+        const backInQueue = nextStatus === "queued" && current.status !== "queued";
         const newTime = body.publishAt !== undefined && String(body.publishAt) !== current.publishAt;
         const updated = store.updateJob(current.id, {
           confirmedAt: !isHeld && (backInQueue || newTime) ? new Date().toISOString() : undefined,
           title: body.title !== undefined ? String(body.title) : undefined,
-          status: body.status !== undefined ? (String(body.status) as JobStatus) : undefined,
+          status: nextStatus,
           targetDate: body.targetDate !== undefined ? String(body.targetDate) : undefined,
           publishAt: body.publishAt !== undefined ? String(body.publishAt) : undefined,
           publishNowIfPastSlot: body.publishNowIfPastSlot !== undefined ? Boolean(body.publishNowIfPastSlot) : undefined,

@@ -39,35 +39,50 @@ function parseArgs(argv: string[]) {
   return { command, positional, flags };
 }
 
-function runHeldPostsCommand(store: VesperaStore, command: string, ids: string[], asJson: boolean, all: boolean): void {
-  if (command === "held") {
-    const report = getHeldPosts(store);
-    if (asJson) {
-      console.log(JSON.stringify({ ok: true, ...report }, null, 2));
-      return;
-    }
-    if (report.count === 0) {
-      console.log("No posts are on hold.");
-      return;
-    }
-    console.log(`${describeHeldPosts(report.count)}\n`);
-    for (const job of report.jobs) {
-      console.log(`${job.id}  ${job.publishAt}  ${job.channelId}/${job.platform}  ${job.title}`);
-    }
-    console.log("\nCheck that a post is not public yet before you release it.");
-    console.log("Release:  vespera release-held <id...>  or --all");
-    console.log("Cancel:   vespera cancel-held <id...>   or --all");
-    return;
-  }
-
+function runHeldPostsCommand(
+  store: VesperaStore,
+  command: string,
+  ids: string[],
+  flags: Record<string, string | boolean>,
+): void {
+  const asJson = flags.json === true;
   try {
-    const change = changeHeldPosts(store, command === "release-held" ? "release" : "cancel", { jobIds: ids, all });
+    // Something like --dry-run does not exist here, and must not end in a real release.
+    const unknown = Object.keys(flags).find(flag => !SWITCHES.has(flag));
+    if (unknown) throw new Error(`Unknown option --${unknown}. Nothing was changed. Use --all or --json.`);
+
+    if (command === "held") {
+      const report = getHeldPosts(store);
+      if (asJson) {
+        console.log(JSON.stringify({ ok: true, ...report }, null, 2));
+        return;
+      }
+      if (report.count === 0) {
+        console.log("No posts are on hold.");
+        return;
+      }
+      console.log(`${describeHeldPosts(report.count)}\n`);
+      for (const job of report.jobs) {
+        console.log(`${job.id}  ${job.publishAt}  ${job.channelId}/${job.platform}  ${job.title}`);
+      }
+      console.log("\nCheck that a post is not public yet before you release it.");
+      console.log("Release:  vespera release-held <id...>  or --all");
+      console.log("Cancel:   vespera cancel-held <id...>   or --all");
+      return;
+    }
+
+    const action = command === "release-held" ? "release" : "cancel";
+    const change = changeHeldPosts(store, action, { jobIds: ids, all: flags.all === true });
     if (asJson) {
       console.log(JSON.stringify({ ok: true, ...change }, null, 2));
       return;
     }
     console.log(change.message);
     if (change.skippedIds.length > 0) console.log(`Not on hold: ${change.skippedIds.join(", ")}`);
+    if (action === "release" && change.count > 0) {
+      const limit = store.getAutomationSettings().holdAfterOfflineMinutes;
+      console.log(`If Vespera is off, start it within ${limit} minutes. After that, the posts go on hold again.`);
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (asJson) console.log(JSON.stringify({ ok: false, error: message }, null, 2));
@@ -96,12 +111,7 @@ async function main() {
   const worker = new PublishWorker(store, edgeAdapter, youtubeApiAdapter, webhookAdapter, metaApiAdapter);
 
   if (command === "serve") {
-    const recovered = store.recoverStaleRunningJobs();
-    if (recovered.length > 0) {
-      console.warn(`[startup] Recovered ${recovered.length} stale 'running' job(s) to needs_human_action.`);
-    }
     const scheduler = createSchedulerManager(store, worker);
-    scheduler.start(60_000);
     const server = createVesperaServer({
       config,
       store,
@@ -134,10 +144,18 @@ async function main() {
     process.on("SIGTERM", () => shutdown("SIGTERM"));
     process.on("SIGINT", () => shutdown("SIGINT"));
     server.listen(config.port, config.host, () => {
+      // Not before the port is ours. A start that fails, or a second one by mistake, must not touch the
+      // queue, and it does not count as Vespera being back. No request is answered before this is done.
+      const recovered = store.recoverStaleRunningJobs();
+      if (recovered.length > 0) {
+        console.warn(`[startup] Recovered ${recovered.length} stale 'running' job(s) to needs_human_action.`);
+      }
+      scheduler.start(60_000);
+      const { enabled, dueCount, overdueCount, heldCount } = scheduler.status();
       console.log(`Vespera running at http://${config.host}:${config.port}`);
       console.log(`Data directory: ${config.dataDir}`);
       console.log(
-        `Scheduler: ${scheduler.status().enabled ? "ENABLED" : "PAUSED"} (${scheduler.status().dueCount} due, ${scheduler.status().overdueCount} overdue)`,
+        `Scheduler: ${enabled ? "ENABLED" : "PAUSED"} (${dueCount} due, ${overdueCount} overdue, ${heldCount} on hold)`,
       );
     });
     return;
@@ -258,7 +276,7 @@ async function main() {
   }
 
   if (command === "held" || command === "release-held" || command === "cancel-held") {
-    runHeldPostsCommand(store, command, positional, flags.json === true, flags.all === true);
+    runHeldPostsCommand(store, command, positional, flags);
     store.close();
     return;
   }

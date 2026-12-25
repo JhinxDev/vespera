@@ -329,9 +329,12 @@ export function OverviewView({
     [data.channels, activeChannelId, runwayByChannel],
   );
 
-  // Group Upcoming Releases cleanly into unique non-cancelled upcoming/actionable episodes
+  // Group Upcoming Releases cleanly into unique non-cancelled upcoming/actionable episodes.
+  // Posts on hold have no release ahead of them until someone releases them.
   const upcomingEpisodes = useMemo(() => {
-    const ordered = [...scopedJobs].sort((a, b) => a.publishAt.localeCompare(b.publishAt));
+    const ordered = scopedJobs
+      .filter(j => j.status !== "held")
+      .sort((a, b) => a.publishAt.localeCompare(b.publishAt));
     const groups = new Map<string, EpisodeSummary>();
     for (const j of ordered) {
       const key = `${j.channelId}:${j.targetDate}:${j.episode || j.videoId || j.title}`;

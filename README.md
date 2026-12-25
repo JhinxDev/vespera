@@ -117,7 +117,7 @@ npm run check -- [id] [platform]   # Verify live session status and save screens
 npm run sync-analytics -- [id]     # Collect channel & per-video analytics into SQLite
 npm run worker -- --dry-run        # Validate due jobs without posting
 npm run worker -- --limit 4        # Execute due jobs up to limit
-npm run held                       # List posts on hold (add -- --json for scripts)
+npm run held                       # List posts on hold (for scripts: npm run --silent held -- --json)
 npm run release-held -- <id>       # Release a post on hold, or --all of them
 npm run cancel-held -- <id>        # Cancel a post on hold, or --all of them
 npm run mcp                        # Start stdio MCP server for AI agents
@@ -140,15 +140,24 @@ In Docker, run a command inside the container, for example `docker compose exec 
 
 Vespera saves every minute that it is running. If it finds a gap of more than 30 minutes, it puts every waiting post that came due before the end of the gap on hold. Those posts stay on hold, also after more restarts, until you release or cancel them. The scheduler, **Run Due**, `npm run worker` and the MCP tool `vespera_run_due_jobs` all skip them. After a short restart, posts go out as usual.
 
-You change the limit under **Automations > Watchdog & Sync > Hold Missed Posts** (5 minutes to 7 days).
+You change the limit under **Automations > Watchdog & Sync > Hold Missed Posts** or with `PATCH /api/automation-settings` (`{ "holdAfterOfflineMinutes": 60 }`), from 5 minutes to 7 days.
+
+To put back a backup of the database:
+
+1. Stop Vespera and replace `vespera.sqlite` in the data folder.
+2. Delete `vespera.sqlite-wal` and `vespera.sqlite-shm` if they are there. They belong to the newer database.
+3. Start Vespera 1.13 or newer. Overdue posts go on hold.
+4. Check which of them are public already, then release or cancel them.
 
 What a hold does not cover:
 
 - **Posts planned for later.** If you published, cancelled or moved one after the backup was made, the old plan is back. Check the queue after you restore a backup.
 - **A very recent backup.** If it is younger than the limit, it looks like a short restart and nothing goes on hold.
-- **Vespera 1.12 and older.** These versions hold nothing. If you go back to one, pause Auto-Post first.
+- **Vespera 1.12 and older.** These versions hold nothing and publish overdue posts a few seconds after they start. If a backup brings one back, update it before you start it. If you want to go back to one, pause Auto-Post first.
 
-If you run `npm run worker` from a timer without the server, set the limit longer than the time between two runs. The first start after an update from 1.12 or older puts all overdue posts on hold, because those versions did not save when they last ran.
+If you release a post while Vespera is off, start it within the limit, or the post goes on hold again. If you run `npm run worker` from a timer without the server, set the limit longer than the time between two runs. You need to start the server once to change it.
+
+The first start after an update from 1.12 or older puts all overdue posts on hold, because those versions did not save when they last ran.
 
 ## Configuration & Data Safety
 

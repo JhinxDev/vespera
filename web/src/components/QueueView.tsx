@@ -119,16 +119,18 @@ export function QueueView({
     let failed = 0;
     let draft = 0;
     let cancelled = 0;
+    let allCancelled = 0;
     let nextSlot: string | undefined;
 
     for (const g of groupedVideos) {
-      if (g.hasCancelled && g.jobs.every(j => j.status === "cancelled")) {
-        cancelled += 1;
+      if (g.hasCancelled) cancelled += 1;
+      if (g.jobs.every(j => j.status === "cancelled")) {
+        allCancelled += 1;
         continue;
       }
       if (g.hasQueued) {
         queued += 1;
-        if (!nextSlot || g.publishAt < nextSlot) nextSlot = g.publishAt;
+        if (g.nextPublishAt && (!nextSlot || g.nextPublishAt < nextSlot)) nextSlot = g.nextPublishAt;
       } else if (g.status === "published") {
         published += 1;
       }
@@ -139,7 +141,7 @@ export function QueueView({
     }
 
     return {
-      all: groupedVideos.length - cancelled,
+      all: groupedVideos.length - allCancelled,
       queued,
       held,
       published,
@@ -191,6 +193,8 @@ export function QueueView({
     () => rows.filter(g => g.status !== "published" && g.status !== "cancelled"),
     [rows],
   );
+  const heldRowCount = upcomingRows.filter(g => g.hasHeld).length;
+  const waitingRowCount = upcomingRows.filter(g => !g.hasHeld || g.hasQueued || g.hasAttention).length;
   const publishedRows = useMemo(
     () => rows.filter(g => g.status === "published" && !g.hasQueued && !g.hasAttention),
     [rows],
@@ -245,10 +249,25 @@ export function QueueView({
         body.publishAt = buildChannelZonedIso(rescheduleDate, rescheduleTime, tz);
       }
       const res = await api.post<{ ok: boolean; affected: number }>("/api/jobs/bulk", body);
+      // Neither a retry nor a new time takes a post off hold.
+      const stillHeld =
+        action === "retry" || action === "reschedule"
+          ? data.jobs.filter(j => j.status === "held" && targetIds.includes(j.id)).length
+          : 0;
       setSelectedGroupKeys([]);
       setRescheduleOpen(false);
       await onRefresh();
-      onNotify("success", `Updated ${res.affected} platform slot(s).`);
+      const updated = `Updated ${res.affected} platform slot(s).`;
+      if (stillHeld > 0) {
+        onNotify(
+          "warning",
+          stillHeld === 1
+            ? `${updated} 1 post stays on hold until you release it.`
+            : `${updated} ${stillHeld} posts stay on hold until you release them.`,
+        );
+      } else {
+        onNotify(res.affected > 0 ? "success" : "info", updated);
+      }
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -659,8 +678,13 @@ export function QueueView({
                 />
                 <h2 className="text-sm font-semibold text-[var(--text-primary)]">Up Next · Queued</h2>
                 <span className="rounded bg-[var(--accent-soft)] px-2 py-0.5 font-mono-num text-xs font-semibold text-[var(--accent-hover)]">
-                  {upcomingRows.length}
+                  {waitingRowCount}
                 </span>
+                {heldRowCount > 0 && (
+                  <span className="rounded bg-[var(--status-violet)]/12 px-2 py-0.5 text-xs font-semibold tabular-nums text-[var(--status-violet)]">
+                    {heldRowCount} on hold
+                  </span>
+                )}
               </div>
               {queueCounts.nextSlot && (
                 <span className="font-mono-num text-xs text-[var(--text-muted)]">

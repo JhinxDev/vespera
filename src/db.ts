@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { HOLD_AFTER_OFFLINE_MINUTES, wasOffTooLong } from "./held-posts.js";
+import { countPosts, HOLD_AFTER_OFFLINE_MINUTES, wasOffTooLong } from "./held-posts.js";
 import { getBuiltinPlatform, mergePlatformRegistry } from "./platforms/registry.js";
 import type {
   AdapterKind,
@@ -528,6 +528,13 @@ export class VesperaStore {
     }
     if (!jobColumns.some(col => col.name === "held_at")) {
       this.db.exec("ALTER TABLE jobs ADD COLUMN held_at TEXT;");
+      // A webhook keeps a fixed list of events. One that reports posts that need someone should also
+      // report this new kind.
+      for (const hook of this.listWebhooks()) {
+        if (hook.events.includes("job.needs_human_action") && !hook.events.includes("job.held")) {
+          this.upsertWebhook({ ...hook, events: [...hook.events, "job.held"] });
+        }
+      }
     }
     if (!jobColumns.some(col => col.name === "confirmed_at")) {
       this.db.exec("ALTER TABLE jobs ADD COLUMN confirmed_at TEXT;");
@@ -1325,6 +1332,18 @@ export class VesperaStore {
     return updated;
   }
 
+  /**
+   * Saves a post only if it still has the status it was loaded with. Another run or another process
+   * can hold, cancel or start it at any moment, and an older copy must not undo that.
+   */
+  saveJobIfUnchanged(job: PublishJob, loadedStatus: JobStatus): boolean {
+    return this.inTransaction(() => {
+      if (this.getJob(job.id)?.status !== loadedStatus) return false;
+      this.saveJob(job);
+      return true;
+    });
+  }
+
   deleteJob(id: string): boolean {
     const res = this.db.prepare("DELETE FROM jobs WHERE id = ?").run(id);
     return Number(res.changes ?? 0) > 0;
@@ -1539,7 +1558,7 @@ export class VesperaStore {
 
   /**
    * Saves that Vespera is running, and holds every post it missed. The scheduler does this at the
-   * start and then every minute, and each run of due posts does it first.
+   * start and then every minute, and each run of due posts does it before every single post.
    *
    * Both belong in one step. The saved time is the only sign of a break, so saving it without
    * holding the missed posts would let them all go out. Never write it anywhere else.
@@ -1547,7 +1566,12 @@ export class VesperaStore {
   checkIn(nowIso = new Date().toISOString()): PublishJob[] {
     const nowMs = Date.parse(nowIso);
     if (!Number.isFinite(nowMs)) throw new Error(`Invalid time '${nowIso}'.`);
-    return this.inTransaction(() => {
+    const held = this.inTransaction(() => {
+      // The clock was ahead when the last break ended and is right again. Without this, new posts
+      // would go on hold until it is that late.
+      if (Date.parse(this.getSetting("last_break_ended_at") ?? "") > nowMs) {
+        this.setSetting("last_break_ended_at", nowIso);
+      }
       const { newBreak, jobs } = this.findMissedJobs(nowIso);
       if (newBreak) {
         const lastAliveAt = this.getSetting("last_alive_at") ?? "";
@@ -1555,15 +1579,27 @@ export class VesperaStore {
         this.setSetting("last_break_ended_at", nowIso);
         this.db.prepare("UPDATE rss_feeds SET hold_next_items = 1").run();
       }
-      const held = jobs.map(job => {
+      const heldNow = jobs.map(job => {
         const next: PublishJob = { ...job, status: "held", heldAt: nowIso, updatedAt: nowIso };
         this.saveJob(next);
         this.recordHoldStep(next, "held", "Put on hold: this post was due before Vespera came back.", nowIso);
         return next;
       });
+      if (heldNow.length > 0) this.requestHeldAlert(nowIso);
       this.setSetting("last_alive_at", nowIso);
-      return held;
+      return heldNow;
     });
+    // SQLite writes to a second file (-wal) first. If only the main file of a backup is put back, a
+    // time left in that second file would make the old database look alive. So empty it every time.
+    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    if (held.length > 0) console.warn(`[hold] Put ${countPosts(held.length)} on hold: overdue when Vespera came back.`);
+    return held;
+  }
+
+  /** Asks for one alert about the posts on hold. It is saved, so it also goes out after a restart. */
+  requestHeldAlert(nowIso = new Date().toISOString()): void {
+    this.setSetting("held_alert_tries", "0");
+    this.setSetting("held_alert_due_at", nowIso);
   }
 
   /** Puts held posts back in the queue. They go out late on purpose, so the past slot no longer stops them. */
@@ -1692,10 +1728,14 @@ export class VesperaStore {
   importManifest(
     manifest: PublishingManifest,
     existingReceipts: ExistingReceipt[] = [],
-  ): { totalJobs: number; created: number; reconciled: number; existing: number } {
+  ): { totalJobs: number; created: number; held: number; reconciled: number; existing: number } {
     let created = 0;
+    let held = 0;
     let reconciled = 0;
     let existingCount = 0;
+    // An import often brings back what a restored database has lost. A post that was due before the
+    // break ended may be public already, so it waits for a release like the others.
+    const breakEndMs = Date.parse(this.getLastBreak()?.endedAt ?? "");
 
     const receiptMap = new Map<string, ExistingReceipt>();
     for (const r of existingReceipts) {
@@ -1715,6 +1755,7 @@ export class VesperaStore {
 
         const key = `${d.channelId}:${d.videoId}:${platform}:${d.targetDate}`;
         const coverPath = target.coverPath ?? target.thumbnailPath ?? d.files.coverPath;
+        const publishAt = target.scheduleAt ?? d.publishAtToronto;
         const res = this.enqueueJob({
           idempotencyKey: key,
           channelId: d.channelId,
@@ -1726,7 +1767,8 @@ export class VesperaStore {
           handle: conn.handle,
           adapter: conn.adapter,
           targetDate: d.targetDate,
-          publishAt: target.scheduleAt ?? d.publishAtToronto,
+          publishAt,
+          status: Date.parse(publishAt) <= breakEndMs ? "held" : "queued",
           publishNowIfPastSlot: target.publishNowIfPastSlot ?? d.publishNowIfPastSlot ?? true,
           videoPath: d.files.videoPath,
           videoSha256: d.files.videoSha256,
@@ -1782,12 +1824,14 @@ export class VesperaStore {
           });
           reconciled += 1;
         }
+        if (res.created && job.status === "held") held += 1;
       }
     }
 
     return {
       totalJobs: this.listJobs().length,
       created,
+      held,
       reconciled,
       existing: existingCount,
     };

@@ -88,6 +88,8 @@ export interface VideoGroup {
   hasFailed: boolean;
   hasHeld: boolean;
   hasQueued: boolean;
+  /** When the next post of this video goes out. Leaves out posts on hold and published ones. */
+  nextPublishAt?: string;
   hasPublished: boolean;
   hasDraft: boolean;
   hasCancelled: boolean;
@@ -136,9 +138,11 @@ export function groupJobsByVideo(jobs: PublishJob[], nowMs = Date.now()): VideoG
     const hasAttention = issueJobs.length > 0;
     const hasFailed = activeJobs.some(j => j.status === "failed");
     const hasHeld = activeJobs.some(j => j.status === "held");
-    const hasQueued = activeJobs.some(
+    const waitingJobs = activeJobs.filter(
       j => j.status === "queued" || j.status === "scheduled" || j.status === "running",
     );
+    const hasQueued = waitingJobs.length > 0;
+    const nextPublishAt = waitingJobs.map(j => j.publishAt).filter(Boolean).sort()[0];
     const hasPublished = activeJobs.some(j => j.status === "published");
     const hasDraft = activeJobs.some(j => j.status === "draft");
     const hasCancelled = sortedJobs.some(j => j.status === "cancelled");
@@ -177,6 +181,7 @@ export function groupJobsByVideo(jobs: PublishJob[], nowMs = Date.now()): VideoG
       hasFailed,
       hasHeld,
       hasQueued,
+      nextPublishAt,
       hasPublished,
       hasDraft,
       hasCancelled,

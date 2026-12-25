@@ -16,6 +16,7 @@ import { HELD_POST_MESSAGE } from "./held-posts.js";
 import { submitRedditPostViaOAuth } from "./oauth.js";
 import type {
   ExecutionResult,
+  JobStatus,
   PublishJob,
   RemoteDeleteResult,
   ReplaceVideoResult,
@@ -50,6 +51,11 @@ export function isTransientRetryableError(message: string): boolean {
   );
 }
 
+/** The answer for a post that someone held, cancelled or started before this run could start it. */
+function notStarted(status: JobStatus = "cancelled"): ExecutionResult {
+  return { status, message: status === "held" ? HELD_POST_MESSAGE : `Not started: this post is '${status}' now.` };
+}
+
 export interface WorkerRunOptions extends AdapterExecutionOptions {
   channelId?: string;
   platform?: string;
@@ -79,10 +85,9 @@ export class PublishWorker {
     if (!channel) {
       return { status: "failed", message: `Unknown channel '${job.channelId}'.` };
     }
-    // Read it again: the caller may have loaded the post before it was put on hold.
-    if (!options.dryRun && this.store.getJob(job.id)?.status === "held") {
-      return { status: "held", message: HELD_POST_MESSAGE };
-    }
+    // Read it again: the caller may have loaded the post before it was put on hold or started.
+    const statusNow = this.store.getJob(job.id)?.status;
+    if (!options.dryRun && (statusNow === "held" || statusNow === "running")) return notStarted(statusNow);
     const busyFn = options.isChannelBusy ?? this.channelBusyCheck;
     if (busyFn?.(channel.id)) {
       return {
@@ -110,26 +115,26 @@ export class PublishWorker {
         attemptsCount: job.attemptsCount + 1,
         updatedAt: finishedAt,
       };
-      this.store.saveJob(updated);
-      this.store.recordAttempt({
-        jobId: job.id,
-        adapter: job.adapter,
-        startedAt: finishedAt,
-        finishedAt,
-        outcome: "failed",
-        message: integrity.reason ?? "Integrity failure",
-      });
+      if (this.store.saveJobIfUnchanged(updated, job.status)) {
+        this.store.recordAttempt({
+          jobId: job.id,
+          adapter: job.adapter,
+          startedAt: finishedAt,
+          finishedAt,
+          outcome: "failed",
+          message: integrity.reason ?? "Integrity failure",
+        });
+      }
       return { status: "failed", message: integrity.reason ?? "Integrity check failed" };
     }
 
     const preparedJob = applyChannelSignature(this.store, job);
     const startedAt = new Date().toISOString();
     if (!options.dryRun) {
-      this.store.saveJob({
-        ...preparedJob,
-        status: "running",
-        updatedAt: startedAt,
-      });
+      // Checking a large file takes a while. If the post was held, cancelled or started elsewhere in
+      // the meantime, it must not go out from here.
+      const running: PublishJob = { ...preparedJob, status: "running", updatedAt: startedAt };
+      if (!this.store.saveJobIfUnchanged(running, job.status)) return notStarted(this.store.getJob(job.id)?.status);
     }
 
     let result: ExecutionResult;
@@ -341,12 +346,9 @@ export class PublishWorker {
     const nowIso = options.nowIso ?? new Date().toISOString();
     // Always first, and never caught here: if Vespera cannot tell what it missed, nothing may go out.
     // A dry run changes nothing, so it only leaves out what a real run would put on hold.
-    let missedIds = new Set<string>();
-    if (options.dryRun) {
-      missedIds = new Set(this.store.findMissedJobs(nowIso).jobs.map(job => job.id));
-    } else {
-      await announceHeldPosts(this.store, this.store.checkIn(nowIso));
-    }
+    const checkIn = () => (options.dryRun ? [] : this.store.checkIn(options.nowIso));
+    checkIn();
+    const missedIds = new Set(options.dryRun ? this.store.findMissedJobs(nowIso).jobs.map(job => job.id) : []);
     const runnable = this.store
       .listRunnableJobs(nowIso, {
         channelId: options.channelId,
@@ -356,14 +358,31 @@ export class PublishWorker {
       .filter(job => !missedIds.has(job.id) && !busyFn?.(job.channelId));
     const limited = options.limit && options.limit > 0 ? runnable.slice(0, options.limit) : runnable;
     const results: Array<{ jobId: string; platform: string; result: ExecutionResult }> = [];
-    for (const { id } of limited) {
-      // Earlier posts in this list can take minutes. Skip this one if it was cancelled, moved or put
-      // on hold in the meantime.
-      const [job] = this.store.listRunnableJobs(nowIso, { jobId: id });
-      if (!job) continue;
-      const result = await this.runSingleJob(job, options);
-      results.push({ jobId: job.id, platform: job.platform, result });
+    // The scheduler does this too, but the CLI and stdio MCP run without it. A long upload would look
+    // like a break there, and the rest of the list would go on hold.
+    const everyMinute = setInterval(() => {
+      try {
+        checkIn();
+      } catch (err) {
+        console.error(`[worker] check-in error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }, 60_000);
+    everyMinute.unref?.();
+    try {
+      for (const { id } of limited) {
+        // Earlier posts in this list can take minutes, and the computer can go to sleep in between.
+        // Skip this one if it was cancelled, moved or put on hold in the meantime.
+        checkIn();
+        const [job] = this.store.listRunnableJobs(nowIso, { jobId: id });
+        if (!job) continue;
+        const result = await this.runSingleJob(job, options);
+        results.push({ jobId: job.id, platform: job.platform, result });
+      }
+    } finally {
+      clearInterval(everyMinute);
     }
+    // Last, because it waits for a receiver, and nothing may come between a check and its post.
+    if (!options.dryRun) await announceHeldPosts(this.store);
     return results;
   }
 
