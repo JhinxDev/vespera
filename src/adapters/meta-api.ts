@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import type { VesperaStore } from "../db.js";
+import { maybePublic } from "../publish-once.js";
 import { buildPublicMediaUrl } from "../media-signing.js";
 import {
   ensureFreshMetaToken,
@@ -76,6 +77,15 @@ function formatMetaError(status: number, body: unknown, fallback: string): strin
     if (em) return `${fallback} (HTTP ${status}): ${em}`;
   }
   return `${fallback} (HTTP ${status})`;
+}
+
+/**
+ * The answer to the request that makes a post public had no id. Apart from a missing sign-in, an error
+ * here does not prove that nothing went out.
+ */
+function publishStepFailed(status: number, body: unknown, fallback: string): ExecutionResult {
+  const message = formatMetaError(status, body, fallback);
+  return status === 401 ? { status: "needs_login", message } : maybePublic(message);
 }
 
 function assertHttpsBaseUrl(rawUrl: string | undefined): { ok: true; url: string } | { ok: false; message: string } {
@@ -251,10 +261,7 @@ export class MetaApiAdapter {
     });
     const publishJson = (await publishRes.json().catch(() => ({}))) as { id?: string; error?: unknown };
     if (!publishRes.ok || !publishJson.id) {
-      return {
-        status: publishRes.status === 401 ? "needs_login" : "failed",
-        message: formatMetaError(publishRes.status, publishJson, "Instagram Reel publish failed"),
-      };
+      return publishStepFailed(publishRes.status, publishJson, "Instagram Reel publish failed");
     }
     const mediaId = String(publishJson.id);
 
@@ -438,10 +445,7 @@ export class MetaApiAdapter {
     );
     const publishJson = (await publishRes.json().catch(() => ({}))) as { id?: string; error?: unknown };
     if (!publishRes.ok || !publishJson.id) {
-      return {
-        status: publishRes.status === 401 ? "needs_login" : "failed",
-        message: formatMetaError(publishRes.status, publishJson, "Threads publish failed"),
-      };
+      return publishStepFailed(publishRes.status, publishJson, "Threads publish failed");
     }
     const postId = String(publishJson.id);
 

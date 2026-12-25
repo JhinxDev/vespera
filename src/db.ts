@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { countPosts, HOLD_AFTER_OFFLINE_MINUTES, wasOffTooLong } from "./held-posts.js";
 import { getBuiltinPlatform, mergePlatformRegistry } from "./platforms/registry.js";
+import { isOut, mayBePublic, maybePublic } from "./publish-once.js";
 import type {
   AdapterKind,
   AiProviderKind,
@@ -541,6 +542,9 @@ export class VesperaStore {
     if (!jobColumns.some(col => col.name === "confirmed_at")) {
       this.db.exec("ALTER TABLE jobs ADD COLUMN confirmed_at TEXT;");
     }
+    if (!jobColumns.some(col => col.name === "uploading_since")) {
+      this.db.exec("ALTER TABLE jobs ADD COLUMN uploading_since TEXT;");
+    }
 
     const feedColumns = this.db.prepare("PRAGMA table_info(rss_feeds)").all() as Array<{ name?: string }>;
     if (!feedColumns.some(col => col.name === "hold_next_items")) {
@@ -875,8 +879,14 @@ export class VesperaStore {
     return this.getChannel(existing.id);
   }
 
+  /** Deletes the posts of the channel as well, so it waits for their uploads like `deleteJob`. */
   deleteChannel(id: string): boolean {
-    const res = this.db.prepare("DELETE FROM channels WHERE id = ?").run(id);
+    const res = this.db
+      .prepare(`
+        DELETE FROM channels
+        WHERE id = ? AND NOT EXISTS (SELECT 1 FROM jobs WHERE channel_id = channels.id AND uploading_since IS NOT NULL)
+      `)
+      .run(id);
     return Number(res.changes ?? 0) > 0;
   }
 
@@ -1147,6 +1157,7 @@ export class VesperaStore {
       executedAt: row.executed_at ? String(row.executed_at) : undefined,
       heldAt: row.held_at ? String(row.held_at) : undefined,
       confirmedAt: row.confirmed_at ? String(row.confirmed_at) : undefined,
+      uploadingSince: row.uploading_since ? String(row.uploading_since) : undefined,
     };
   }
 
@@ -1182,6 +1193,7 @@ export class VesperaStore {
     return row ? this.mapJob(row) : undefined;
   }
 
+  /** Leaves `uploadingSince` alone: only the start and the end of an upload may change it. */
   saveJob(job: PublishJob): void {
     this.db.prepare(`
       INSERT INTO jobs (
@@ -1347,8 +1359,33 @@ export class VesperaStore {
     });
   }
 
+  /**
+   * Starts an upload, unless one of the same post is running or someone changed the post since it was
+   * loaded. The status alone cannot tell: someone can cancel a post and put it back in the queue
+   * during its upload, and a second upload would publish it twice.
+   */
+  startUpload(job: PublishJob, loaded: PublishJob): boolean {
+    return this.inTransaction(() => {
+      const current = this.getJob(job.id);
+      if (!current || current.uploadingSince) return false;
+      if (current.status !== loaded.status || current.updatedAt !== loaded.updatedAt) return false;
+      this.saveJob(job);
+      this.db.prepare("UPDATE jobs SET uploading_since = ? WHERE id = ?").run(job.updatedAt, job.id);
+      return true;
+    });
+  }
+
+  /** Saves how an upload ended. In one step, so that no other upload can start before the result counts. */
+  finishUpload(job: PublishJob): void {
+    this.inTransaction(() => {
+      this.saveJob(job);
+      this.db.prepare("UPDATE jobs SET uploading_since = NULL WHERE id = ?").run(job.id);
+    });
+  }
+
+  /** Not during an upload. Someone could add the same post again, and then both would go out. */
   deleteJob(id: string): boolean {
-    const res = this.db.prepare("DELETE FROM jobs WHERE id = ?").run(id);
+    const res = this.db.prepare("DELETE FROM jobs WHERE id = ? AND uploading_since IS NULL").run(id);
     return Number(res.changes ?? 0) > 0;
   }
 
@@ -1365,6 +1402,7 @@ export class VesperaStore {
     }).map(j => j.id);
   }
 
+  /** Leaves out posts that may be public already. Someone has to look at each of them first. */
   bulkRetryJobs(jobIds?: string[], filter?: { channelId?: string; status?: JobStatus }): number {
     const ids = this.resolveBulkTargetIds(jobIds, filter);
     const now = new Date().toISOString();
@@ -1375,16 +1413,18 @@ export class VesperaStore {
       WHERE id = ? AND status IN ('failed', 'needs_login', 'needs_human_action', 'cancelled', 'draft')
     `);
     for (const id of ids) {
-      changed += Number(stmt.run(now, now, id).changes ?? 0);
+      const job = this.getJob(id);
+      if (job && !mayBePublic(job)) changed += Number(stmt.run(now, now, id).changes ?? 0);
     }
     return changed;
   }
 
+  /** Also takes posts that are being uploaded: if the upload fails, they must not be tried again. */
   bulkCancelJobs(jobIds: string[]): number {
     const now = new Date().toISOString();
     let changed = 0;
     const stmt = this.db.prepare(
-      "UPDATE jobs SET status = 'cancelled', next_retry_at = NULL, updated_at = ? WHERE id = ? AND status NOT IN ('published', 'running')",
+      "UPDATE jobs SET status = 'cancelled', next_retry_at = NULL, updated_at = ? WHERE id = ? AND status <> 'published'",
     );
     for (const id of jobIds) {
       changed += Number(stmt.run(now, id).changes ?? 0);
@@ -1394,14 +1434,16 @@ export class VesperaStore {
 
   bulkDeleteJobs(jobIds: string[]): number {
     let changed = 0;
-    const stmt = this.db.prepare("DELETE FROM jobs WHERE id = ?");
     for (const id of jobIds) {
-      changed += Number(stmt.run(id).changes ?? 0);
+      if (this.deleteJob(id)) changed += 1;
     }
     return changed;
   }
 
-  /** Moves posts to a new time. A held post keeps its hold: only a release may let it go out. */
+  /**
+   * Moves posts to a new time. A held post keeps its hold: only a release may let it go out. Posts that
+   * may be public already stay where they are, because the new time would publish them again.
+   */
   bulkRescheduleJobs(jobIds: string[], targetDate: string, publishAt: string): number {
     const now = new Date().toISOString();
     let changed = 0;
@@ -1410,10 +1452,11 @@ export class VesperaStore {
       SET target_date = ?, publish_at = ?, status = CASE WHEN status IN ('failed', 'needs_human_action', 'cancelled', 'draft') THEN 'queued' ELSE status END,
           confirmed_at = CASE WHEN status = 'held' THEN confirmed_at ELSE ? END,
           next_retry_at = NULL, last_error = NULL, updated_at = ?
-      WHERE id = ? AND status NOT IN ('published', 'running')
+      WHERE id = ? AND status <> 'published'
     `);
     for (const id of jobIds) {
-      changed += Number(stmt.run(targetDate, publishAt, now, now, id).changes ?? 0);
+      const job = this.getJob(id);
+      if (job && !mayBePublic(job)) changed += Number(stmt.run(targetDate, publishAt, now, now, id).changes ?? 0);
     }
     return changed;
   }
@@ -1500,6 +1543,7 @@ export class VesperaStore {
       status: "queued",
     }).filter(job => {
       if (filters?.jobId && job.id !== filters.jobId) return false;
+      if (job.uploadingSince) return false;
       const channel = channelsById.get(job.channelId);
       const conn = channel?.connections.find(c => c.platform === job.platform);
       if (!conn?.enabled) return false;
@@ -1657,20 +1701,26 @@ export class VesperaStore {
     this.recordAttempt({ jobId: job.id, adapter: job.adapter, startedAt: nowIso, finishedAt: nowIso, outcome, message });
   }
 
+  /** For the start of the server: an upload from before cannot go on, and nobody knows how far it got. */
   recoverStaleRunningJobs(): PublishJob[] {
-    const runningJobs = this.listJobs({ status: "running" });
-    if (runningJobs.length === 0) return [];
+    const interrupted = this.listJobs().filter(job => job.status === "running" || job.uploadingSince);
     const now = new Date().toISOString();
-    const message = "Server restarted while job was running; verify on platform before retrying.";
+    const { message } = maybePublic("Vespera restarted while it was uploading this post.");
     const recovered: PublishJob[] = [];
-    for (const job of runningJobs) {
+    for (const job of interrupted) {
+      if (isOut(job)) {
+        this.finishUpload(job);
+        continue;
+      }
       const updated: PublishJob = {
         ...job,
-        status: "needs_human_action",
+        // Someone stopped it during the upload. That counts, but it may be public all the same.
+        status: job.status === "cancelled" || job.status === "draft" ? job.status : "needs_human_action",
         lastError: message,
+        nextRetryAt: undefined,
         updatedAt: now,
       };
-      this.saveJob(updated);
+      this.finishUpload(updated);
       this.recordAttempt({
         jobId: job.id,
         adapter: job.adapter,

@@ -1,0 +1,543 @@
+import assert from "node:assert/strict";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { chromium } from "playwright";
+import { MetaApiAdapter } from "../src/adapters/meta-api.js";
+import { WebhookAdapter } from "../src/adapters/webhook.js";
+import { YouTubeApiAdapter } from "../src/adapters/youtube-api.js";
+import { handleMcpRequest } from "../src/mcp.js";
+import type { ExecutionResult, PublishJob } from "../src/types.js";
+import { PublishWorker } from "../src/worker.js";
+import {
+  addChannel,
+  addPost,
+  at,
+  boot,
+  cli,
+  collectAlerts,
+  passTime,
+  runFor,
+  serve,
+  START,
+  statusOf,
+  tempDir,
+  useClock,
+} from "./helpers.js";
+
+const MAYBE_PUBLIC = "This post may be public already. Check it on the platform before you publish it again.";
+const PUBLISHED: ExecutionResult = { status: "published", message: "Recorded." };
+
+const BROWSER_PLATFORMS = ["tiktok", "youtube", "x", "instagram", "facebook", "reddit", "threads"];
+const YOUTUBE_ID = "UC1234567890abcdefghijkl";
+
+/** The button that publishes, the way the code of each platform looks it up. */
+const LAST_BUTTON = /^button \/(\^post\$|publish\|share\|post)\/i$|^#done-button$|^\[data-testid="tweetButton"\]$|text-is\("Share"\)/;
+/** What a page shows only when something is wrong or when it wants something else first. */
+const NOT_THERE = /verify|oops|retry|skip|got it|close|modal|discovery|anyway|\^ok\$/i;
+
+type Breakdown = "at the start" | "before the click" | "in the click" | "after the click";
+
+/**
+ * Stands in for the browser. Its page has everything an upload looks for, and it stops answering where
+ * `breakdown` says. It counts how often the button was pressed that publishes. Nothing leaves the process.
+ */
+function standInBrowser(t: TestContext) {
+  const browser = { clicks: 0, breakdown: undefined as Breakdown | undefined };
+  let isStuck = false;
+  const timeout = (method: string) => new Error(`${method}: Timeout 30000ms exceeded.`);
+
+  async function answer(method: string, element: string): Promise<unknown> {
+    if (isStuck) throw timeout(method);
+    if (method === "isVisible") return !NOT_THERE.test(element);
+    if (method === "isDisabled") return false;
+    if (method === "count") return 1;
+    if (method === "innerText") return "Everything is ready for the next post of @studio.";
+    if (method === "getAttribute" || method === "evaluate") return null;
+    if (method === "waitFor" && NOT_THERE.test(element)) return new Promise(() => {});
+    if (!LAST_BUTTON.test(element) || (method !== "click" && method !== "hover")) return undefined;
+    if (browser.breakdown === "before the click") throw timeout(method);
+    if (method === "click") {
+      browser.clicks += 1;
+      isStuck = browser.breakdown !== undefined;
+      if (browser.breakdown === "in the click") throw timeout(method);
+    }
+  }
+
+  const find = (element: string): unknown =>
+    new Proxy({}, {
+      get(_target, key) {
+        const method = String(key);
+        if (method === "then") return undefined;
+        if (method === "keyboard") return find("keyboard");
+        if (method === "url") return () => `https://studio.youtube.com/channel/${YOUTUBE_ID}`;
+        if (["first", "last", "nth", "filter", "or"].includes(method)) return () => find(element);
+        if (method === "locator" || method === "getByText") return (what: unknown) => find(String(what));
+        if (method === "getByRole") return (role: string, { name }: { name: RegExp }) => find(`${role} ${name}`);
+        return () => answer(method, element);
+      },
+    });
+
+  t.mock.method(chromium, "launchPersistentContext", async () => {
+    if (browser.breakdown === "at the start") throw timeout("launchPersistentContext");
+    isStuck = false;
+    return { pages: () => [find("page")], close: async () => {} };
+  });
+  return browser;
+}
+
+function addBrowserPost(
+  { store }: ReturnType<typeof boot>,
+  dir: string,
+  platform: string,
+  title: string,
+  publishAt: string,
+): PublishJob {
+  store.upsertChannel({ id: "studio", name: "Studio" });
+  store.upsertConnection({ channelId: "studio", platform, handle: "@studio", adapter: "edge_studio" });
+  if (platform === "youtube") store.setConnectionMetadata("studio", platform, { youtubeChannelId: YOUTUBE_ID });
+  const videoPath = join(dir, "clip.mp4");
+  writeFileSync(videoPath, "clip");
+  return addPost(store, title, publishAt, { platform, handle: "@studio", adapter: "edge_studio", videoPath });
+}
+
+/** A post whose upload broke off after it was sent. */
+function addUnsurePost(store: ReturnType<typeof boot>["store"], title: string): PublishJob {
+  const post = addPost(store, title, at(-1), { status: "needs_human_action" });
+  store.updateJob(post.id, { lastError: `${MAYBE_PUBLIC}\nTimeout 30000ms exceeded.` });
+  return store.getJob(post.id)!;
+}
+
+async function callTool({ store, worker }: ReturnType<typeof boot>, name: string, args: Record<string, unknown>) {
+  const request = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } } as const;
+  const reply = (await handleMcpRequest(store, request, worker)) as {
+    result: { isError?: boolean; content: Array<{ text: string }> };
+  };
+  return { isError: Boolean(reply.result.isError), text: reply.result.content[0].text };
+}
+
+for (const platform of BROWSER_PLATFORMS) {
+  test(`${platform}: once the post was sent, an error asks someone to look instead of trying again`, async t => {
+    const dir = tempDir(t);
+    const vespera = boot(t, dir);
+    const browser = standInBrowser(t);
+    const upload = async (breakdown?: Breakdown) => {
+      browser.breakdown = breakdown;
+      browser.clicks = 0;
+      const due = new Date(Date.now() - 60_000).toISOString();
+      const post = addBrowserPost(vespera, dir, platform, `breaks off ${breakdown ?? "never"}`, due);
+      await vespera.worker.runSingleJob(post, { headless: true });
+      return { clicks: browser.clicks, post: vespera.store.getJob(post.id)! };
+    };
+
+    const fine = await upload();
+    assert.deepEqual([fine.clicks, fine.post.status], [1, "published"], fine.post.lastError);
+    for (const breakdown of ["in the click", "after the click"] as const) {
+      const { clicks, post } = await upload(breakdown);
+      assert.deepEqual([clicks, post.status, post.nextRetryAt], [1, "needs_human_action", undefined]);
+      assert.match(post.lastError ?? "", /Timeout 30000ms exceeded/);
+      assert.ok(post.lastError?.startsWith(`${MAYBE_PUBLIC}\n`), post.lastError);
+    }
+    // Nothing has gone out yet here, so the automatic retry stays.
+    for (const breakdown of ["at the start", "before the click"] as const) {
+      const { clicks, post } = await upload(breakdown);
+      assert.deepEqual([clicks, post.status], [0, "queued"], post.lastError);
+      assert.ok(post.nextRetryAt);
+    }
+  });
+}
+
+test("in an hour of automatic retries, the button that publishes is pressed once", async t => {
+  useClock(t);
+  const dir = tempDir(t);
+  const vespera = boot(t, dir);
+  const browser = standInBrowser(t);
+  browser.breakdown = "after the click";
+  addBrowserPost(vespera, dir, "tiktok", "sent", at(1));
+  vespera.store.setSetting("auto_scheduler_enabled", "true");
+  vespera.scheduler.start();
+  await runFor(t, 60);
+  assert.equal(browser.clicks, 1);
+  assert.equal(statusOf(vespera.store, "sent"), "needs_human_action");
+
+  browser.breakdown = "before the click";
+  addBrowserPost(vespera, dir, "tiktok", "not sent yet", at(61));
+  await runFor(t, 3);
+  assert.equal(browser.clicks, 1);
+  browser.breakdown = undefined;
+  await runFor(t, 30);
+  assert.equal(browser.clicks, 2);
+  assert.equal(statusOf(vespera.store, "not sent yet"), "published");
+});
+
+test("an unclear answer to the request that publishes is not tried again either", async t => {
+  const dir = tempDir(t);
+  const { store, edge } = boot(t, dir);
+  const meta = new MetaApiAdapter(store, {
+    fetchImpl: (...args) => fetch(...args),
+    mediaSigningSecret: "x".repeat(32),
+    resolvePublicBaseUrl: () => "https://vespera.example.com",
+  });
+  const worker = new PublishWorker(store, edge, new YouTubeApiAdapter(), new WebhookAdapter(), meta);
+  addChannel(store);
+  const video = join(dir, "clip.mp4");
+  writeFileSync(video, "clip");
+  for (const platform of ["instagram", "threads", "reddit"]) {
+    store.upsertConnection({ channelId: "studio", platform, handle: "studio", adapter: "edge_studio" });
+    store.saveOAuthToken({ channelId: "studio", platform, accessToken: "token", scope: "user_id:1" });
+  }
+
+  let answer = 504;
+  let sent = 0;
+  t.mock.method(globalThis, "fetch", async (input: unknown) => {
+    if (/media_publish|threads_publish|api\/submit|example\.invalid\/webhook/.test(String(input))) {
+      sent += 1;
+      return Response.json({}, { status: answer });
+    }
+    return Response.json({ id: "1", user_id: "1", name: "studio", username: "studio", status: "FINISHED", status_code: "FINISHED" });
+  });
+  const upload = async (platform: string) => {
+    sent = 0;
+    const post = addPost(store, `${platform} ${answer}`, new Date(Date.now() - 60_000).toISOString(), {
+      platform,
+      adapter: platform === "discord" ? "webhook" : "edge_studio",
+      videoPath: video,
+      payload: { subreddit: "studio" },
+    });
+    await worker.runSingleJob(post);
+    return { sent, post: store.getJob(post.id)! };
+  };
+
+  for (const platform of ["instagram", "threads", "reddit", "discord"]) {
+    const { sent, post } = await upload(platform);
+    assert.deepEqual([sent, post.status], [1, "needs_human_action"], `${platform}: ${post.lastError}`);
+    assert.ok(post.lastError?.startsWith(`${MAYBE_PUBLIC}\n`), post.lastError);
+  }
+  // This is a clear no, so nothing is public.
+  answer = 400;
+  for (const platform of ["reddit", "discord"]) assert.equal((await upload(platform)).post.status, "failed");
+});
+
+test("a restart during an upload does not publish the post again", async t => {
+  useClock(t);
+  const dir = tempDir(t);
+  const before = boot(t, dir);
+  addChannel(before.store);
+  before.adapter.respond = () => new Promise(() => {});
+  const uploads = Object.fromEntries(
+    ["untouched", "queued", "cancelled", "published"].map(title => [title, addPost(before.store, title, at(0))]),
+  );
+  for (const post of Object.values(uploads)) void before.worker.runSingleJob(post);
+  await runFor(t, 1);
+  assert.equal(before.adapter.sent.length, 4);
+  // Someone changes the other three while they are being uploaded.
+  for (const status of ["queued", "cancelled", "published"] as const) before.store.updateJob(uploads[status].id, { status });
+  before.store.setSetting("auto_scheduler_enabled", "true");
+  before.shutDown();
+
+  const { store, adapter, scheduler } = boot(t, dir);
+  store.recoverStaleRunningJobs();
+  scheduler.start();
+  await runFor(t, 60);
+  assert.deepEqual(adapter.sent, []);
+  assert.deepEqual(
+    Object.keys(uploads).map(title => statusOf(store, title)),
+    ["needs_human_action", "needs_human_action", "cancelled", "published"],
+  );
+  assert.match(store.getJob(uploads.cancelled.id)?.lastError ?? "", /^This post may be public already\./);
+  assert.equal(store.getJob(uploads.published.id)?.lastError, undefined);
+  // All of them can be changed again.
+  assert.equal(store.bulkDeleteJobs(Object.values(uploads).map(post => post.id)), 4);
+});
+
+test("a retry or a new time for several posts leaves out those that may be public", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: START });
+  const { store, adapter, call } = await serve(t, tempDir(t));
+  addChannel(store);
+  const prepare = (): string[] => {
+    store.bulkDeleteJobs(store.listJobs().map(job => job.id));
+    const wasOut = addPost(store, "cancelled after it was out", at(-1), { status: "cancelled" });
+    store.updateJob(wasOut.id, { remoteId: "abc" });
+    const deleted = addPost(store, "deleted there", at(-1), {
+      status: "cancelled",
+      payload: { remoteDeletedAt: at(-1) },
+    });
+    store.updateJob(deleted.id, { remoteId: "def" });
+    const refused = addPost(store, "refused", at(-1), { status: "failed" });
+    return [addUnsurePost(store, "unsure"), wasOut, deleted, refused].map(post => post.id);
+  };
+
+  const slot = { targetDate: at(-1).slice(0, 10), publishAt: at(-1) };
+  for (const body of [{ action: "retry" }, { action: "reschedule", ...slot }]) {
+    const reply = await call("POST", "/api/jobs/bulk", { ...body, jobIds: prepare() });
+    assert.deepEqual([reply.body.affected, reply.body.maybePublic], [2, 2], body.action);
+    await call("POST", "/api/scheduler", { runNow: true });
+    assert.deepEqual(adapter.sent.splice(0).sort(), ["deleted there", "refused"]);
+  }
+  prepare();
+  const all = await call("POST", "/api/jobs/bulk", { action: "retry", filterStatus: "needs_human_action" });
+  assert.deepEqual([all.body.affected, all.body.maybePublic], [0, 1]);
+});
+
+test("a replacement goes up once, and not later by itself when it fails", async t => {
+  useClock(t);
+  const dir = tempDir(t);
+  const vespera = boot(t, dir);
+  const { store, edge, worker, scheduler } = vespera;
+  const { id } = addBrowserPost(vespera, dir, "youtube", "old video", at(0));
+  store.updateJob(id, { status: "published", remoteId: "OLDVID12345" });
+  const videoPath = join(dir, "new.mp4");
+  writeFileSync(videoPath, "new clip");
+  let result: ExecutionResult = { status: "failed", message: "Timeout 30000ms exceeded." };
+  const upload = t.mock.method(edge, "execute", async () => result);
+  const remove = t.mock.method(edge, "deleteYouTubeVideo", async () => ({
+    ok: true,
+    status: "deleted",
+    channelId: "studio",
+    platform: "youtube",
+    remoteId: "OLDVID12345",
+    message: "Deleted.",
+  }));
+  store.setSetting("auto_scheduler_enabled", "true");
+  scheduler.start();
+
+  const failed = await worker.replaceYouTubeVideo({ jobId: id, videoPath });
+  assert.deepEqual([failed.ok, failed.status, failed.oldVideoPreserved], [false, "failed", true]);
+  await runFor(t, 60);
+  assert.equal(upload.mock.callCount(), 1);
+
+  result = { status: "needs_human_action", message: `${MAYBE_PUBLIC}\nTimeout 30000ms exceeded.` };
+  const unsure = await worker.replaceYouTubeVideo({ jobId: id, videoPath });
+  assert.match(unsure.message, /may be public already.*The old video is still online/);
+  assert.equal(remove.mock.callCount(), 0);
+
+  // Whoever gets no answer in time and asks again must not get a second copy.
+  result = { ...PUBLISHED, remoteId: "NEWVID12345" };
+  upload.mock.resetCalls();
+  const [first, second] = await Promise.all([
+    worker.replaceYouTubeVideo({ jobId: id, videoPath }),
+    worker.replaceYouTubeVideo({ jobId: id, videoPath }),
+  ]);
+  assert.deepEqual([first.ok, second.ok], [true, false]);
+  const third = await worker.replaceYouTubeVideo({ jobId: id, videoPath });
+  assert.match(third.message, /replaced already, by NEWVID12345/);
+  assert.equal(upload.mock.callCount(), 1);
+});
+
+test("a check that misses a file does not bring back a post that is out", async t => {
+  useClock(t);
+  const { store, adapter, worker } = boot(t, tempDir(t));
+  addChannel(store);
+  for (const status of ["published", "scheduled"] as const) {
+    const post = addPost(store, status, at(-1), { status, videoPath: "missing.mp4" });
+    await worker.runSingleJob(post, { dryRun: true });
+    assert.equal(store.getJob(post.id)?.status, status);
+  }
+  store.bulkRetryJobs(undefined, { status: "failed" });
+  await worker.runDueJobs();
+  assert.deepEqual(adapter.sent, []);
+});
+
+test("a sign-in check after the last click is noted for the account, not for the post", async t => {
+  useClock(t);
+  const { store, adapter, worker } = boot(t, tempDir(t));
+  addChannel(store);
+  const alerts = collectAlerts(t, store, "session.challenge");
+  const post = addPost(store, "sent", at(0));
+  adapter.respond = () => ({ status: "needs_human_action", message: `${MAYBE_PUBLIC}\nComplete the captcha.` });
+  await worker.runSingleJob(post);
+  const account = store.getChannel("studio")?.connections.find(connection => connection.platform === "discord");
+  assert.deepEqual([account?.sessionStatus, account?.sessionNote], ["challenge", "Complete the captcha."]);
+  assert.deepEqual(alerts.map(alert => alert.message), ["Complete the captcha."]);
+});
+
+test("a caller that does not say what it saw cannot publish a post again that is out", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: START });
+  const { store, adapter, call } = await serve(t, tempDir(t));
+  addChannel(store);
+  const wasOut = addPost(store, "cancelled after it was out", at(-1), { status: "cancelled" });
+  store.updateJob(wasOut.id, { remoteId: "abc" });
+  const posts = [
+    addPost(store, "published", at(-1), { status: "published" }),
+    addPost(store, "scheduled", at(-1), { status: "scheduled" }),
+    addUnsurePost(store, "unsure"),
+    store.getJob(wasOut.id)!,
+  ];
+  for (const { id, title, status } of posts) {
+    const path = `/api/jobs/${id}`;
+    const run = await call("POST", `${path}/run`, { dryRun: false });
+    assert.equal(run.status, 409, title);
+    assert.match(String(run.body.error), new RegExp(`^Not started: this post is '${status}'.*expectedStatus`));
+    assert.equal((await call("PATCH", path, { status: "queued" })).status, 409, title);
+    // None of this can publish anything.
+    assert.equal((await call("POST", `${path}/run`, { dryRun: true })).status, 200, title);
+    assert.equal((await call("PATCH", path, { status, title })).status, 200, title);
+    assert.equal(store.getJob(id)?.status, status);
+  }
+  await call("POST", "/api/scheduler", { runNow: true });
+  assert.deepEqual(adapter.sent, []);
+
+  // Someone looked and found the post on the platform.
+  assert.equal((await call("PATCH", `/api/jobs/${posts[2].id}`, { status: "published" })).status, 200);
+  // Whoever names the status knows it. And for a post that was never out, nobody has to.
+  const known = { status: "queued", expectedStatus: "published" };
+  assert.equal((await call("PATCH", `/api/jobs/${posts[0].id}`, known)).status, 200);
+  const draft = addPost(store, "draft", at(-1), { status: "draft" });
+  assert.equal((await call("POST", `/api/jobs/${draft.id}/run`, {})).status, 200);
+  await call("POST", "/api/scheduler", { runNow: true });
+  assert.deepEqual(adapter.sent, ["draft", "published"]);
+});
+
+test("a second upload of a post cannot start before the first one has ended", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: START });
+  const { store, adapter, worker, call } = await serve(t, tempDir(t));
+  addChannel(store);
+  const { id } = addPost(store, "old text", at(0));
+  const result: ExecutionResult = { status: "failed", message: "The platform refused it." };
+  adapter.respond = async () => {
+    adapter.respond = () => PUBLISHED;
+    const path = `/api/jobs/${id}`;
+    assert.equal((await call("PATCH", path, { status: "cancelled", expectedStatus: "running" })).status, 200);
+    const again = { status: "queued", expectedStatus: "cancelled", title: "new text" };
+    assert.equal((await call("PATCH", path, again)).status, 200);
+    const run = await call("POST", `${path}/run`, { expectedStatus: "queued" });
+    assert.equal(run.status, 409);
+    assert.match(String(run.body.error), /^Not started: this post is being uploaded right now\./);
+    await call("POST", "/api/scheduler", { runNow: true });
+    assert.match((await worker.runSingleJob(store.getJob(id)!)).message, /being uploaded right now/);
+    return result;
+  };
+  await worker.runDueJobs();
+  assert.deepEqual(adapter.sent, ["old text"]);
+
+  // The first one is over and nothing went out, so the new version can.
+  assert.equal((await call("POST", `/api/jobs/${id}/run`, {})).status, 200);
+  assert.deepEqual(adapter.sent, ["old text", "new text"]);
+});
+
+test("whoever changes a post during its upload hears that the old version may still go out", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: START });
+  const { store, adapter, worker, call } = await serve(t, tempDir(t));
+  addChannel(store);
+  const { id } = addPost(store, "on its way", at(0));
+  const waiting = addPost(store, "waiting", at(60));
+  const change = (jobId: string, body: object) => call("PATCH", `/api/jobs/${jobId}`, body);
+  const cancelAll = () => call("POST", "/api/jobs/bulk", { action: "cancel", jobIds: [id, waiting.id] });
+  adapter.respond = async () => {
+    for (const body of [{ publishAt: at(120) }, { title: "corrected" }, { status: "cancelled", expectedStatus: "running" }]) {
+      const reply = await change(id, body);
+      assert.equal(reply.status, 200);
+      assert.match(String(reply.body.notice), /already started, so the old version may still go out/);
+    }
+    assert.equal((await change(waiting.id, { title: "waiting" })).body.notice, undefined);
+    const { body } = await cancelAll();
+    assert.deepEqual([body.affected, body.uploading], [2, 1]);
+    return PUBLISHED;
+  };
+  await worker.runDueJobs();
+  assert.equal(store.getJob(id)?.status, "published");
+  assert.equal((await change(id, { title: "corrected" })).body.notice, undefined);
+  const { body } = await cancelAll();
+  assert.deepEqual([body.affected, body.uploading], [1, 0]);
+});
+
+test("a post cannot be deleted during its upload and then added again", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: START });
+  const { store, adapter, worker, call } = await serve(t, tempDir(t));
+  addChannel(store);
+  const { id } = addPost(store, "only once", at(0));
+  adapter.respond = async () => {
+    adapter.respond = () => PUBLISHED;
+    const one = await call("DELETE", `/api/jobs/${id}`);
+    assert.equal(one.status, 409);
+    assert.match(String(one.body.error), /^Not deleted: this post is being uploaded right now\./);
+    const several = await call("POST", "/api/jobs/bulk", { action: "delete", jobIds: [id] });
+    assert.deepEqual([several.body.affected, several.body.uploading], [0, 1]);
+    assert.equal((await call("DELETE", "/api/channels/studio")).status, 409);
+    addPost(store, "only once", at(0));
+    await call("POST", "/api/scheduler", { runNow: true });
+    return PUBLISHED;
+  };
+  await worker.runDueJobs();
+  assert.deepEqual(adapter.sent, ["only once"]);
+  assert.equal((await call("DELETE", `/api/jobs/${id}`)).status, 200);
+  assert.equal((await call("DELETE", "/api/channels/studio")).status, 200);
+});
+
+test("a typo on the command line does not publish anything", async t => {
+  const dir = tempDir(t);
+  const { store, shutDown } = boot(t, dir);
+  // Nobody listens here, so the attempt would be on record even if the typo was ignored.
+  addChannel(store, "http://127.0.0.1:9/webhook");
+  const { id } = addPost(store, "due", new Date(Date.now() - 60_000).toISOString());
+  shutDown();
+
+  const empty = tempDir(t);
+  const [typo, noDatabase] = await Promise.all([cli(dir, "worker", "--dryrun"), cli(empty, "worker", "--dryrun", "--json")]);
+  assert.equal(typo.code, 1);
+  assert.match(typo.stderr, /Unknown option --dryrun\. Nothing was changed\. Usage: vespera worker .*\[--dry-run\]/);
+  assert.equal(noDatabase.code, 1);
+  assert.match(noDatabase.stdout + noDatabase.stderr, /"error": ?"Unknown option --dryrun/);
+  assert.equal(existsSync(join(empty, "vespera.sqlite")), false);
+  const after = boot(t, dir);
+  assert.deepEqual([after.store.getJob(id)?.status, after.store.listAttempts(id)], ["queued", []]);
+});
+
+test("every command refuses what it does not know", async () => {
+  const { describeCommands, parseArgs } = await import("../src/cli-args.js");
+  const commands = describeCommands().split("\n").map(line => line.split(" ")[1]);
+  assert.ok(commands.includes("worker") && commands.includes("delete-video"));
+  for (const command of commands) {
+    for (const typo of ["--dryrun", "--dry_run", "--Dry-Run", "-dry-run", "-n", "--"]) {
+      assert.throws(() => parseArgs([command, typo], {}), /Unknown option .*Nothing was changed/, `${command} ${typo}`);
+    }
+  }
+  const refused: Array<[string[], RegExp]> = [
+    [["worker", "dry-run"], /Unexpected 'dry-run'/],
+    [["worker", "--limit", "0"], /whole number from 1/],
+    [["worker", "--limit", "1.5"], /whole number from 1/],
+    [["worker", "--limit", "--dry-run"], /needs a value/],
+    [["worker", "--job-id"], /needs a value/],
+    [["replace-video", "--visibility", "hidden"], /cannot be 'hidden'/],
+    [["publish"], /Unknown command 'publish'/],
+  ];
+  for (const [line, reason] of refused) assert.throws(() => parseArgs(line, {}), reason, line.join(" "));
+
+  // Without the extra --, npm keeps the option and only leaves a variable with its own spelling behind.
+  for (const kept of ["npm_config_dry_run", "npm_config_dryrun", "npm_config_dry_rn", "npm_config_limit"]) {
+    assert.throws(() => parseArgs(["worker"], { [kept]: "true" }), /npm run worker -- --/, kept);
+  }
+  assert.deepEqual(parseArgs(["worker", "--limit", "2", "--dry-run"], { npm_config_cache: "/tmp" }), {
+    command: "worker",
+    positional: [],
+    flags: { limit: "2", "dry-run": true },
+  });
+});
+
+test("a typo in a request does not publish anything", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: START });
+  const vespera = await serve(t, tempDir(t));
+  const { store, adapter, worker, call } = vespera;
+  addChannel(store);
+  const { id } = addPost(store, "due", at(-1));
+
+  const run = await call("POST", `/api/jobs/${id}/run`, { dryrun: true });
+  assert.equal(run.status, 400);
+  assert.match(String(run.body.error), /Unknown field 'dryrun'\. Nothing was changed\. Use: dryRun/);
+  assert.equal((await call("POST", "/api/scheduler", { runNow: true, dry_run: true })).status, 400);
+
+  for (const args of [{ dry_run: true }, { limit: 0 }, { limit: "all" }]) {
+    const reply = await callTool(vespera, "vespera_run_due_jobs", args);
+    assert.ok(reply.isError, JSON.stringify(args));
+    assert.match(reply.text, /Nothing was (changed|published)/);
+  }
+  await assert.rejects(worker.runDueJobs({ limit: Number.NaN }), /whole number from 1/);
+  const post = { channelId: "studio", platforms: ["discord"], title: "private", targetDate: at(-1).slice(0, 10), publishAt: at(-1) };
+  for (const typo of [{ visability: "private" }, { visibility: "hidden" }]) {
+    assert.ok((await callTool(vespera, "vespera_schedule_post", { ...post, ...typo })).isError);
+  }
+  assert.equal(store.listJobs().length, 1);
+  assert.deepEqual(adapter.sent, []);
+  assert.equal((await callTool(vespera, "vespera_run_due_jobs", { limit: 1 })).isError, false);
+  assert.deepEqual(adapter.sent, ["due"]);
+});

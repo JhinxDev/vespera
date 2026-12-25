@@ -6,8 +6,11 @@ import {
   formatBytesCompact,
   formatFriendlyError,
   formatRelativeTime,
+  mayBePublic,
+  saysMaybePublic,
   statusColorClasses,
 } from "../api";
+import { usePauseAfterChange } from "../doubleClick";
 import { jobStatusLabel, statusDotClass } from "../jobGroups";
 import type {
   BootstrapPayload,
@@ -18,6 +21,7 @@ import type {
   PublishJob,
   YouTubeVisibility,
 } from "../types";
+import { closeQuestion, ConfirmQuestion } from "./ConfirmQuestion";
 import { HeldPostsActions } from "./HeldPostsNotice";
 import { PlatformIcon } from "./PlatformIcon";
 import { PlatformBadge } from "./PlatformPill";
@@ -46,6 +50,18 @@ const JOB_STATUS_OPTIONS: JobStatus[] = [
   "failed",
   "cancelled",
 ];
+
+/** Says what happens to the post itself, because deleting it here removes only what Vespera knows about it. */
+function describeDelete(job: PublishJob, platformName: string): string {
+  if (job.status === "published") return "It only disappears from Vespera. What is public stays online.";
+  if (job.status === "scheduled") {
+    return `It only disappears from Vespera. ${platformName} already has it and still publishes it.`;
+  }
+  const ending = job.payload.repeatIntervalDays ? "This cannot be undone and also ends its repeats." : "This cannot be undone.";
+  return mayBePublic(job)
+    ? `${ending} If it is public already, it stays online.`
+    : `Vespera will not publish it. ${ending}`;
+}
 
 function isSafeEvidenceName(name?: string): name is string {
   return Boolean(name && /^[a-zA-Z0-9._-]+$/.test(name));
@@ -85,7 +101,13 @@ export function JobInspectorDrawer({
   const [replaceFile, setReplaceFile] = useState<File | null>(null);
   const [replaceDeleteOld, setReplaceDeleteOld] = useState(true);
   const [confirmRemoteDelete, setConfirmRemoteDelete] = useState(false);
+  const [question, setQuestion] = useState<{ about: "delete" | "publish"; jobId: string; askedAt: number } | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const platformName = platformDef?.name ?? job?.platform.toUpperCase() ?? "";
+  // An answer counts only for the post it was asked for.
+  const asked = question?.jobId === job?.id ? question : null;
+  const deleteHint = job ? describeDelete(job, platformName) : "";
+  usePauseAfterChange(asked ? `${asked.askedAt} ${deleteHint}` : "");
 
   useEffect(() => {
     if (!job) return;
@@ -154,7 +176,7 @@ export function JobInspectorDrawer({
           : job.platform === "x"
             ? { postText: copy.slice(0, 280) }
             : { caption: copy };
-      await api.patch(`/api/jobs/${job.id}`, {
+      const { notice } = await api.patch<{ notice?: string }>(`/api/jobs/${job.id}`, {
         title,
         targetDate,
         publishAt,
@@ -162,7 +184,7 @@ export function JobInspectorDrawer({
         // Only a status that someone picked. The one that was there before could put a post back in the
         // queue that has gone out in the meantime.
         ...(status !== job.status && { status, expectedStatus: job.status }),
-        ...(status !== job.status && status === "queued" && { lastError: null, nextRetryAt: null }),
+        ...(status !== job.status && (status === "queued" || status === "published") && { lastError: null, nextRetryAt: null }),
         payload: {
           title,
           ...copyPatch,
@@ -180,7 +202,7 @@ export function JobInspectorDrawer({
         },
       });
       await onUpdated();
-      setFeedback({ ok: true, text: "Saved changes to job." });
+      setFeedback(notice ? { ok: false, text: notice } : { ok: true, text: "Saved changes to job." });
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
       await onUpdated();
@@ -224,9 +246,10 @@ export function JobInspectorDrawer({
       }>(`/api/jobs/${job.id}/run`, { dryRun, expectedStatus: job.status });
       if (res.attempts) setAttempts(res.attempts);
       await onUpdated();
+      const { status: outcome, message } = res.result;
       setFeedback({
-        ok: res.result.status !== "failed",
-        text: res.result.message,
+        ok: outcome === "published" || outcome === "scheduled" || outcome === "queued",
+        text: saysMaybePublic(message) ? formatFriendlyError(message) : message,
       });
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
@@ -244,10 +267,14 @@ export function JobInspectorDrawer({
     setBusy("skip");
     setFeedback(null);
     try {
-      await api.patch(`/api/jobs/${jobId}`, { status: "cancelled", expectedStatus: job.status });
+      const { notice } = await api.patch<{ notice?: string }>(`/api/jobs/${jobId}`, {
+        status: "cancelled",
+        expectedStatus: job.status,
+      });
       await onUpdated();
-      setFeedback({ ok: true, text: `Skipped ${label} slot for '${jobTitle}'.` });
-      onNotify?.("info", `Skipped ${label} slot for '${jobTitle}'.`);
+      const text = notice ?? `Skipped ${label} slot for '${jobTitle}'.`;
+      setFeedback({ ok: !notice, text });
+      onNotify?.(notice ? "warning" : "info", text);
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
       await onUpdated();
@@ -264,10 +291,20 @@ export function JobInspectorDrawer({
       await onUpdated();
       onClose();
     } catch (err) {
-      setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      const msg = err instanceof Error ? err.message : String(err);
+      setFeedback({ ok: false, text: msg });
+      onNotify?.("error", msg);
     } finally {
       setBusy(null);
     }
+  }
+
+  function ask(about: "delete" | "publish") {
+    if (job) setQuestion({ about, jobId: job.id, askedAt: performance.now() });
+  }
+
+  function closeAsked(about: "delete" | "publish") {
+    closeQuestion(() => setQuestion(null), `inspector-${about}`, () => dialogRef.current?.focus());
   }
 
   async function handleRemoteDelete() {
@@ -906,7 +943,44 @@ export function JobInspectorDrawer({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
+        {asked?.about === "delete" && (
+          <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
+            <ConfirmQuestion
+              key={asked.askedAt}
+              title="Delete this post?"
+              confirmLabel={busy === "delete" ? "Deleting..." : "Delete post"}
+              keepLabel="Keep post"
+              keepFirst
+              isDanger
+              busy={busy !== null}
+              askedAt={asked.askedAt}
+              onConfirm={() => void handleDelete().then(() => closeAsked("delete"))}
+              onKeep={() => closeAsked("delete")}
+            >
+              {deleteHint}
+            </ConfirmQuestion>
+          </div>
+        )}
+        {asked?.about === "publish" && (
+          <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
+            <ConfirmQuestion
+              key={asked.askedAt}
+              title="Publish this post again?"
+              confirmLabel={busy === "run" ? "Publishing..." : "Publish again"}
+              keepLabel="Do not publish"
+              busy={busy !== null}
+              askedAt={asked.askedAt}
+              onConfirm={() => void handleRun(false).then(() => closeAsked("publish"))}
+              onKeep={() => closeAsked("publish")}
+            >
+              It may be public already. Check that it is not on {platformName} yet, or it goes out twice.
+            </ConfirmQuestion>
+          </div>
+        )}
+        <div
+          hidden={asked !== null}
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5"
+        >
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -927,21 +1001,23 @@ export function JobInspectorDrawer({
             </button>
             <button
               type="button"
+              id="inspector-delete"
               disabled={busy !== null}
-              onClick={handleDelete}
-              aria-label="Delete job"
+              onClick={() => ask("delete")}
+              aria-label="Delete post"
               className="rounded-lg border border-rose-500/30 px-2.5 py-1.5 text-xs text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
             >
               <Trash2 className="h-3.5 w-3.5" />
             </button>
           </div>
-          {/* A post that is out would go out a second time. Whoever wants that sets it back to queued first. */}
-          {job.status !== "held" && job.status !== "scheduled" && job.status !== "published" && (
+          {/* A post that is out or on its way would go out a second time. Whoever wants that sets it back to queued first. */}
+          {job.status !== "held" && job.status !== "scheduled" && job.status !== "published" && !job.uploadingSince && (
             <button
               type="button"
+              id="inspector-publish"
               disabled={busy !== null}
-              onClick={() => handleRun(false)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+              onClick={() => (mayBePublic(job) ? ask("publish") : void handleRun(false))}
+              className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5" />
               {busy === "run" ? "Running..." : "Publish / Schedule"}

@@ -357,6 +357,26 @@ const TOOLS = [
   },
 ];
 
+/**
+ * The schemas above promise that nothing else is accepted. Without this check, a typo like `dry_run`
+ * or `visability` would be ignored, and the post would go out for real or in public.
+ */
+function checkArguments(name: string, args: Record<string, unknown>): void {
+  const tool = TOOLS.find(entry => entry.name === name);
+  if (!tool) return;
+  const known = tool.inputSchema.properties as Record<string, { enum?: string[] } | undefined>;
+  for (const [key, value] of Object.entries(args)) {
+    if (!Object.hasOwn(known, key)) {
+      const allowed = Object.keys(known).join(", ") || "no arguments";
+      throw new Error(`Unknown argument '${key}'. Nothing was changed. ${name} takes: ${allowed}.`);
+    }
+    const choices = known[key]?.enum;
+    if (choices && value !== undefined && !choices.includes(String(value))) {
+      throw new Error(`'${key}' has to be one of: ${choices.join(", ")}. Nothing was changed.`);
+    }
+  }
+}
+
 export async function handleMcpRequest(
   store: VesperaStore,
   req: JsonRpcRequest,
@@ -387,6 +407,7 @@ export async function handleMcpRequest(
     const name = String(req.params?.name ?? "");
     const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
     try {
+      checkArguments(name, args);
       let data: unknown;
       let hint: string | undefined;
       if (name === "vespera_status") {
@@ -456,7 +477,7 @@ export async function handleMcpRequest(
           channelId: args.channelId ? String(args.channelId) : undefined,
           platform: args.platform ? String(args.platform) : undefined,
           dryRun: Boolean(args.dryRun),
-          limit: typeof args.limit === "number" ? args.limit : undefined,
+          limit: args.limit === undefined ? undefined : Number(args.limit),
         });
         hint = getHeldPostsHint(store);
       } else if (name === "vespera_list_held_posts") {

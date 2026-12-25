@@ -10,8 +10,12 @@ import {
   formatTime12h,
   statusColorClasses,
 } from "../api";
+import { usePauseAfterChange } from "../doubleClick";
 import {
   buildVideoMetricIndex,
+  countPosts,
+  describeBulkResult,
+  describeCancel,
   formatCompactMetric,
   groupJobsByVideo,
   jobStatusLabel,
@@ -21,6 +25,7 @@ import {
   type VideoGroup,
 } from "../jobGroups";
 import type { BootstrapPayload, LiveBrowserSession, PlatformDefinition, PublishJob } from "../types";
+import { closeQuestion, ConfirmQuestion } from "./ConfirmQuestion";
 import { PlatformIcon } from "./PlatformIcon";
 
 interface Props {
@@ -60,6 +65,7 @@ export function QueueView({
   const [schedulerBusy, setSchedulerBusy] = useState(false);
   const [selectedGroupKeys, setSelectedGroupKeys] = useState<string[]>([]);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [question, setQuestion] = useState<{ action: "cancel" | "delete"; jobIds: string[]; askedAt: number } | null>(null);
   const [rescheduleOpen, setRescheduleOpen] = useState(false);
   const [rescheduleDate, setRescheduleDate] = useState(() => new Date().toLocaleDateString("en-CA"));
   const [rescheduleTime, setRescheduleTime] = useState("10:00");
@@ -204,17 +210,25 @@ export function QueueView({
   const selectedSet = useMemo(() => new Set(selectedGroupKeys), [selectedGroupKeys]);
   const allVisibleSelected = rows.length > 0 && rows.every(r => selectedSet.has(r.key));
 
-  const selectedJobIds = useMemo(() => {
+  const selectedJobs = useMemo(() => {
     const byKey = new Map(rows.map(r => [r.key, r]));
-    const ids: string[] = [];
-    for (const key of selectedGroupKeys) {
+    return selectedGroupKeys.flatMap(key => {
       const grp = byKey.get(key);
-      if (!grp) continue;
-      const list = statusFilter === "cancelled" ? grp.jobs : grp.activeJobs;
-      for (const j of list) ids.push(j.id);
-    }
-    return ids;
+      if (!grp) return [];
+      return statusFilter === "cancelled" ? grp.jobs : grp.activeJobs;
+    });
   }, [rows, selectedGroupKeys, statusFilter]);
+
+  /** What is public stays public, so there is nothing to cancel any more. */
+  const jobsFor = (action: "cancel" | "delete") =>
+    action === "delete" ? selectedJobs : selectedJobs.filter(j => j.status !== "published" && j.status !== "cancelled");
+
+  const questionJobs = question ? jobsFor(question.action) : [];
+  const questionHint =
+    question?.action === "cancel" ? describeCancel(questionJobs) : "This cannot be undone. What is public already stays online.";
+  usePauseAfterChange(question ? `${question.askedAt} ${questionHint}` : "");
+  // An answer counts only for exactly the posts it was asked for.
+  if (question && !bulkBusy && question.jobIds.join() !== questionJobs.map(j => j.id).join()) setQuestion(null);
 
   function toggleRow(key: string) {
     setSelectedGroupKeys(prev => (prev.includes(key) ? prev.filter(x => x !== key) : [...prev, key]));
@@ -231,7 +245,7 @@ export function QueueView({
   }
 
   async function runBulkAction(action: "retry" | "cancel" | "delete" | "reschedule", overrideIds?: string[]) {
-    const targetIds = overrideIds ?? selectedJobIds;
+    const targetIds = overrideIds ?? selectedJobs.map(j => j.id);
     if (action !== "retry" && targetIds.length === 0) return;
     setBulkBusy(true);
     try {
@@ -248,26 +262,29 @@ export function QueueView({
         body.targetDate = rescheduleDate;
         body.publishAt = buildChannelZonedIso(rescheduleDate, rescheduleTime, tz);
       }
-      const res = await api.post<{ ok: boolean; affected: number; onHold: number }>("/api/jobs/bulk", body);
+      const result = describeBulkResult(action, await api.post("/api/jobs/bulk", body));
       setSelectedGroupKeys([]);
+      setQuestion(null);
       setRescheduleOpen(false);
       await onRefresh();
-      const updated = `Updated ${res.affected} platform slot(s).`;
-      if (res.onHold > 0) {
-        onNotify(
-          "warning",
-          res.onHold === 1
-            ? `${updated} 1 post stays on hold until you release it.`
-            : `${updated} ${res.onHold} posts stay on hold until you release them.`,
-        );
-      } else {
-        onNotify(res.affected > 0 ? "success" : "info", updated);
-      }
+      onNotify(result.tone, result.text);
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : String(err));
     } finally {
       setBulkBusy(false);
     }
+  }
+
+  function askBulk(action: "cancel" | "delete") {
+    const jobIds = jobsFor(action).map(j => j.id);
+    if (jobIds.length > 0) setQuestion({ action, jobIds, askedAt: performance.now() });
+    else onNotify("info", "Nothing to cancel: these posts are public or cancelled already.");
+  }
+
+  function closeAsked(action: "cancel" | "delete") {
+    closeQuestion(() => setQuestion(null), `bulk-${action}`, () => {
+      document.querySelector("main")?.focus({ preventScroll: true });
+    });
   }
 
   async function handleGroupFixLogin(job: PublishJob) {
@@ -292,9 +309,9 @@ export function QueueView({
     const retryIds = group.issueJobs.length > 0 ? group.issueJobs.map(j => j.id) : group.activeJobs.map(j => j.id);
     setRowBusyId(group.key);
     try {
-      await api.post("/api/jobs/bulk", { action: "retry", jobIds: retryIds });
+      const result = describeBulkResult("retry", await api.post("/api/jobs/bulk", { action: "retry", jobIds: retryIds }));
       await onRefresh();
-      onNotify("success", `Re-queued '${group.title}'.`);
+      onNotify(result.tone, result.text);
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -577,7 +594,28 @@ export function QueueView({
       </div>
 
       {/* Bulk action bar when videos are selected */}
-      {selectedGroupKeys.length > 0 && (
+      {question && (
+        <div className="vsp-card border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-3.5 py-2.5">
+          <ConfirmQuestion
+            key={question.askedAt}
+            title={`${question.action === "cancel" ? "Cancel" : "Delete"} ${question.jobIds.length === 1 ? "this post" : countPosts(question.jobIds.length)}?`}
+            confirmLabel={
+              bulkBusy
+                ? question.action === "cancel" ? "Cancelling..." : "Deleting..."
+                : `${question.action === "cancel" ? "Cancel" : "Delete"} ${question.jobIds.length === 1 ? "post" : countPosts(question.jobIds.length)}`
+            }
+            keepLabel={question.jobIds.length === 1 ? "Keep post" : "Keep posts"}
+            isDanger={question.action === "delete"}
+            busy={bulkBusy}
+            askedAt={question.askedAt}
+            onConfirm={() => void runBulkAction(question.action, question.jobIds).then(() => closeAsked(question.action))}
+            onKeep={() => closeAsked(question.action)}
+          >
+            {questionHint}
+          </ConfirmQuestion>
+        </div>
+      )}
+      {selectedGroupKeys.length > 0 && !question && (
         <div className="vsp-card flex flex-wrap items-center justify-between gap-2 border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-3.5 py-2 text-xs">
           <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
             <CheckSquare className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
@@ -591,7 +629,7 @@ export function QueueView({
               Clear
             </button>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
             <button
               type="button"
               disabled={bulkBusy}
@@ -612,8 +650,9 @@ export function QueueView({
             </button>
             <button
               type="button"
+              id="bulk-cancel"
               disabled={bulkBusy}
-              onClick={() => void runBulkAction("cancel")}
+              onClick={() => askBulk("cancel")}
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-[var(--bg-hover)] disabled:opacity-50"
             >
               <XCircle className="h-3 w-3" />
@@ -621,8 +660,9 @@ export function QueueView({
             </button>
             <button
               type="button"
+              id="bulk-delete"
               disabled={bulkBusy}
-              onClick={() => void runBulkAction("delete")}
+              onClick={() => askBulk("delete")}
               className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/25 disabled:opacity-50"
             >
               <Trash2 className="h-3 w-3" />

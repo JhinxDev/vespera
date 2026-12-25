@@ -193,6 +193,8 @@ export interface PublishJob {
   heldAt?: string;
   /** When someone last asked for this post to go out: a release, a retry or a new time. */
   confirmedAt?: string;
+  /** Set as long as an upload of this post is running, whatever its status says. */
+  uploadingSince?: string;
 }
 
 export interface PublishAttempt {

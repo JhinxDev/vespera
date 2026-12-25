@@ -21,6 +21,7 @@ import {
   statusColorClasses,
 } from "../api";
 import {
+  describeBulkResult,
   groupJobsByVideo,
   jobStatusLabel,
   jobUrgencyRank,
@@ -379,9 +380,9 @@ export function OverviewView({
         }
         await onRefresh();
       } else {
-        await api.post("/api/jobs/bulk", { action: "retry", jobIds: [job.id] });
+        const result = describeBulkResult("retry", await api.post("/api/jobs/bulk", { action: "retry", jobIds: [job.id] }));
         await onRefresh();
-        onNotify("success", `Re-queued '${job.title}' (${job.platform}) for immediate retry.`);
+        onNotify(result.tone, result.text);
       }
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : String(err));

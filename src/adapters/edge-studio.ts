@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { chromium, type BrowserContext, type Locator, type Page } from "playwright";
 
 const execFileAsync = promisify(execFile);
+import { isOut, maybePublic, MAYBE_PUBLIC_MESSAGE, saysMaybePublic } from "../publish-once.js";
 import type { AdapterExecutionOptions, PublishAdapter } from "./types.js";
 import type {
   ChannelConfig,
@@ -421,6 +422,8 @@ export function detectYouTubeStudioBrokenState(bodyText: string): boolean {
 export function formatFriendlyError(raw?: string): string {
   if (!raw) return "";
   const trimmed = raw.trim();
+  // First, because the reason on the next lines often looks like one of the harmless errors below.
+  if (saysMaybePublic(trimmed)) return MAYBE_PUBLIC_MESSAGE;
   const lower = trimmed.toLowerCase();
   if (lower.includes("accounts.google.com") || lower.includes("accountchooser") || lower.includes("redirected to youtube sign-in")) {
     return "YouTube session expired (Google requested sign-in). Click Connect to sign in once via Live Browser.";
@@ -1390,6 +1393,23 @@ export async function applyStorageStateToProfile(
   return { appliedCookies: normalized.length, domains };
 }
 
+/** What one upload has done so far. */
+interface PublishRun {
+  /** Set right before the click that publishes. From then on nobody can rule out that the post is public. */
+  sent: boolean;
+}
+
+/** The last click of every platform. Use it for the button that makes the post public, and only there. */
+async function clickToPublish(button: Locator, run: PublishRun): Promise<void> {
+  // Only moves the mouse there. A button that is covered, gone or disabled fails here, while nothing has
+  // gone out, so a retry stays possible. A trial click would not do: it presses the button for real and
+  // only hides that from the page.
+  await button.hover();
+  if (await button.isDisabled()) throw new Error("Timed out: the button that publishes the post is still disabled.");
+  run.sent = true;
+  await button.click();
+}
+
 export class EdgeStudioAdapter implements PublishAdapter {
   readonly kind = "edge_studio" as const;
 
@@ -1571,7 +1591,15 @@ export class EdgeStudioAdapter implements PublishAdapter {
     const needsDisplay = job.platform === "youtube" || job.platform === "x";
     const headless = options.headless ?? (needsDisplay && canRunOnLinuxDisplay ? false : true);
     return await withChannelProfileLock(channel.profileDir, async () => {
-      const ctx = await launchChannelEdge(channel.profileDir, headless);
+      let ctx: BrowserContext;
+      try {
+        ctx = await launchChannelEdge(channel.profileDir, headless);
+      } catch (error) {
+        if (options.dryRun) throw error;
+        // Nothing has gone out yet, so this is an ordinary failure.
+        return { status: "failed", message: `The browser did not start: ${error instanceof Error ? error.message : String(error)}` };
+      }
+      const run: PublishRun = { sent: false };
 
       try {
         const page = ctx.pages()[0] ?? await ctx.newPage();
@@ -1639,15 +1667,11 @@ export class EdgeStudioAdapter implements PublishAdapter {
           }
         }
 
-        if (job.platform === "tiktok") return await this.runTikTokUpload(page, job, channel);
-        if (job.platform === "youtube") {
-          return await this.runYouTubeUpload(page, job, channel, check.observedChannelId ?? expectedYouTubeId);
+        const result = await this.runOnPlatform(page, job, channel, run, check.observedChannelId ?? expectedYouTubeId);
+        if (result) {
+          // After the last click, a challenge or an alert on the page does not prove that nothing went out.
+          return run.sent && !isOut(result) ? maybePublic(result.message, result) : result;
         }
-        if (job.platform === "x") return await this.runXPost(page, job, channel);
-        if (job.platform === "instagram") return await this.runInstagramReel(page, job, channel);
-        if (job.platform === "facebook") return await this.runFacebookPost(page, job, channel);
-        if (job.platform === "reddit") return await this.runRedditPost(page, job, channel);
-        if (job.platform === "threads") return await this.runThreadsPost(page, job, channel);
 
         const shot = await this.saveShot(page, `${channel.id}-${job.platform}-manual`);
         return {
@@ -1658,16 +1682,33 @@ export class EdgeStudioAdapter implements PublishAdapter {
       } catch (error) {
         const shotName = `${channel.id}-${job.platform}-err-${Date.now()}.png`;
         await (ctx.pages()[0]?.screenshot({ path: join(this.evidenceDir, shotName) }).catch(() => {}));
-        return {
-          status: "failed",
-          screenshotFile: shotName,
-          message: error instanceof Error ? error.message : String(error),
-        };
+        const message = error instanceof Error ? error.message : String(error);
+        return run.sent
+          ? maybePublic(message, { screenshotFile: shotName })
+          : { status: "failed", screenshotFile: shotName, message };
       } finally {
         await ctx.close();
         clearProfileSessionRestore(channel.profileDir);
       }
     });
+  }
+
+  /** Every method here has to use `clickToPublish` for the button that makes the post public. */
+  private async runOnPlatform(
+    page: Page,
+    job: PublishJob,
+    channel: ChannelConfig,
+    run: PublishRun,
+    youTubeChannelId?: string,
+  ): Promise<ExecutionResult | undefined> {
+    if (job.platform === "tiktok") return await this.runTikTokUpload(page, job, channel, run);
+    if (job.platform === "youtube") return await this.runYouTubeUpload(page, job, channel, run, youTubeChannelId);
+    if (job.platform === "x") return await this.runXPost(page, job, channel, run);
+    if (job.platform === "instagram") return await this.runInstagramReel(page, job, channel, run);
+    if (job.platform === "facebook") return await this.runFacebookPost(page, job, channel, run);
+    if (job.platform === "reddit") return await this.runRedditPost(page, job, channel, run);
+    if (job.platform === "threads") return await this.runThreadsPost(page, job, channel, run);
+    return undefined;
   }
 
   async deleteYouTubeVideo(params: {
@@ -1967,7 +2008,12 @@ export class EdgeStudioAdapter implements PublishAdapter {
     return `${base}${tags}`.trim();
   }
 
-  private async runTikTokUpload(page: Page, job: PublishJob, channel: ChannelConfig): Promise<ExecutionResult> {
+  private async runTikTokUpload(
+    page: Page,
+    job: PublishJob,
+    channel: ChannelConfig,
+    run: PublishRun,
+  ): Promise<ExecutionResult> {
     const bodyText = (await page.locator("body").innerText().catch(() => "")).toLowerCase();
     const check = detectAuthOrChallengeSnapshot(page.url(), bodyText, "tiktok");
     if (check.status !== "signed_in") {
@@ -2053,7 +2099,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
       };
     }
 
-    await submitBtn.click();
+    await clickToPublish(submitBtn, run);
     await page.waitForTimeout(4000);
     const postText = (await page.locator("body").innerText().catch(() => "")).toLowerCase();
     const gateAfter = detectAuthOrChallengeSnapshot(page.url(), postText, "tiktok");
@@ -2130,6 +2176,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
     page: Page,
     job: PublishJob,
     channel: ChannelConfig,
+    run: PublishRun,
     expectedYouTubeChannelId?: string,
   ): Promise<ExecutionResult> {
     const activeChannelId = extractYouTubeChannelIdFromUrl(page.url());
@@ -2435,7 +2482,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
       { timeout: 90_000 },
     ).catch(() => {});
     await page.waitForTimeout(1000);
-    await doneBtn.click();
+    await clickToPublish(doneBtn, run);
     await page.waitForTimeout(2500);
 
     const postChallenge = await this.checkYouTubeChallenge(page, channel);
@@ -2504,7 +2551,12 @@ export class EdgeStudioAdapter implements PublishAdapter {
     };
   }
 
-  private async runXPost(page: Page, job: PublishJob, channel: ChannelConfig): Promise<ExecutionResult> {
+  private async runXPost(
+    page: Page,
+    job: PublishJob,
+    channel: ChannelConfig,
+    run: PublishRun,
+  ): Promise<ExecutionResult> {
     if (Date.now() < Date.parse(job.publishAt)) {
       return {
         status: "queued",
@@ -2626,7 +2678,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
     }
     await postBtn.scrollIntoViewIfNeeded().catch(() => {});
     await page.waitForTimeout(800);
-    await postBtn.click();
+    await clickToPublish(postBtn, run);
 
     await Promise.race([
       page.getByText(/your post was sent/i).first().waitFor({ state: "visible", timeout: 10_000 }),
@@ -2673,7 +2725,12 @@ export class EdgeStudioAdapter implements PublishAdapter {
     };
   }
 
-  private async runInstagramReel(page: Page, job: PublishJob, channel: ChannelConfig): Promise<ExecutionResult> {
+  private async runInstagramReel(
+    page: Page,
+    job: PublishJob,
+    channel: ChannelConfig,
+    run: PublishRun,
+  ): Promise<ExecutionResult> {
     if (Date.now() < Date.parse(job.publishAt)) {
       return {
         status: "queued",
@@ -2804,7 +2861,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
       .locator('div[role="button"]:text-is("Share"), button:text-is("Share")')
       .last();
     await shareBtn.waitFor({ state: "visible", timeout: 20_000 });
-    await shareBtn.click();
+    await clickToPublish(shareBtn, run);
     await page.getByText(/your reel has been shared|reel shared|post shared/i).first().waitFor({ state: "visible", timeout: 60_000 }).catch(() => {});
     await page.waitForTimeout(3000);
 
@@ -2816,7 +2873,12 @@ export class EdgeStudioAdapter implements PublishAdapter {
     };
   }
 
-  private async runFacebookPost(page: Page, job: PublishJob, channel: ChannelConfig): Promise<ExecutionResult> {
+  private async runFacebookPost(
+    page: Page,
+    job: PublishJob,
+    channel: ChannelConfig,
+    run: PublishRun,
+  ): Promise<ExecutionResult> {
     if (Date.now() < Date.parse(job.publishAt)) {
       return {
         status: "queued",
@@ -2834,7 +2896,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
       await page.keyboard.insertText(this.buildPostCopy(job));
       const publishBtn = page.getByRole("button", { name: /publish|share|post/i }).last();
       if (await publishBtn.isVisible().catch(() => false) && !(await publishBtn.isDisabled().catch(() => true))) {
-        await publishBtn.click();
+        await clickToPublish(publishBtn, run);
         await page.waitForTimeout(3500);
         return {
           status: "published",
@@ -2850,7 +2912,12 @@ export class EdgeStudioAdapter implements PublishAdapter {
     };
   }
 
-  private async runRedditPost(page: Page, job: PublishJob, channel: ChannelConfig): Promise<ExecutionResult> {
+  private async runRedditPost(
+    page: Page,
+    job: PublishJob,
+    channel: ChannelConfig,
+    run: PublishRun,
+  ): Promise<ExecutionResult> {
     const titleInput = page.locator('textarea[name="title"], input[name="title"]').first();
     await titleInput.waitFor({ state: "visible", timeout: 20_000 });
     await titleInput.click();
@@ -2863,7 +2930,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
     }
     const postBtn = page.getByRole("button", { name: /^post$/i }).first();
     if (await postBtn.isVisible().catch(() => false) && !(await postBtn.isDisabled().catch(() => true))) {
-      await postBtn.click();
+      await clickToPublish(postBtn, run);
       await page.waitForTimeout(3500);
       return {
         status: "published",
@@ -2878,7 +2945,12 @@ export class EdgeStudioAdapter implements PublishAdapter {
     };
   }
 
-  private async runThreadsPost(page: Page, job: PublishJob, channel: ChannelConfig): Promise<ExecutionResult> {
+  private async runThreadsPost(
+    page: Page,
+    job: PublishJob,
+    channel: ChannelConfig,
+    run: PublishRun,
+  ): Promise<ExecutionResult> {
     const composeBtn = page.getByRole("button", { name: /create|new thread/i }).or(page.getByText(/^create$/i)).first();
     if (await composeBtn.isVisible().catch(() => false)) {
       await composeBtn.click().catch(() => {});
@@ -2896,7 +2968,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
     await page.keyboard.insertText(this.buildPostCopy(job).slice(0, 500));
     const postBtn = page.getByRole("button", { name: /^post$/i }).last();
     if (await postBtn.isVisible().catch(() => false) && !(await postBtn.isDisabled().catch(() => true))) {
-      await postBtn.click();
+      await clickToPublish(postBtn, run);
       await page.waitForTimeout(3000);
       return {
         status: "published",

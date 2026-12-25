@@ -6,7 +6,7 @@ Vespera is a self-hosted social media publishing workbench (Node.js 24, SQLite, 
 
 - **Backend:** Node.js 24, TypeScript, SQLite, Playwright browser adapters, scheduler, MCP server.
 - **Frontend:** React 19, Vite, Tailwind CSS v4 (`DESIGN.md`).
-- **Tests:** Unit, HTTP/MCP integration, release metadata, and repository hygiene checks (`tests/hygiene.test.ts`).
+- **Tests:** Unit, HTTP/MCP integration, web app in Google Chrome (`tests/web.test.ts`), release metadata, and repository hygiene checks (`tests/hygiene.test.ts`). They never publish anything: databases are temporary and platforms are stand-ins.
 
 ## Verify & Run Commands
 

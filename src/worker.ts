@@ -14,6 +14,7 @@ import {
 import type { VesperaStore } from "./db.js";
 import { HELD_POST_MESSAGE } from "./held-posts.js";
 import { submitRedditPostViaOAuth } from "./oauth.js";
+import { isOut, maybePublic, reasonOf, saysMaybePublic, UPLOADING_MESSAGE } from "./publish-once.js";
 import type {
   ExecutionResult,
   JobStatus,
@@ -51,24 +52,31 @@ export function isTransientRetryableError(message: string): boolean {
   );
 }
 
-/** The answer for a post that someone held, cancelled or started before this run could start it. */
-function notStarted(status: JobStatus = "cancelled"): ExecutionResult {
-  return { status, message: status === "held" ? HELD_POST_MESSAGE : `Not started: this post is '${status}' now.` };
+/** The answer for a post that someone held, cancelled, deleted or started before this run could start it. */
+function notStarted(job?: PublishJob): ExecutionResult {
+  const status = job?.status ?? "cancelled";
+  if (status === "held") return { status, message: HELD_POST_MESSAGE };
+  return { status, message: `Not started: ${job?.uploadingSince ? UPLOADING_MESSAGE : `this post is '${status}' now.`}` };
 }
 
 export interface WorkerRunOptions extends AdapterExecutionOptions {
   channelId?: string;
   platform?: string;
   jobId?: string;
+  /** At most this many posts. A whole number from 1. */
   limit?: number;
   nowIso?: string;
   isChannelBusy?: (channelId: string) => boolean;
+  /** Off for an upload that someone waits for and starts again by hand. */
+  autoRetry?: boolean;
   /** Runs right before a post goes out, after its file was checked. If it throws, nothing goes out. */
   beforeStart?: () => void;
 }
 
 export class PublishWorker {
   private channelBusyCheck?: (channelId: string) => boolean;
+  /** The posts whose video is being replaced right now. */
+  private readonly replacing = new Set<string>();
 
   constructor(
     private readonly store: VesperaStore,
@@ -88,8 +96,10 @@ export class PublishWorker {
       return { status: "failed", message: `Unknown channel '${job.channelId}'.` };
     }
     // Read it again: the caller may have loaded the post before it was put on hold or started.
-    const statusNow = this.store.getJob(job.id)?.status;
-    if (!options.dryRun && (statusNow === "held" || statusNow === "running")) return notStarted(statusNow);
+    const jobNow = this.store.getJob(job.id);
+    if (!options.dryRun && (jobNow?.uploadingSince || jobNow?.status === "held" || jobNow?.status === "running")) {
+      return notStarted(jobNow);
+    }
     const busyFn = options.isChannelBusy ?? this.channelBusyCheck;
     if (busyFn?.(channel.id)) {
       return {
@@ -111,8 +121,9 @@ export class PublishWorker {
       const finishedAt = new Date().toISOString();
       const updated: PublishJob = {
         ...job,
-        // A dry run may find a problem, but it must not take a post off hold.
-        status: job.status === "held" ? "held" : "failed",
+        // A dry run may find a problem, but it must not take a post off hold. And one that is out or on
+        // its way stays that way: as 'failed', the next retry of everything that failed would publish it again.
+        status: job.status === "held" || job.status === "running" || isOut(job) ? job.status : "failed",
         lastError: integrity.reason,
         attemptsCount: job.attemptsCount + 1,
         updatedAt: finishedAt,
@@ -137,11 +148,11 @@ export class PublishWorker {
       // elsewhere in the meantime, it must not go out from here.
       options.beforeStart?.();
       const running: PublishJob = { ...preparedJob, status: "running", updatedAt: startedAt };
-      if (!this.store.saveJobIfUnchanged(running, job)) {
-        const status = this.store.getJob(job.id)?.status;
-        return status === job.status
-          ? { status, message: "Not started: someone changed this post a moment ago." }
-          : notStarted(status);
+      if (!this.store.startUpload(running, job)) {
+        const changed = this.store.getJob(job.id);
+        return changed?.status === job.status && !changed.uploadingSince
+          ? { status: changed.status, message: "Not started: someone changed this post a moment ago." }
+          : notStarted(changed);
       }
     }
 
@@ -174,11 +185,7 @@ export class PublishWorker {
       if (options.dryRun) throw err;
       // Nobody can tell from here whether it is public, so no automatic retry. Left as 'running',
       // nobody could run it again before the next restart either.
-      const reason = err instanceof Error ? err.message : String(err);
-      result = {
-        status: "needs_human_action",
-        message: `Check on the platform whether this post is public before you run it again. Publishing broke off: ${reason}`,
-      };
+      result = maybePublic(`Publishing broke off: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     const finishedAt = new Date().toISOString();
@@ -245,6 +252,7 @@ export class PublishWorker {
       result.status === "needs_human_action"
       && /verify it's you|confirm it's really you|challenge|captcha|security check|suspended/i.test(result.message)
     ) {
+      const note = formatFriendlyError(reasonOf(result.message));
       this.store.saveSessionCheck({
         channelId: channel.id,
         platform: job.platform,
@@ -252,7 +260,7 @@ export class PublishWorker {
         expectedHandle: connection.handle,
         checkedAt: finishedAt,
         screenshotFile: result.screenshotFile,
-        note: formatFriendlyError(result.message),
+        note,
       });
       await dispatchWebhookEvent(this.store, "session.challenge", {
         channelId: channel.id,
@@ -260,7 +268,7 @@ export class PublishWorker {
         handle: connection.handle,
         jobId: job.id,
         title: job.title,
-        message: formatFriendlyError(result.message),
+        message: note,
       }).catch(() => {});
     } else if (result.status === "published" || result.status === "scheduled") {
       if (result.observedChannelId) {
@@ -274,11 +282,14 @@ export class PublishWorker {
     // Someone cancelled or deleted this post during the upload. Unless it is public now, that counts:
     // an automatic retry or the next sign-in would publish it after all. 'queued' does not count. It can
     // come along when someone saves the post, and another upload right away could publish it twice.
-    const isOut = result.status === "published" || result.status === "scheduled";
+    const wentOut = isOut(result);
     const latest = this.store.getJob(job.id);
     const statusAfter = latest?.status;
-    if (!isOut && statusAfter !== "running" && statusAfter !== "queued") {
-      if (statusAfter) {
+    if (!wentOut && statusAfter !== "running" && statusAfter !== "queued") {
+      if (latest) {
+        // It may be public all the same, and whoever cancelled it has to know that.
+        const lastError = result.status === "needs_human_action" ? result.message : latest.lastError;
+        this.store.finishUpload({ ...latest, lastError, updatedAt: finishedAt });
         this.store.recordAttempt({
           jobId: job.id,
           adapter: connection.adapter,
@@ -290,8 +301,6 @@ export class PublishWorker {
         });
       }
       if (result.status === "needs_human_action") {
-        // It may be public all the same, and whoever cancelled it has to know that.
-        this.store.updateJob(job.id, { lastError: result.message });
         await dispatchWebhookEvent(this.store, "job.needs_human_action", {
           jobId: job.id,
           channelId: job.channelId,
@@ -305,10 +314,11 @@ export class PublishWorker {
 
     // A post that went out is saved the way it is public now. Any other keeps what someone changed during
     // the upload, or a retry would publish the old text at the old time.
-    const current = isOut || !latest ? preparedJob : latest;
+    const current = wentOut || !latest ? preparedJob : latest;
 
     const shouldAutoRetry =
-      result.status === "failed"
+      options.autoRetry !== false
+      && result.status === "failed"
       && isTransientRetryableError(result.message)
       && job.attemptsCount < AUTO_RETRY_BACKOFF_MINUTES.length;
 
@@ -327,7 +337,7 @@ export class PublishWorker {
         executedAt: finishedAt,
         updatedAt: finishedAt,
       };
-      this.store.saveJob(retryJob);
+      this.store.finishUpload(retryJob);
       this.store.recordAttempt({
         jobId: job.id,
         adapter: connection.adapter,
@@ -366,7 +376,7 @@ export class PublishWorker {
       executedAt: finishedAt,
       updatedAt: finishedAt,
     };
-    this.store.saveJob(nextJob);
+    this.store.finishUpload(nextJob);
     this.store.recordAttempt({
       jobId: job.id,
       adapter: connection.adapter,
@@ -397,6 +407,11 @@ export class PublishWorker {
   }
 
   async runDueJobs(options: WorkerRunOptions = {}): Promise<Array<{ jobId: string; platform: string; result: ExecutionResult }>> {
+    const { limit } = options;
+    if (limit !== undefined && !(Number.isInteger(limit) && limit > 0)) {
+      // Never read it as "no limit": a typo would publish everything that is due.
+      throw Object.assign(new Error("The limit has to be a whole number from 1. Nothing was published."), { statusCode: 400 });
+    }
     const busyFn = options.isChannelBusy ?? this.channelBusyCheck;
     const nowIso = options.nowIso ?? new Date().toISOString();
     // Always first, and never caught here: if Vespera cannot tell what it missed, nothing may go out.
@@ -411,7 +426,7 @@ export class PublishWorker {
         jobId: options.jobId,
       })
       .filter(job => !missedIds.has(job.id) && !busyFn?.(job.channelId));
-    const limited = options.limit && options.limit > 0 ? runnable.slice(0, options.limit) : runnable;
+    const limited = runnable.slice(0, limit);
     const results: Array<{ jobId: string; platform: string; result: ExecutionResult }> = [];
     // The scheduler does this too, but the CLI and stdio MCP run without it. A long upload would look
     // like a break there, and the rest of the list would go on hold.
@@ -670,6 +685,27 @@ export class PublishWorker {
     headless?: boolean;
     isChannelBusy?: (channelId: string) => boolean;
   }): Promise<ReplaceVideoResult> {
+    // This takes minutes. Whoever gets no answer in time and asks again must not publish a second copy.
+    if (this.replacing.has(params.jobId)) {
+      return {
+        ok: false,
+        status: "failed",
+        oldJobId: params.jobId,
+        oldVideoPreserved: true,
+        message: "This video is being replaced right now. Wait until that has ended.",
+      };
+    }
+    this.replacing.add(params.jobId);
+    try {
+      return await this.uploadReplacement(params);
+    } finally {
+      this.replacing.delete(params.jobId);
+    }
+  }
+
+  private async uploadReplacement(
+    params: Parameters<PublishWorker["replaceYouTubeVideo"]>[0],
+  ): Promise<ReplaceVideoResult> {
     const oldJob = this.store.getJob(params.jobId);
     if (!oldJob) {
       return {
@@ -688,6 +724,16 @@ export class PublishWorker {
         oldRemoteId: oldJob.remoteId,
         oldVideoPreserved: true,
         message: `Safe upload-first replace is currently supported for YouTube only (got '${oldJob.platform}').`,
+      };
+    }
+    if (oldJob.payload.remoteDeletedAt && oldJob.payload.replacedByRemoteId) {
+      return {
+        ok: false,
+        status: "failed",
+        oldJobId: oldJob.id,
+        oldRemoteId: oldJob.remoteId,
+        oldVideoPreserved: false,
+        message: `This video was replaced already, by ${oldJob.payload.replacedByRemoteId}. Replace that one instead.`,
       };
     }
     const videoPath = params.videoPath.trim();
@@ -803,7 +849,8 @@ export class PublishWorker {
       videoBytes: computedVideo.bytes,
       coverPath,
       coverSha256,
-      status: "queued",
+      // It starts right below. In the queue, the scheduler could take it first.
+      status: "draft",
       payload: {
         ...oldJob.payload,
         title: nextTitle,
@@ -822,6 +869,7 @@ export class PublishWorker {
       dryRun: false,
       headless: params.headless,
       isChannelBusy: busyFn,
+      autoRetry: false,
     });
     const savedNewJob = this.store.getJob(newJob.id);
 
@@ -831,6 +879,12 @@ export class PublishWorker {
       && savedNewJob?.remoteId !== oldJob.remoteId;
 
     if (!publishSucceeded) {
+      // This copy must not go out later by itself, for example after the next sign-in. The old video is
+      // still online, and whoever starts the replacement again would publish the new one twice.
+      if (savedNewJob && !isOut(savedNewJob) && savedNewJob.status !== "needs_human_action") {
+        this.store.updateJob(newJob.id, { status: "cancelled" });
+      }
+      const isNewVideoOut = isOut(publishResult) || saysMaybePublic(publishResult.message);
       return {
         ok: false,
         status:
@@ -846,7 +900,9 @@ export class PublishWorker {
         newRemoteUrl: savedNewJob?.remoteUrl,
         oldVideoPreserved: true,
         publishResult,
-        message: `Replacement upload did not complete (${publishResult.message}); original YouTube video was preserved.`,
+        message: isNewVideoOut
+          ? "The new video may be public already, but Vespera could not confirm it. Check YouTube before you upload it again. The old video is still online."
+          : `Replacement upload did not complete (${publishResult.message}); original YouTube video was preserved.`,
       };
     }
 

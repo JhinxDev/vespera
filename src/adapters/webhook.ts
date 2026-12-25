@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { isUnclearHttpAnswer, maybePublic } from "../publish-once.js";
 import type { AdapterExecutionOptions, PublishAdapter } from "./types.js";
 import type { ChannelConfig, ChannelConnection, ExecutionResult, PublishJob } from "../types.js";
 
@@ -60,10 +61,9 @@ export class WebhookAdapter implements PublishAdapter {
     const res = await fetch(url, { method: "POST", headers, body });
     const text = (await res.text().catch(() => "")).slice(0, 300);
     if (!res.ok) {
-      return {
-        status: "failed",
-        message: `Webhook endpoint returned HTTP ${res.status}: ${text || res.statusText}`,
-      };
+      const message = `Webhook endpoint returned HTTP ${res.status}: ${text || res.statusText}`;
+      // The receiver may still be at work after a proxy in between gave up on it.
+      return isUnclearHttpAnswer(res.status) ? maybePublic(message) : { status: "failed", message };
     }
 
     return {

@@ -42,6 +42,49 @@ export function jobUrgencyRank(status: JobStatus): number {
   }
 }
 
+export const countPosts = (count: number) => (count === 1 ? "1 post" : `${count} posts`);
+
+/** Says what cancelling these posts does. */
+export function describeCancel(jobs: PublishJob[]): string {
+  const isOne = jobs.length === 1;
+  const them = isOne ? "it" : "them";
+  const repeating = jobs.filter(job => job.payload.repeatIntervalDays).length;
+  const scheduled = jobs.filter(job => job.status === "scheduled").length;
+  return [
+    `Vespera will not publish ${them}. You find ${them} in the queue under Cancelled.`,
+    repeating > 0 && `That also ends ${isOne ? "its repeats" : `the repeats of ${countPosts(repeating)}`}.`,
+    scheduled > 0
+      && `${isOne ? "Its platform already has it" : `The platform already has ${scheduled} of them`} and still publishes ${scheduled === 1 ? "it" : "them"} unless you delete ${scheduled === 1 ? "it" : "them"} there.`,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/** Says what a bulk action did, and names the posts that it left alone. */
+export function describeBulkResult(
+  action: "retry" | "cancel" | "delete" | "reschedule",
+  result: { affected: number; onHold: number; uploading: number; maybePublic: number },
+): { tone: "success" | "info" | "warning"; text: string } {
+  const { affected, onHold, uploading, maybePublic } = result;
+  const done = {
+    retry: affected === 1 ? "is back in the queue" : "are back in the queue",
+    cancel: "cancelled",
+    delete: "deleted",
+    reschedule: "moved",
+  }[action];
+  const notes = [
+    onHold > 0 && `${countPosts(onHold)} ${onHold === 1 ? "stays on hold until you release it" : "stay on hold until you release them"}.`,
+    uploading > 0
+      && `${countPosts(uploading)} ${uploading === 1 ? "is" : "are"} being uploaded right now${action === "delete" ? " and cannot be deleted before that has ended" : ", so the version from before may still go out"}.`,
+    maybePublic > 0
+      && `${countPosts(maybePublic)} may be public already. Open ${maybePublic === 1 ? "it and check it" : "them and check each one"} on the platform first.`,
+  ].filter(Boolean);
+  return {
+    tone: notes.length > 0 ? "warning" : affected > 0 ? "success" : "info",
+    text: [`${countPosts(affected)} ${done}.`, ...notes].join(" "),
+  };
+}
+
 export function jobStatusLabel(status: JobStatus): string {
   return status === "held" ? "on hold" : status.replace(/_/g, " ");
 }

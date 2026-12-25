@@ -20,7 +20,7 @@ npm run build:web
 
 - `npm run dev` starts the Node.js API & built frontend server (use `npm run dev:web` alongside it for Vite hot reload).
 - `npm run typecheck` checks TypeScript types across both server (`src/`) and frontend (`web/src/`).
-- `npm test` runs the unit, HTTP/MCP integration, and repository hygiene test suite.
+- `npm test` runs the unit, HTTP/MCP integration, browser, and repository hygiene test suite. The browser tests build the web app and open it in Google Chrome. Without Chrome they are skipped, except in CI.
 - `npm run build` compiles the server and React frontend into `dist/`.
 
 ## Pull Request Guidelines
