@@ -14,6 +14,7 @@ import {
   buildVideoMetricIndex,
   formatCompactMetric,
   groupJobsByVideo,
+  jobStatusLabel,
   jobUrgencyRank,
   resolveGroupPerformance,
   statusDotClass,
@@ -34,7 +35,7 @@ interface Props {
   onRefresh: () => Promise<void>;
 }
 
-export type QueueStatusFilter = "all" | "queued" | "published" | "attention" | "failed" | "draft" | "cancelled";
+export type QueueStatusFilter = "all" | "queued" | "held" | "published" | "attention" | "failed" | "draft" | "cancelled";
 
 export function QueueView({
   data,
@@ -112,32 +113,37 @@ export function QueueView({
 
   const queueCounts = useMemo(() => {
     let queued = 0;
+    let held = 0;
     let published = 0;
     let attention = 0;
     let failed = 0;
     let draft = 0;
     let cancelled = 0;
+    let allCancelled = 0;
     let nextSlot: string | undefined;
 
     for (const g of groupedVideos) {
-      if (g.hasCancelled && g.jobs.every(j => j.status === "cancelled")) {
-        cancelled += 1;
+      if (g.hasCancelled) cancelled += 1;
+      if (g.jobs.every(j => j.status === "cancelled")) {
+        allCancelled += 1;
         continue;
       }
       if (g.hasQueued) {
         queued += 1;
-        if (!nextSlot || g.publishAt < nextSlot) nextSlot = g.publishAt;
+        if (g.nextPublishAt && (!nextSlot || g.nextPublishAt < nextSlot)) nextSlot = g.nextPublishAt;
       } else if (g.status === "published") {
         published += 1;
       }
+      if (g.hasHeld) held += 1;
       if (g.hasAttention) attention += 1;
       if (g.hasFailed) failed += 1;
       if (g.hasDraft) draft += 1;
     }
 
     return {
-      all: queued + published + draft + attention,
+      all: groupedVideos.length - allCancelled,
       queued,
+      held,
       published,
       attention,
       failed,
@@ -160,6 +166,7 @@ export function QueueView({
 
         if (statusFilter === "attention" && !g.hasAttention) return false;
         else if (statusFilter === "queued" && !g.hasQueued) return false;
+        else if (statusFilter === "held" && !g.hasHeld) return false;
         else if (statusFilter === "published" && (g.status !== "published" || g.hasQueued || g.hasAttention)) return false;
         else if (statusFilter === "failed" && !g.hasFailed) return false;
         else if (statusFilter === "draft" && !g.hasDraft) return false;
@@ -177,7 +184,7 @@ export function QueueView({
         const ra = jobUrgencyRank(a.status);
         const rb = jobUrgencyRank(b.status);
         if (ra !== rb) return ra - rb;
-        if (ra <= 5) return a.publishAt.localeCompare(b.publishAt);
+        if (ra <= jobUrgencyRank("draft")) return a.publishAt.localeCompare(b.publishAt);
         return b.publishAt.localeCompare(a.publishAt);
       });
   }, [groupedVideos, query, statusFilter, channelById]);
@@ -186,6 +193,8 @@ export function QueueView({
     () => rows.filter(g => g.status !== "published" && g.status !== "cancelled"),
     [rows],
   );
+  const heldRowCount = upcomingRows.filter(g => g.hasHeld).length;
+  const waitingRowCount = upcomingRows.filter(g => !g.hasHeld || g.hasQueued || g.hasAttention).length;
   const publishedRows = useMemo(
     () => rows.filter(g => g.status === "published" && !g.hasQueued && !g.hasAttention),
     [rows],
@@ -239,11 +248,21 @@ export function QueueView({
         body.targetDate = rescheduleDate;
         body.publishAt = buildChannelZonedIso(rescheduleDate, rescheduleTime, tz);
       }
-      const res = await api.post<{ ok: boolean; affected: number }>("/api/jobs/bulk", body);
+      const res = await api.post<{ ok: boolean; affected: number; onHold: number }>("/api/jobs/bulk", body);
       setSelectedGroupKeys([]);
       setRescheduleOpen(false);
       await onRefresh();
-      onNotify("success", `Updated ${res.affected} platform slot(s).`);
+      const updated = `Updated ${res.affected} platform slot(s).`;
+      if (res.onHold > 0) {
+        onNotify(
+          "warning",
+          res.onHold === 1
+            ? `${updated} 1 post stays on hold until you release it.`
+            : `${updated} ${res.onHold} posts stay on hold until you release them.`,
+        );
+      } else {
+        onNotify(res.affected > 0 ? "success" : "info", updated);
+      }
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -390,7 +409,7 @@ export function QueueView({
                   key={j.id}
                   type="button"
                   onClick={() => onSelectJob(j)}
-                  title={`${pDef?.name ?? j.platform} (${j.handle}) · ${j.status.replace(/_/g, " ")}`}
+                  title={`${pDef?.name ?? j.platform} (${j.handle}) · ${jobStatusLabel(j.status)}`}
                   className="vsp-transition relative rounded p-0.5 hover:bg-[var(--bg-elevated)]"
                 >
                   <PlatformIcon platformId={j.platform} platform={pDef} size="sm" />
@@ -437,7 +456,7 @@ export function QueueView({
             className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold uppercase ${statusColorClasses(group.status)}`}
           >
             {badgePrefix}
-            {group.status === "published" ? "Live" : group.status.replace(/_/g, " ")}
+            {group.status === "published" ? "Live" : jobStatusLabel(group.status)}
           </button>
         </div>
       </div>
@@ -447,6 +466,9 @@ export function QueueView({
   const filterTabs: Array<{ id: QueueStatusFilter; label: string; count: number }> = [
     { id: "all", label: "All", count: queueCounts.all },
     { id: "queued", label: "Queued", count: queueCounts.queued },
+    ...(queueCounts.held > 0 || statusFilter === "held"
+      ? [{ id: "held" as const, label: "On Hold", count: queueCounts.held }]
+      : []),
     { id: "published", label: "Published", count: queueCounts.published },
     ...(queueCounts.attention > 0 || statusFilter === "attention"
       ? [{ id: "attention" as const, label: "Needs Attention", count: queueCounts.attention }]
@@ -651,8 +673,13 @@ export function QueueView({
                 />
                 <h2 className="text-sm font-semibold text-[var(--text-primary)]">Up Next · Queued</h2>
                 <span className="rounded bg-[var(--accent-soft)] px-2 py-0.5 font-mono-num text-xs font-semibold text-[var(--accent-hover)]">
-                  {upcomingRows.length}
+                  {waitingRowCount}
                 </span>
+                {heldRowCount > 0 && (
+                  <span className="rounded bg-[var(--status-violet)]/12 px-2 py-0.5 text-xs font-semibold tabular-nums text-[var(--status-violet)]">
+                    {heldRowCount} on hold
+                  </span>
+                )}
               </div>
               {queueCounts.nextSlot && (
                 <span className="font-mono-num text-xs text-[var(--text-muted)]">
@@ -729,7 +756,7 @@ export function QueueView({
                 className="h-4 w-4 rounded accent-[var(--accent-primary)]"
               />
               <span className="text-sm font-semibold capitalize text-[var(--text-primary)]">
-                {statusFilter.replace(/_/g, " ")} ({rows.length})
+                {statusFilter === "held" ? "On Hold" : statusFilter} ({rows.length})
               </span>
             </div>
             <span className="font-mono-num text-xs text-[var(--text-muted)]">

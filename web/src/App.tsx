@@ -23,6 +23,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { api } from "./api";
 import { AnalyticsView } from "./components/AnalyticsView";
 import { ApiMcpView } from "./components/ApiMcpView";
@@ -37,12 +38,14 @@ import { NewChannelModal } from "./components/NewChannelModal";
 import { NewPostModal } from "./components/NewPostModal";
 import { NotificationCenter } from "./components/NotificationCenter";
 import { OverviewView } from "./components/OverviewView";
+import { HELD_POSTS_ID, HeldPostsNotice } from "./components/HeldPostsNotice";
 import { PlatformIcon } from "./components/PlatformIcon";
 import { QueueView, type QueueStatusFilter } from "./components/QueueView";
 import { ToastStack, type ToastItem, type ToastTone } from "./components/ToastStack";
 import { VesperaLogo } from "./components/VesperaLogo";
+import { DOUBLE_CLICK_MS, usePauseAfterChange } from "./doubleClick";
 import { getSiblingJobs, groupJobsByVideo } from "./jobGroups";
-import type { BootstrapPayload, LiveBrowserSession, PlatformDefinition, PublishJob } from "./types";
+import type { BootstrapPayload, LiveBrowserSession, PlatformDefinition, PublishJob, SchedulerStatus } from "./types";
 
 export type NavView = "overview" | "calendar" | "queue" | "analytics" | "comments" | "channels" | "automations" | "api";
 
@@ -53,6 +56,14 @@ interface NavItem {
   section: "MAIN MENU" | "CHANNELS" | "SYSTEM";
   icon: typeof Calendar;
 }
+
+const AUTO_POST_BUTTON_ID = "auto-post-button";
+
+/**
+ * When a notice goes away, everything below it jumps up at once. This pause is longer than the one for a
+ * double tap, because a second tap can also come a little later, and it could hit "Run Due" then.
+ */
+const PAGE_MOVED_MS = 1_200;
 
 const NAV_ITEMS: NavItem[] = [
   { id: "overview", path: "/", label: "Overview", section: "MAIN MENU", icon: LayoutGrid },
@@ -91,6 +102,13 @@ function buildRouteUrl(view: NavView, workspaceId: string): string {
   return path;
 }
 
+/** A button that was switched off or is gone has lost the keyboard focus, so this gives it a place again. */
+function keepFocus(button: Element | null) {
+  if (document.activeElement !== document.body) return;
+  const place = button instanceof HTMLElement && button.isConnected ? button : document.querySelector("main");
+  place?.focus({ preventScroll: true });
+}
+
 export function App() {
   const isConnectRoute =
     typeof window !== "undefined" && window.location.pathname.replace(/\/+$/, "") === "/connect";
@@ -106,6 +124,13 @@ export function App() {
       return localStorage.getItem("vespera-sidebar-collapsed") === "true";
     } catch {
       return false;
+    }
+  });
+  const [heldNoticeHiddenFor, setHeldNoticeHiddenFor] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem("vespera-held-notice-hidden-for");
+    } catch {
+      return null;
     }
   });
   const [data, setData] = useState<BootstrapPayload | null>(null);
@@ -125,7 +150,11 @@ export function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [liveSession, setLiveSession] = useState<LiveBrowserSession | null>(null);
   const [schedulerBusy, setSchedulerBusy] = useState(false);
+  /** When someone asked to turn Auto-Post on while posts are overdue. Null while nobody asks. */
+  const [autoPostAskedAt, setAutoPostAskedAt] = useState<number | null>(null);
   const syncedTimerRef = useRef<number | null>(null);
+  const requestCountRef = useRef(0);
+  const shownRequestRef = useRef(0);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     const attr = document.documentElement.getAttribute("data-theme");
@@ -194,6 +223,7 @@ export function App() {
   const loadData = useCallback(async (manual = false) => {
     setRefreshing(true);
     const startMs = Date.now();
+    const request = ++requestCountRef.current;
     try {
       const payload = await api.getFresh<BootstrapPayload>("/api/bootstrap");
       if (manual) {
@@ -202,6 +232,9 @@ export function App() {
           await new Promise(resolve => setTimeout(resolve, 280 - elapsed));
         }
       }
+      // A slow older answer must not replace a newer one.
+      if (request < shownRequestRef.current) return;
+      shownRequestRef.current = request;
       setData(payload);
       setError(null);
       setLastSyncedAt(
@@ -214,6 +247,7 @@ export function App() {
         syncedTimerRef.current = window.setTimeout(() => setJustSynced(false), 1800);
       }
     } catch (err) {
+      if (request < shownRequestRef.current) return;
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
       if (manual) pushToast("error", `Refresh failed: ${msg}`);
@@ -298,6 +332,37 @@ export function App() {
     return groupedAllVideos.filter(g => g.isOverdue).length;
   }, [groupedAllVideos]);
 
+  const heldJobs = useMemo(() => (data?.jobs ?? []).filter(j => j.status === "held"), [data]);
+  // Hiding the notice lasts until another post goes on hold.
+  const newestHeldAt = heldJobs.reduce((newest, j) => (j.heldAt && j.heldAt > newest ? j.heldAt : newest), "");
+  const heldNoticeOpen = heldNoticeHiddenFor === null || newestHeldAt > heldNoticeHiddenFor;
+
+  const dueCount = data?.scheduler?.dueCount ?? 0;
+  const isAskingAutoPost = autoPostAskedAt !== null;
+  // Nothing left to ask: someone turned it on elsewhere, or nothing is due any more.
+  if (isAskingAutoPost && (data?.scheduler?.enabled || dueCount === 0)) setAutoPostAskedAt(null);
+
+  function answerAutoPost(handler: () => void) {
+    if (autoPostAskedAt !== null && performance.now() - autoPostAskedAt >= DOUBLE_CLICK_MS) handler();
+  }
+
+  function keepAutoPostPaused() {
+    const button = document.activeElement;
+    flushSync(() => setAutoPostAskedAt(null));
+    keepFocus(button);
+  }
+
+  function setHeldNoticeOpen(open: boolean) {
+    const hiddenFor = open ? null : newestHeldAt;
+    setHeldNoticeHiddenFor(hiddenFor);
+    try {
+      if (hiddenFor === null) localStorage.removeItem("vespera-held-notice-hidden-for");
+      else localStorage.setItem("vespera-held-notice-hidden-for", hiddenFor);
+    } catch {
+      // Ignore storage failures.
+    }
+  }
+
   const attentionGroups = useMemo(() => {
     return groupedAllVideos.filter(g => g.hasAttention);
   }, [groupedAllVideos]);
@@ -314,6 +379,21 @@ export function App() {
         .map(c => ({ channel: ch, conn: c })),
     );
   }, [data]);
+
+  // Everything that stands above the page and moves it when it comes, goes or changes.
+  usePauseAfterChange(
+    data &&
+      JSON.stringify([
+        error,
+        heldJobs.map(j => j.id),
+        heldNoticeOpen,
+        data.scheduler?.enabled,
+        overdueQueuedCount > 0,
+        attentionGroups.length > 0 || brokenConnections.length > 0,
+      ]),
+    PAGE_MOVED_MS,
+  );
+  usePauseAfterChange(isAskingAutoPost ? String(dueCount) : "");
 
   const failedOnlyCount = useMemo(
     () => attentionGroups.filter(g => g.hasFailed).length,
@@ -364,24 +444,53 @@ export function App() {
     }
   }
 
-  async function handleToggleAutoPost() {
-    if (!data?.scheduler) return;
+  async function setAutoPost(enabled: boolean) {
+    await api.post("/api/scheduler", { enabled });
+    await loadData(false);
+    pushToast(
+      enabled ? "success" : "info",
+      enabled
+        ? "Auto-Post enabled: Vespera will dispatch due jobs every 60 seconds."
+        : "Auto-Post paused: queued jobs will wait until triggered manually.",
+    );
+  }
+
+  /** Switches the Auto-Post buttons off while something runs. */
+  async function runAutoPostStep(step: () => Promise<void>) {
+    const button = document.activeElement;
     setSchedulerBusy(true);
     try {
-      const nextEnabled = !data.scheduler.enabled;
-      await api.post("/api/scheduler", { enabled: nextEnabled });
-      await loadData(false);
-      pushToast(
-        nextEnabled ? "success" : "info",
-        nextEnabled
-          ? "Auto-Post enabled: Vespera will dispatch due jobs every 60 seconds."
-          : "Auto-Post paused: queued jobs will wait until triggered manually.",
-      );
+      await step();
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
-    } finally {
-      setSchedulerBusy(false);
     }
+    flushSync(() => setSchedulerBusy(false));
+    keepFocus(button);
+  }
+
+  /**
+   * Turning Auto-Post on publishes everything that is due, so that asks first. Only the server knows
+   * what is due: this page can be minutes old, and the browser can be in another time zone.
+   * `confirmed` is the number of posts that someone already said yes to.
+   */
+  async function turnAutoPostOn(confirmed = 0) {
+    let mustAsk = false;
+    await runAutoPostStep(async () => {
+      const { scheduler } = await api.getFresh<{ scheduler: SchedulerStatus }>("/api/scheduler");
+      mustAsk = !scheduler.enabled && scheduler.dueCount > 0 && scheduler.dueCount !== confirmed;
+      // The question needs the newest number. And if someone turned it on elsewhere, only show that.
+      if (mustAsk || scheduler.enabled) await loadData(false);
+      else await setAutoPost(true);
+    });
+    if (!mustAsk) return;
+    if (confirmed > 0) pushToast("warning", "The number of overdue posts changed, so please read the question again.");
+    flushSync(() => setAutoPostAskedAt(performance.now()));
+    document.getElementById(AUTO_POST_BUTTON_ID)?.focus();
+  }
+
+  function handleAutoPostButton() {
+    if (data?.scheduler?.enabled) void runAutoPostStep(() => setAutoPost(false));
+    else void turnAutoPostOn();
   }
 
   async function handleLiveBrowserClosed(outcome?: { verified: boolean; results?: LiveVerifyResult[] }) {
@@ -711,7 +820,7 @@ export function App() {
               <button
                 type="button"
                 disabled={schedulerBusy}
-                onClick={() => void handleToggleAutoPost()}
+                onClick={handleAutoPostButton}
                 title={data.scheduler.enabled ? "Auto-Post is active (click to pause)" : "Auto-Post is paused (click to enable)"}
                 className={`vsp-transition hidden md:inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-[13px] font-semibold disabled:opacity-60 ${
                   data.scheduler.enabled
@@ -735,6 +844,7 @@ export function App() {
               <NotificationCenter
                 data={data}
                 attentionJobsCount={attentionGroups.length}
+                heldJobsCount={heldJobs.length}
                 brokenConnectionsCount={brokenConnections.length}
                 onNavigateComments={(chId, focusId) => {
                   if (chId) selectWorkspace(chId);
@@ -746,6 +856,10 @@ export function App() {
                   navigateView("queue");
                 }}
                 onNavigateChannels={() => navigateView("channels")}
+                onShowHeldPosts={() => {
+                  setHeldNoticeOpen(true);
+                  document.getElementById(HELD_POSTS_ID)?.focus();
+                }}
                 onNotify={pushToast}
                 onRefresh={() => loadData(false)}
               />
@@ -773,31 +887,86 @@ export function App() {
           </div>
         </header>
 
-        <main className="flex-1 w-full p-4 md:p-6">
+        <main tabIndex={-1} className="flex-1 w-full p-4 outline-none md:p-6">
           {error && (
             <div className="mb-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-[13px] text-rose-300">
               {error}
             </div>
           )}
 
-          {data && !data.scheduler?.enabled && overdueQueuedCount > 0 && (
-            <div className="mb-3 vsp-card flex flex-wrap items-center justify-between gap-2.5 border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-[13px]">
-              <div className="flex items-center gap-2 text-amber-200">
-                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
-                <span>
-                  <strong>Auto-Post is paused</strong> with{" "}
-                  <strong className="font-mono-num">{overdueQueuedCount}</strong> overdue queued video(s) past their scheduled slot.
+          {data && (
+            <HeldPostsNotice
+              data={data}
+              activeChannelId={activeChannelId}
+              open={heldNoticeOpen}
+              onToggle={() => setHeldNoticeOpen(!heldNoticeOpen)}
+              onSelectJob={setSelectedJob}
+              onNotify={pushToast}
+              onRefresh={() => loadData(false)}
+            />
+          )}
+
+          {data && !data.scheduler?.enabled && (isAskingAutoPost || overdueQueuedCount > 0) && (
+            <div
+              onKeyDown={e => {
+                if (e.key === "Escape" && !schedulerBusy) keepAutoPostPaused();
+              }}
+              className="mb-3 vsp-card flex flex-wrap items-center justify-between gap-2.5 border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-[13px]"
+            >
+              <div className="flex items-center gap-2 text-[var(--text-primary)]">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--status-amber)]" />
+                <span aria-live="polite">
+                  {isAskingAutoPost ? (
+                    <>
+                      <strong>Enable Auto-Post?</strong>{" "}
+                      {dueCount === 1
+                        ? "1 overdue post goes public within the next few minutes."
+                        : `${dueCount} overdue posts go public one after another, starting within the next few minutes.`}
+                    </>
+                  ) : (
+                    <>
+                      <strong>Auto-Post is paused</strong> with{" "}
+                      <strong className="font-mono-num">{overdueQueuedCount}</strong> overdue queued video(s) past their scheduled slot.
+                    </>
+                  )}
                 </span>
               </div>
-              <button
-                type="button"
-                disabled={schedulerBusy}
-                onClick={() => void handleToggleAutoPost()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
-              >
-                <Play className="h-3.5 w-3.5" />
-                Enable Auto-Post
-              </button>
+              <div className="ml-auto flex gap-2">
+                {isAskingAutoPost && (
+                  <button
+                    type="button"
+                    disabled={schedulerBusy}
+                    onClick={() => answerAutoPost(() => void turnAutoPostOn(dueCount))}
+                    className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
+                  >
+                    Enable and publish
+                  </button>
+                )}
+                {/* Stays in its place while the question is open, so clicking twice publishes nothing. */}
+                <button
+                  type="button"
+                  id={AUTO_POST_BUTTON_ID}
+                  disabled={schedulerBusy}
+                  onClick={() => {
+                    if (isAskingAutoPost) answerAutoPost(keepAutoPostPaused);
+                    else handleAutoPostButton();
+                  }}
+                  className={`inline-flex min-w-36 items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold disabled:opacity-60 ${
+                    isAskingAutoPost
+                      ? "border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                      : "border-amber-500 bg-amber-500 text-slate-950 hover:bg-amber-400"
+                  }`}
+                >
+                  {isAskingAutoPost ? (
+                    "Keep paused"
+                  ) : (
+                    <>
+                      <Play className="h-3.5 w-3.5" />
+                      Enable Auto-Post
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           )}
 
@@ -1082,6 +1251,7 @@ export function App() {
 
       <JobInspectorDrawer
         job={selectedJob}
+        data={data}
         platformDef={activePlatformDef}
         siblingJobs={selectedSiblingJobs}
         platforms={data?.platforms}

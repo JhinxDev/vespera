@@ -23,21 +23,27 @@ export function jobUrgencyRank(status: JobStatus): number {
       return 0;
     case "failed":
       return 1;
-    case "running":
+    case "held":
       return 2;
-    case "queued":
+    case "running":
       return 3;
-    case "scheduled":
+    case "queued":
       return 4;
-    case "draft":
+    case "scheduled":
       return 5;
-    case "published":
+    case "draft":
       return 6;
-    case "cancelled":
+    case "published":
       return 7;
-    default:
+    case "cancelled":
       return 8;
+    default:
+      return 9;
   }
+}
+
+export function jobStatusLabel(status: JobStatus): string {
+  return status === "held" ? "on hold" : status.replace(/_/g, " ");
 }
 
 export function statusDotClass(status: JobStatus): string {
@@ -46,6 +52,8 @@ export function statusDotClass(status: JobStatus): string {
       return "bg-emerald-400";
     case "scheduled":
       return "bg-sky-400";
+    case "held":
+      return "bg-[var(--status-violet)]";
     case "queued":
       return "bg-amber-400";
     case "running":
@@ -78,7 +86,10 @@ export interface VideoGroup {
   status: JobStatus;
   hasAttention: boolean;
   hasFailed: boolean;
+  hasHeld: boolean;
   hasQueued: boolean;
+  /** When the next post of this video goes out. Leaves out posts on hold and published ones. */
+  nextPublishAt?: string;
   hasPublished: boolean;
   hasDraft: boolean;
   hasCancelled: boolean;
@@ -126,9 +137,12 @@ export function groupJobsByVideo(jobs: PublishJob[], nowMs = Date.now()): VideoG
     );
     const hasAttention = issueJobs.length > 0;
     const hasFailed = activeJobs.some(j => j.status === "failed");
-    const hasQueued = activeJobs.some(
+    const hasHeld = activeJobs.some(j => j.status === "held");
+    const waitingJobs = activeJobs.filter(
       j => j.status === "queued" || j.status === "scheduled" || j.status === "running",
     );
+    const hasQueued = waitingJobs.length > 0;
+    const nextPublishAt = waitingJobs.map(j => j.publishAt).filter(Boolean).sort()[0];
     const hasPublished = activeJobs.some(j => j.status === "published");
     const hasDraft = activeJobs.some(j => j.status === "draft");
     const hasCancelled = sortedJobs.some(j => j.status === "cancelled");
@@ -165,7 +179,9 @@ export function groupJobsByVideo(jobs: PublishJob[], nowMs = Date.now()): VideoG
       status,
       hasAttention,
       hasFailed,
+      hasHeld,
       hasQueued,
+      nextPublishAt,
       hasPublished,
       hasDraft,
       hasCancelled,

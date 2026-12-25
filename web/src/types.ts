@@ -1,6 +1,7 @@
 export type JobStatus =
   | "draft"
   | "queued"
+  | "held"
   | "running"
   | "scheduled"
   | "published"
@@ -66,6 +67,14 @@ export interface AutomationSettings {
   commentsAutoSyncEnabled: boolean;
   commentsAutoSyncMinutes: number;
   commentsAutoSyncLastAt?: string;
+  holdAfterOfflineMinutes: number;
+}
+
+/** The last time Vespera was off for longer than the limit. */
+export interface OfflineBreak {
+  /** Missing when the database does not say when Vespera last ran. */
+  startedAt?: string;
+  endedAt: string;
 }
 
 export interface ChannelConnection {
@@ -122,6 +131,7 @@ export interface PublishJob {
   remoteUrl?: string;
   lastError?: string;
   nextRetryAt?: string;
+  heldAt?: string;
   evidencePaths: string[];
   attemptsCount: number;
   payload: {
@@ -604,8 +614,10 @@ export interface SchedulerStatus {
   lastTickAt?: string;
   lastRunCount: number;
   lastError?: string;
-  dueCount?: number;
+  /** Posts that go out as soon as Auto-Post is on. */
+  dueCount: number;
   overdueCount?: number;
+  lastBreak?: OfflineBreak;
 }
 
 export interface LiveBrowserSession {

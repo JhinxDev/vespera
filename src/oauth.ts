@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { VesperaStore } from "./db.js";
 import type { ChannelConfig, ExecutionResult, PublishJob, SessionCheckResult } from "./types.js";
+import { VESPERA_VERSION } from "./version.js";
 
 export type SupportedOAuthPlatform = "youtube" | "reddit" | "instagram" | "threads";
 export type MetaOAuthPlatform = "instagram" | "threads";
@@ -10,6 +11,7 @@ export const INSTAGRAM_GRAPH_BASE = `https://graph.instagram.com/${INSTAGRAM_GRA
 export const THREADS_GRAPH_BASE = "https://graph.threads.net/v1.0";
 
 const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
+const USER_AGENT = `Vespera/${VESPERA_VERSION}`;
 
 interface PendingState {
   channelId: string;
@@ -196,7 +198,7 @@ async function fetchRedditAccountLabel(accessToken: string, fetchImpl: typeof fe
   const res = await fetchImpl("https://oauth.reddit.com/api/v1/me", {
     headers: {
       Authorization: `Bearer ${accessToken}`,
-      "User-Agent": "Vespera/1.12",
+      "User-Agent": USER_AGENT,
     },
   });
   if (!res.ok) return undefined;
@@ -294,7 +296,7 @@ export async function handleOAuthCallback(
       headers: {
         Authorization: `Basic ${basic}`,
         "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": "Vespera/1.12",
+        "User-Agent": USER_AGENT,
       },
       body: new URLSearchParams({
         grant_type: "authorization_code",
@@ -633,7 +635,7 @@ export async function verifyOAuthSession(
             headers: {
               Authorization: `Basic ${basic}`,
               "Content-Type": "application/x-www-form-urlencoded",
-              "User-Agent": "Vespera/1.12",
+              "User-Agent": USER_AGENT,
             },
             body: new URLSearchParams({
               grant_type: "refresh_token",
@@ -731,7 +733,7 @@ export async function submitRedditPostViaOAuth(
     headers: {
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/x-www-form-urlencoded",
-      "User-Agent": "Vespera/1.12",
+      "User-Agent": USER_AGENT,
     },
     body: new URLSearchParams({
       api_type: "json",

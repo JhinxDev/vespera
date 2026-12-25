@@ -38,6 +38,7 @@
 - **On-Demand Live Browser (KasmVNC + Real Chrome), Session Sync & Official OAuth2:** Launch an isolated container browser via embedded **KasmVNC** (`Xvnc` + `openbox` + `google-chrome-stable`, idle-off with 15-minute auto-stop and file staging) to resolve 2FA or verification prompts directly in the persistent server profile, push local Edge `storageState` cookies (`npm run sync-sessions`), or configure free official OAuth2 (`youtube`, `reddit`, `instagram`, `threads`).
 - **Full YouTube & Multi-Platform Uploader:** Populates YouTube titles, descriptions, tags, video language, and category in full Chrome on ephemeral Xvfb with native UA alongside support for **TikTok, Instagram, X, Facebook, Reddit, and Threads**, 11 built-in presets (**LinkedIn, Bluesky, Pinterest, Discord, Telegram, Slack, Mastodon, Twitch, Medium, Dev.to, WordPress**), and a UI **Custom Platform Builder**.
 - **Guarded Auto-Post Scheduler:** Paused by default (`Auto-Post: Paused`) until toggled ON in the Queue view (`POST /api/scheduler`), with one-click `Dry-Run Due` validation before live publishing.
+- **Missed Posts Wait for You:** If Vespera was off for longer than 30 minutes (adjustable), posts that came due in the meantime go on hold instead of going out late. You release or cancel them in the web app or over REST, CLI and MCP. This also stops a restored backup from publishing old posts a second time.
 
 ## Quick Start (Docker)
 
@@ -116,18 +117,47 @@ npm run check -- [id] [platform]   # Verify live session status and save screens
 npm run sync-analytics -- [id]     # Collect channel & per-video analytics into SQLite
 npm run worker -- --dry-run        # Validate due jobs without posting
 npm run worker -- --limit 4        # Execute due jobs up to limit
+npm run held                       # List posts on hold (for scripts: npm run --silent held -- --json)
+npm run release-held -- <id>       # Release a post on hold, or --all of them
+npm run cancel-held -- <id>        # Cancel a post on hold, or --all of them
 npm run mcp                        # Start stdio MCP server for AI agents
 ```
+
+In Docker, run a command inside the container, for example `docker compose exec vespera node dist/server/cli.js held`.
 
 ## API & MCP Highlights
 
 - **Scheduler:** `GET /api/scheduler` and `POST /api/scheduler` (`{ enabled, runNow, dryRun }`)
+- **Posts on Hold:** `GET /api/held-posts`, `POST /api/held-posts/release` and `POST /api/held-posts/cancel` (`{ jobIds: ["<id>"] }` or `{ all: true }`)
 - **Direct Media Upload:** `POST /api/media/upload?kind=video|cover&filename=<name>`
 - **Live Browser (KasmVNC, noVNC fallback):** `GET /api/live-browser`, `POST /api/live-browser/start`, `POST /api/live-browser/stop`, and `/live-browser/`
 - **Session State Sync:** `POST /api/channels/:id/session-state` (requires Bearer API token)
 - **OAuth2:** `GET /api/oauth/config`, `GET /api/oauth/:platform/start?channelId=<id>`
 - **Webhooks & API Keys:** Outbound HMAC-SHA256 headers (`X-Vespera-Event`, `X-Vespera-Signature`) and scoped `vsp_live_*` Bearer keys
-- **MCP Server:** Exposes `vespera_*` status, job creation, dry-run/execution, analytics sync, and video intelligence tools over stdio (`npm run mcp`)
+- **MCP Server:** Exposes `vespera_*` status, job creation, dry-run/execution, posts on hold, analytics sync, and video intelligence tools over stdio (`npm run mcp`)
+
+## Posts on Hold & Restored Backups
+
+Vespera saves every minute that it is running. If it finds a gap of more than 30 minutes, it puts every waiting post that came due before the end of the gap on hold. Those posts stay on hold, also after more restarts, until you release or cancel them. The scheduler, **Run Due**, `npm run worker` and the MCP tool `vespera_run_due_jobs` all skip them. After a short restart, posts go out as usual.
+
+You change the limit under **Automations > Watchdog & Sync > Hold Missed Posts** or with `PATCH /api/automation-settings` (`{ "holdAfterOfflineMinutes": 60 }`), from 5 minutes to 7 days.
+
+To put back a backup of the database:
+
+1. Stop Vespera. Move `vespera.sqlite` out of the data folder, and also `vespera.sqlite-wal` and `vespera.sqlite-shm` if they are there. Those two belong to the newer database and must not stay.
+2. Copy `vespera.sqlite` from the backup into the data folder. If the backup has a `vespera.sqlite-wal` next to it, copy that one too, because it holds the latest changes.
+3. Start Vespera 1.13 or newer. Overdue posts go on hold.
+4. Check which of them are public already, then release or cancel them.
+
+What a hold does not cover:
+
+- **Posts planned for later.** If you published, cancelled or moved one after the backup was made, the old plan is back. Check the queue after you restore a backup.
+- **A very recent backup.** If it is younger than the limit, it looks like a short restart and nothing goes on hold.
+- **Vespera 1.12 and older.** These versions hold nothing and publish overdue posts a few seconds after they start. If a backup brings one back, update it before you start it. If you want to go back to one, pause Auto-Post first.
+
+If you release a post while Vespera is off, start it within the limit, or the post goes on hold again. If you run `npm run worker` from a timer without the server, set the limit longer than the time between two runs. You need to start the server once to change it.
+
+The first start after an update from 1.12 or older puts all overdue posts on hold, because those versions did not save when they last ran.
 
 ## Configuration & Data Safety
 

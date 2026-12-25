@@ -1,5 +1,5 @@
-import { CheckCircle2, ChevronDown, ChevronRight, ExternalLink, Monitor, Play, RefreshCw, ShieldAlert, Trash2, Upload, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { CheckCircle2, ChevronDown, ChevronRight, CirclePause, ExternalLink, Monitor, Play, RefreshCw, ShieldAlert, Trash2, Upload, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import {
   api,
   diagnoseJobError,
@@ -8,14 +8,24 @@ import {
   formatRelativeTime,
   statusColorClasses,
 } from "../api";
-import { statusDotClass } from "../jobGroups";
-import type { JobStatus, LiveBrowserSession, PlatformDefinition, PublishAttempt, PublishJob, YouTubeVisibility } from "../types";
+import { jobStatusLabel, statusDotClass } from "../jobGroups";
+import type {
+  BootstrapPayload,
+  JobStatus,
+  LiveBrowserSession,
+  PlatformDefinition,
+  PublishAttempt,
+  PublishJob,
+  YouTubeVisibility,
+} from "../types";
+import { HeldPostsActions } from "./HeldPostsNotice";
 import { PlatformIcon } from "./PlatformIcon";
 import { PlatformBadge } from "./PlatformPill";
 import type { NotifyFn } from "./ToastStack";
 
 interface Props {
   job: PublishJob | null;
+  data: BootstrapPayload | null;
   platformDef?: PlatformDefinition;
   siblingJobs?: PublishJob[];
   platforms?: PlatformDefinition[];
@@ -43,6 +53,7 @@ function isSafeEvidenceName(name?: string): name is string {
 
 export function JobInspectorDrawer({
   job,
+  data,
   platformDef,
   siblingJobs,
   platforms,
@@ -66,6 +77,7 @@ export function JobInspectorDrawer({
   const [publishAt, setPublishAt] = useState("");
   const [publishNowIfPastSlot, setPublishNowIfPastSlot] = useState(true);
   const [aiDisclosure, setAiDisclosure] = useState(true);
+  const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [lightboxShot, setLightboxShot] = useState<string | null>(null);
@@ -73,6 +85,7 @@ export function JobInspectorDrawer({
   const [replaceFile, setReplaceFile] = useState<File | null>(null);
   const [replaceDeleteOld, setReplaceDeleteOld] = useState(true);
   const [confirmRemoteDelete, setConfirmRemoteDelete] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!job) return;
@@ -95,7 +108,7 @@ export function JobInspectorDrawer({
     setPublishAt(job.publishAt);
     setPublishNowIfPastSlot(job.publishNowIfPastSlot);
     setAiDisclosure(job.payload.aiDisclosure ?? true);
-    setFeedback(null);
+    setHasUnsavedEdits(false);
     setReplaceFile(null);
     setReplaceDeleteOld(true);
     setConfirmRemoteDelete(false);
@@ -104,7 +117,12 @@ export function JobInspectorDrawer({
       .get<{ ok: boolean; attempts: PublishAttempt[] }>(`/api/jobs/${job.id}`)
       .then(res => setAttempts(res.attempts ?? []))
       .catch(() => setAttempts([]));
-  }, [job]);
+    // Every refresh of the page brings a new copy. Only a post that really changed may replace what
+    // someone is typing.
+  }, [job?.id, job?.updatedAt]);
+
+  // Saving or running a post changes it, so what came of that stays until another post is opened.
+  useEffect(() => setFeedback(null), [job?.id]);
 
   useEffect(() => {
     if (!job) return;
@@ -138,11 +156,13 @@ export function JobInspectorDrawer({
             : { caption: copy };
       await api.patch(`/api/jobs/${job.id}`, {
         title,
-        status,
         targetDate,
         publishAt,
         publishNowIfPastSlot,
-        ...(status === "queued" ? { lastError: null, nextRetryAt: null } : {}),
+        // Only a status that someone picked. The one that was there before could put a post back in the
+        // queue that has gone out in the meantime.
+        ...(status !== job.status && { status, expectedStatus: job.status }),
+        ...(status !== job.status && status === "queued" && { lastError: null, nextRetryAt: null }),
         payload: {
           title,
           ...copyPatch,
@@ -163,6 +183,7 @@ export function JobInspectorDrawer({
       setFeedback({ ok: true, text: "Saved changes to job." });
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      await onUpdated();
     } finally {
       setBusy(null);
     }
@@ -200,7 +221,7 @@ export function JobInspectorDrawer({
         ok: boolean;
         result: { status: string; message: string };
         attempts?: PublishAttempt[];
-      }>(`/api/jobs/${job.id}/run`, { dryRun });
+      }>(`/api/jobs/${job.id}/run`, { dryRun, expectedStatus: job.status });
       if (res.attempts) setAttempts(res.attempts);
       await onUpdated();
       setFeedback({
@@ -209,6 +230,7 @@ export function JobInspectorDrawer({
       });
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      await onUpdated();
     } finally {
       setBusy(null);
     }
@@ -222,12 +244,13 @@ export function JobInspectorDrawer({
     setBusy("skip");
     setFeedback(null);
     try {
-      await api.patch(`/api/jobs/${jobId}`, { status: "cancelled" });
+      await api.patch(`/api/jobs/${jobId}`, { status: "cancelled", expectedStatus: job.status });
       await onUpdated();
       setFeedback({ ok: true, text: `Skipped ${label} slot for '${jobTitle}'.` });
       onNotify?.("info", `Skipped ${label} slot for '${jobTitle}'.`);
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      await onUpdated();
     } finally {
       setBusy(null);
     }
@@ -318,10 +341,12 @@ export function JobInspectorDrawer({
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-[2px]" onClick={onClose}>
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-label={`Inspect ${job.title}`}
         onClick={e => e.stopPropagation()}
-        className="flex h-full w-full max-w-[460px] flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl"
+        className="flex h-full w-full max-w-[460px] flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl outline-none"
       >
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-4">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -330,7 +355,7 @@ export function JobInspectorDrawer({
               <div className="flex items-center gap-2">
                 <span className="truncate text-sm font-semibold">{job.handle}</span>
                 <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusColorClasses(job.status)}`}>
-                  {job.status.replace(/_/g, " ")}
+                  {jobStatusLabel(job.status)}
                 </span>
                 {job.platform === "youtube" && job.payload.visibility && job.payload.visibility !== "public" && (
                   <span className="rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
@@ -366,7 +391,7 @@ export function JobInspectorDrawer({
                   key={sib.id}
                   type="button"
                   onClick={() => onSwitchJob(sib)}
-                  title={`${pDef?.name ?? sib.platform} (${sib.handle}) · ${sib.status.replace(/_/g, " ")}`}
+                  title={`${pDef?.name ?? sib.platform} (${sib.handle}) · ${jobStatusLabel(sib.status)}`}
                   className={`vsp-transition inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium ${
                     isCurrent
                       ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--text-primary)] font-semibold"
@@ -414,6 +439,27 @@ export function JobInspectorDrawer({
             </a>
           )}
 
+          {job.status === "held" && data && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-[var(--status-violet)]/40 bg-[var(--status-violet)]/8 p-3.5 text-[13px]">
+              <CirclePause className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-violet)]" aria-hidden="true" />
+              <HeldPostsActions
+                key={job.id}
+                jobs={[job]}
+                data={data}
+                releaseNote={hasUnsavedEdits ? "Save your changes below first, or they are lost." : undefined}
+                onNotify={(tone, text) => onNotify?.(tone, text)}
+                onRefresh={onUpdated}
+                onFocusLost={() => dialogRef.current?.focus()}
+              >
+                <p className="leading-relaxed text-[var(--text-secondary)]">
+                  <strong className="font-semibold text-[var(--text-primary)]">This post is on hold.</strong> It was
+                  overdue when Vespera came back, so it did not go out by itself. Check that it is not public yet, then
+                  release or cancel it.
+                </p>
+              </HeldPostsActions>
+            </div>
+          )}
+
           {job.nextRetryAt && job.status === "queued" && Date.parse(job.nextRetryAt) > Date.now() && (
             <div className="flex items-center justify-between gap-2 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-3 py-2 text-xs text-indigo-200">
               <span>
@@ -456,7 +502,7 @@ export function JobInspectorDrawer({
                     {diagnosis?.detail && (
                       <p className="text-xs leading-relaxed text-rose-200/90">{diagnosis.detail}</p>
                     )}
-                    {diagnosis && diagnosis.nextSteps.length > 0 && (
+                    {diagnosis && diagnosis.nextSteps.length > 0 && job.status !== "held" && (
                       <ol className="list-decimal space-y-1 pl-4 text-xs text-rose-100/90">
                         {diagnosis.nextSteps.map((step, idx) => (
                           <li key={idx}>{step}</li>
@@ -486,40 +532,42 @@ export function JobInspectorDrawer({
                   </div>
                 )}
 
-                <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                  {(diagnosis?.suggestRetry ?? true) && (
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() => void handleRun(false)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 ${busy === "run" ? "animate-spin" : ""}`} />
-                      {busy === "run" ? `Retrying ${pLabel}...` : `Retry ${pLabel} Now`}
-                    </button>
-                  )}
-                  {onOpenLiveBrowser && (job.status === "failed" || job.status === "needs_human_action" || job.status === "needs_login") && (
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() => void handleOpenLiveBrowser()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
-                    >
-                      <Monitor className="h-3.5 w-3.5" />
-                      {busy === "liveBrowser" ? "Starting Live Browser..." : `Open ${pLabel} in Live Browser`}
-                    </button>
-                  )}
-                  {job.status !== "cancelled" && (
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() => void handleSkipSlot()}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/35 bg-black/25 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-60"
-                    >
-                      {busy === "skip" ? "Skipping..." : `Skip ${pLabel} Slot`}
-                    </button>
-                  )}
-                </div>
+                {job.status !== "held" && (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {(diagnosis?.suggestRetry ?? true) && (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() => void handleRun(false)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${busy === "run" ? "animate-spin" : ""}`} />
+                        {busy === "run" ? `Retrying ${pLabel}...` : `Retry ${pLabel} Now`}
+                      </button>
+                    )}
+                    {onOpenLiveBrowser && (job.status === "failed" || job.status === "needs_human_action" || job.status === "needs_login") && (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() => void handleOpenLiveBrowser()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
+                      >
+                        <Monitor className="h-3.5 w-3.5" />
+                        {busy === "liveBrowser" ? "Starting Live Browser..." : `Open ${pLabel} in Live Browser`}
+                      </button>
+                    )}
+                    {job.status !== "cancelled" && (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() => void handleSkipSlot()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/35 bg-black/25 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-60"
+                      >
+                        {busy === "skip" ? "Skipping..." : `Skip ${pLabel} Slot`}
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 <div className="border-t border-rose-500/20 pt-2">
                   <button
@@ -553,7 +601,13 @@ export function JobInspectorDrawer({
             </div>
           )}
 
-          <div className="space-y-3">
+          <div
+            className="space-y-3"
+            onChange={() => {
+              setHasUnsavedEdits(true);
+              setFeedback(current => (current?.ok ? null : current));
+            }}
+          >
             <div>
               <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">Title / Hook</label>
               <input
@@ -583,9 +637,10 @@ export function JobInspectorDrawer({
                   onChange={e => setStatus(e.target.value as JobStatus)}
                   className="vsp-input w-full rounded-lg px-2.5 py-2 text-xs"
                 >
-                  {JOB_STATUS_OPTIONS.map(opt => (
+                  {/* Only a release puts a held post back in the queue. */}
+                  {JOB_STATUS_OPTIONS.map(opt => (job.status === "held" && opt === "queued" ? "held" : opt)).map(opt => (
                     <option key={opt} value={opt}>
-                      {opt.replace(/_/g, " ")}
+                      {jobStatusLabel(opt)}
                     </option>
                   ))}
                 </select>
@@ -880,15 +935,18 @@ export function JobInspectorDrawer({
               <Trash2 className="h-3.5 w-3.5" />
             </button>
           </div>
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() => handleRun(false)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
-          >
-            <Play className="h-3.5 w-3.5" />
-            {busy === "run" ? "Running..." : "Publish / Schedule"}
-          </button>
+          {/* A post that is out would go out a second time. Whoever wants that sets it back to queued first. */}
+          {job.status !== "held" && job.status !== "scheduled" && job.status !== "published" && (
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => handleRun(false)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5" />
+              {busy === "run" ? "Running..." : "Publish / Schedule"}
+            </button>
+          )}
         </div>
       </div>
 

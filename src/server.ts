@@ -12,7 +12,7 @@ import {
 import { normalizeYouTubeBenchmarkHandle, syncChannelBenchmark } from "./analytics/benchmarks.js";
 import { collectChannelAnalytics } from "./analytics/collector.js";
 import { buildVideoIntelligence } from "./analytics/intelligence.js";
-import { dispatchWebhookEvent, sendTestWebhook, syncRssFeed } from "./automations/engine.js";
+import { announceHeldPosts, dispatchWebhookEvent, sendTestWebhook, syncRssFeed } from "./automations/engine.js";
 import { generateCommentReplySuggestions } from "./comments/ai-replies.js";
 import {
   reactToChannelComment,
@@ -21,6 +21,13 @@ import {
 } from "./comments/collector.js";
 import type { RuntimeConfig } from "./config.js";
 import type { VesperaStore } from "./db.js";
+import {
+  changeHeldPosts,
+  getHeldPosts,
+  HELD_POST_MESSAGE,
+  type HeldPostsAction,
+  NO_HOLD_BY_HAND_MESSAGE,
+} from "./held-posts.js";
 import {
   buildOAuthStartUrl,
   getOAuthProviderStatus,
@@ -43,7 +50,9 @@ import type {
   LearningCategory,
   LearningConfidence,
   LearningStatus,
+  OfflineBreak,
   PublishingManifest,
+  PublishJob,
   SessionCheckResult,
   YouTubeVisibility,
 } from "./types.js";
@@ -66,6 +75,11 @@ const MIME_MAP: Record<string, string> = {
   ".webm": "video/webm",
   ".mov": "video/quicktime",
 };
+
+/** What the web app shows can be 30 seconds old, so it also sends the status that it shows. */
+function isOutdated(job: PublishJob, body: { expectedStatus?: unknown }): boolean {
+  return body.expectedStatus !== undefined && body.expectedStatus !== job.status;
+}
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, {
@@ -93,7 +107,7 @@ async function readBodyJson<T = Record<string, unknown>>(req: IncomingMessage): 
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return {} as T;
   try {
-    return JSON.parse(raw) as T;
+    return (JSON.parse(raw) ?? {}) as T;
   } catch {
     const err = new Error("Invalid JSON request body.") as Error & { statusCode?: number };
     err.statusCode = 400;
@@ -152,6 +166,8 @@ export interface SchedulerStatus {
   lastError?: string;
   dueCount: number;
   overdueCount: number;
+  heldCount: number;
+  lastBreak?: OfflineBreak;
 }
 
 export interface SchedulerManager {
@@ -190,7 +206,20 @@ export function createSchedulerManager(
     lastError,
     dueCount: store.countDueQueuedJobs(),
     overdueCount: store.countOverdueQueuedJobs(),
+    heldCount: store.countHeldJobs(),
+    lastBreak: store.getLastBreak(),
   });
+
+  // Not part of tick(): that one does nothing while Auto-Post is paused or an upload is running, and
+  // Vespera is not off during that time.
+  function checkIn(): void {
+    try {
+      store.checkIn();
+    } catch (err) {
+      console.error(`[scheduler] check-in error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    void announceHeldPosts(store);
+  }
 
   async function tick(opts: { forceRun?: boolean; dryRun?: boolean } = {}): Promise<{ ran: number; results: unknown[] }> {
     if (running) return { ran: 0, results: [] };
@@ -252,7 +281,9 @@ export function createSchedulerManager(
       intervalSeconds = Math.max(10, Math.round(intervalMs / 1000));
       if (timer) clearInterval(timer);
       if (startupTimer) clearTimeout(startupTimer);
+      checkIn();
       timer = setInterval(() => {
+        checkIn();
         void tick();
       }, intervalMs);
       timer.unref?.();
@@ -1209,6 +1240,10 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 400, { ok: false, error: "channelId and platform(s) are required." });
           return;
         }
+        if (String(body.status) === "held") {
+          sendJson(res, 400, { ok: false, error: NO_HOLD_BY_HAND_MESSAGE });
+          return;
+        }
 
         const rawVisibility = body.visibility !== undefined ? String(body.visibility).trim().toLowerCase() : undefined;
         if (rawVisibility !== undefined && rawVisibility !== "public" && rawVisibility !== "unlisted" && rawVisibility !== "private") {
@@ -1293,6 +1328,11 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         let affected = 0;
 
         if (action === "retry") {
+          // Without either, this would publish everything that was ever cancelled.
+          if (jobIds.length === 0 && !body.filterStatus) {
+            sendJson(res, 400, { ok: false, error: "Say which posts to retry: jobIds or a filterStatus." });
+            return;
+          }
           affected = store.bulkRetryJobs(jobIds.length > 0 ? jobIds : undefined, {
             channelId: body.channelId,
             status: body.filterStatus,
@@ -1311,7 +1351,23 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 400, { ok: false, error: "Unsupported bulk action." });
           return;
         }
-        sendJson(res, 200, { ok: true, action, affected });
+        // Neither a retry nor a new time takes a post off hold, so say how many stay there.
+        const onHold = jobIds.filter(id => store.getJob(id)?.status === "held").length;
+        sendJson(res, 200, { ok: true, action, affected, onHold });
+        return;
+      }
+
+      // ---------------- Held posts ----------------
+
+      if (pathname === "/api/held-posts" && method === "GET") {
+        sendJson(res, 200, { ok: true, ...getHeldPosts(store) });
+        return;
+      }
+
+      const heldActionMatch = /^\/api\/held-posts\/(release|cancel)$/.exec(pathname);
+      if (heldActionMatch && method === "POST") {
+        const body = await readBodyJson<{ jobIds?: string[]; all?: boolean }>(req);
+        sendJson(res, 200, { ok: true, ...changeHeldPosts(store, heldActionMatch[1] as HeldPostsAction, body) });
         return;
       }
 
@@ -1328,9 +1384,34 @@ export function createVesperaServer(deps: ServerDependencies): Server {
 
       if (jobMatch && method === "PATCH") {
         const body = await readBodyJson<Record<string, unknown>>(req);
-        const updated = store.updateJob(jobMatch[1], {
+        const current = store.getJob(jobMatch[1]);
+        if (!current) {
+          sendJson(res, 404, { ok: false, error: "Job not found" });
+          return;
+        }
+        const isHeld = current.status === "held";
+        const nextStatus = body.status !== undefined ? (String(body.status) as JobStatus) : undefined;
+        if (isHeld && (nextStatus === "queued" || nextStatus === "running")) {
+          sendJson(res, 409, { ok: false, error: HELD_POST_MESSAGE });
+          return;
+        }
+        if (!isHeld && nextStatus === "held") {
+          sendJson(res, 400, { ok: false, error: NO_HOLD_BY_HAND_MESSAGE });
+          return;
+        }
+        // Stopping a post counts even from an old page, as long as the post is not out yet.
+        const isOut = current.status === "published" || current.status === "scheduled";
+        const isStop = !isOut && (nextStatus === "cancelled" || nextStatus === "draft");
+        if (nextStatus !== undefined && !isStop && isOutdated(current, body)) {
+          sendJson(res, 409, { ok: false, error: `Not saved: this post is '${current.status}' now.` });
+          return;
+        }
+        const backInQueue = nextStatus === "queued" && current.status !== "queued";
+        const newTime = body.publishAt !== undefined && String(body.publishAt) !== current.publishAt;
+        const updated = store.updateJob(current.id, {
+          confirmedAt: !isHeld && (backInQueue || newTime) ? new Date().toISOString() : undefined,
           title: body.title !== undefined ? String(body.title) : undefined,
-          status: body.status !== undefined ? (String(body.status) as JobStatus) : undefined,
+          status: nextStatus,
           targetDate: body.targetDate !== undefined ? String(body.targetDate) : undefined,
           publishAt: body.publishAt !== undefined ? String(body.publishAt) : undefined,
           publishNowIfPastSlot: body.publishNowIfPastSlot !== undefined ? Boolean(body.publishNowIfPastSlot) : undefined,
@@ -1358,9 +1439,19 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 404, { ok: false, error: "Job not found" });
           return;
         }
+        const body = await readBodyJson<{ dryRun?: boolean; headless?: boolean; expectedStatus?: unknown }>(req);
+        if (job.status === "held" && !body.dryRun) {
+          sendJson(res, 409, { ok: false, error: HELD_POST_MESSAGE });
+          return;
+        }
+        if (!body.dryRun && isOutdated(job, body)) {
+          sendJson(res, 409, { ok: false, error: `Not started: this post is '${job.status}' now.` });
+          return;
+        }
         assertNoLiveBrowserCollision(job.channelId);
-        const body = await readBodyJson<{ dryRun?: boolean; headless?: boolean }>(req);
-        const result = await worker.runSingleJob(job, {
+        // Someone asks for this post right now, so an automatic retry of it must not end up on hold.
+        const requested = body.dryRun ? job : { ...job, confirmedAt: new Date().toISOString() };
+        const result = await worker.runSingleJob(requested, {
           dryRun: Boolean(body.dryRun),
           headless: body.headless,
         });

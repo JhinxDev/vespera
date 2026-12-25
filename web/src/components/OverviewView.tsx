@@ -22,6 +22,7 @@ import {
 } from "../api";
 import {
   groupJobsByVideo,
+  jobStatusLabel,
   jobUrgencyRank,
   statusDotClass,
 } from "../jobGroups";
@@ -218,6 +219,7 @@ export function OverviewView({
       });
       let liveEps = 0;
       let queuedEps = 0;
+      let heldEps = 0;
       let attentionEps = 0;
       for (const ep of episodes) {
         const hasIssue = ep.jobs.some(
@@ -225,6 +227,7 @@ export function OverviewView({
         );
         const allLive = ep.jobs.every(j => j.status === "published");
         if (hasIssue) attentionEps += 1;
+        else if (ep.jobs.some(j => j.status === "held")) heldEps += 1;
         else if (allLive) liveEps += 1;
         else queuedEps += 1;
       }
@@ -237,6 +240,7 @@ export function OverviewView({
         totalSlots: dayJobs.length,
         liveEps,
         queuedEps,
+        heldEps,
         attentionEps,
         episodes,
       };
@@ -325,9 +329,12 @@ export function OverviewView({
     [data.channels, activeChannelId, runwayByChannel],
   );
 
-  // Group Upcoming Releases cleanly into unique non-cancelled upcoming/actionable episodes
+  // Group Upcoming Releases cleanly into unique non-cancelled upcoming/actionable episodes.
+  // Posts on hold have no release ahead of them until someone releases them.
   const upcomingEpisodes = useMemo(() => {
-    const ordered = [...scopedJobs].sort((a, b) => a.publishAt.localeCompare(b.publishAt));
+    const ordered = scopedJobs
+      .filter(j => j.status !== "held")
+      .sort((a, b) => a.publishAt.localeCompare(b.publishAt));
     const groups = new Map<string, EpisodeSummary>();
     for (const j of ordered) {
       const key = `${j.channelId}:${j.targetDate}:${j.episode || j.videoId || j.title}`;
@@ -952,6 +959,7 @@ export function OverviewView({
                   const totalH = day.totalEps > 0 ? Math.max(22, Math.round((day.totalEps / maxScheduleBar) * 100)) : 8;
                   const livePct = day.totalEps > 0 ? (day.liveEps / day.totalEps) * 100 : 0;
                   const queuedPct = day.totalEps > 0 ? (day.queuedEps / day.totalEps) * 100 : 0;
+                  const heldPct = day.totalEps > 0 ? (day.heldEps / day.totalEps) * 100 : 0;
                   const attPct = day.totalEps > 0 ? (day.attentionEps / day.totalEps) * 100 : 0;
 
                   return (
@@ -976,6 +984,7 @@ export function OverviewView({
                         >
                           {day.liveEps > 0 && <div className="w-full bg-emerald-500" style={{ height: `${livePct}%` }} />}
                           {day.queuedEps > 0 && <div className="w-full bg-blue-500" style={{ height: `${queuedPct}%` }} />}
+                          {day.heldEps > 0 && <div className="w-full bg-[var(--status-violet)]" style={{ height: `${heldPct}%` }} />}
                           {day.attentionEps > 0 && <div className="w-full bg-rose-500" style={{ height: `${attPct}%` }} />}
                         </div>
                       </div>
@@ -1006,6 +1015,12 @@ export function OverviewView({
                       <span className="text-emerald-400">{activeDay.liveEps} live</span>
                       <span>·</span>
                       <span className="text-sky-400">{activeDay.queuedEps} queued</span>
+                      {activeDay.heldEps > 0 && (
+                        <>
+                          <span>·</span>
+                          <span className="text-[var(--status-violet)]">{activeDay.heldEps} on hold</span>
+                        </>
+                      )}
                       {activeDay.attentionEps > 0 && (
                         <>
                           <span>·</span>
@@ -1356,7 +1371,7 @@ export function OverviewView({
                             key={j.id}
                             type="button"
                             onClick={() => onSelectJob(j)}
-                            title={`${pDef?.name ?? j.platform}: ${j.status.replace(/_/g, " ")}${j.lastError ? ` · ${formatFriendlyError(j.lastError)}` : ""}`}
+                            title={`${pDef?.name ?? j.platform}: ${jobStatusLabel(j.status)}${j.lastError ? ` · ${formatFriendlyError(j.lastError)}` : ""}`}
                             className="relative rounded-md p-0.5 hover:bg-[var(--bg-surface)]"
                           >
                             <PlatformIcon platformId={j.platform} platform={pDef} size="sm" />
@@ -1394,7 +1409,7 @@ export function OverviewView({
                       className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold uppercase ${statusColorClasses(badgeStatus)}`}
                     >
                       {badgePrefix}
-                      {badgeStatus.replace(/_/g, " ")}
+                      {jobStatusLabel(badgeStatus)}
                     </button>
                   </div>
                 </div>

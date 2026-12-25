@@ -14,11 +14,22 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
+/** Buttons stay off while the page waits for the server, so the wait has to end at some point. */
+const ANSWER_LIMIT_MS = 30_000;
+
 export const api = {
   get: <T>(url: string) => requestJson<T>(url, { method: "GET" }),
-  getFresh: <T>(url: string) => {
+  getFresh: async <T>(url: string): Promise<T> => {
     const sep = url.includes("?") ? "&" : "?";
-    return requestJson<T>(`${url}${sep}_ts=${Date.now()}`, { method: "GET" });
+    const signal = AbortSignal.timeout(ANSWER_LIMIT_MS);
+    try {
+      const data = await requestJson<T>(`${url}${sep}_ts=${Date.now()}`, { method: "GET", signal });
+      // An answer that breaks off halfway arrives here as an empty one.
+      if (!signal.aborted) return data;
+    } catch (err) {
+      if (!signal.aborted) throw err;
+    }
+    throw new Error("Vespera did not answer in time. Please try again.");
   },
   post: <T>(url: string, body?: unknown) =>
     requestJson<T>(url, { method: "POST", body: body !== undefined ? JSON.stringify(body) : "{}" }),
@@ -69,6 +80,8 @@ export function statusColorClasses(status: string): string {
       return "bg-emerald-500/12 text-emerald-400 border-emerald-500/30";
     case "scheduled":
       return "bg-sky-500/12 text-sky-400 border-sky-500/30";
+    case "held":
+      return "bg-[var(--status-violet)]/12 text-[var(--status-violet)] border-[var(--status-violet)]/30";
     case "queued":
     case "draft":
     case "unconnected":

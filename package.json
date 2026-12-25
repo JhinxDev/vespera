@@ -1,6 +1,6 @@
 {
   "name": "vespera",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "description": "Self-hosted, zero-subscription social media scheduler, direct video uploader, OAuth2 & browser session workbench, and AI/MCP creator studio.",
   "license": "MIT",
   "author": "JhinxDev",
@@ -46,6 +46,9 @@
     "check": "node --import tsx src/cli.ts check",
     "sync-analytics": "node --import tsx src/cli.ts sync-analytics",
     "worker": "node --import tsx src/cli.ts worker",
+    "held": "node --import tsx src/cli.ts held",
+    "release-held": "node --import tsx src/cli.ts release-held",
+    "cancel-held": "node --import tsx src/cli.ts cancel-held",
     "sync-sessions": "node scripts/sync-sessions.mjs",
     "import-manifest": "node --import tsx src/cli.ts import-manifest",
     "mcp": "node dist/server/cli.js mcp"

@@ -1,6 +1,6 @@
 # Vespera Design System (`DESIGN.md`)
 
-Updated: 2026-12-16
+Updated: 2026-12-25
 
 ## 1. Visual Direction & Brand Identity
 
@@ -43,6 +43,7 @@ Updated: 2026-12-16
 - Scheduled: `#38BDF8`
 - Queued / Draft / Waiting: `#F59E0B`
 - Running: `#3B82F6`
+- On Hold: `#A78BFA` dark, `#7C3AED` light (`--status-violet`)
 - Needs Login / Action / Failed: `#F43F5E`
 
 ## 3. Typography & Numeric Discipline
@@ -59,6 +60,12 @@ Updated: 2026-12-16
   - `CHANNELS`: Channels & Connect
   - `SYSTEM`: Automations, API & MCP
   - Slim top bar with `⌘K` / `Ctrl+K` grouped-video Command Search Modal, workspace scope switcher, theme switch, Notification Center bell popover, and refresh control. Main canvas fills full fluid width (`w-full`) so wide monitors are used cleanly and collapsing the sidebar immediately widens all views.
+- **Posts on Hold Notice (`HeldPostsNotice`, first block above every view):**
+  - Shown only while posts are on hold. Violet hairline border and header tint, one plain sentence on what happened, then the posts grouped by video with one checkbox per platform. Nothing is preselected, and one action bar (`Cancel posts`, `Release posts`) serves the whole list.
+  - Both actions ask first, inline and without a modal, and say what will happen (Auto-Post on, paused, or account paused). A question belongs to the selected posts and goes away when the selection changes. The post drawer uses the same `HeldPostsActions`.
+  - A double click on a question never publishes: `Keep on hold` takes focus and the place of the pressed button. Whenever a notice, a bar or a question comes, goes or says something else, taps do nothing until there was a pause (`usePauseAfterChange`), because a different button can be under the finger by then. The pause is 600 ms for a question and 1.2 seconds when the page below it moves. The keyboard does not wait, because its focus does not depend on the place. `App.tsx` passes it a list of everything that stands above the page, so new notices belong in that list.
+  - Before a release, and before the amber bar turns Auto-Post on, the page asks the server whether the question is still true. If not, it sends nothing, shows what is true now and asks again.
+  - `Hide` folds the notice to one line until another post goes on hold. The bell lists it as well. Posts on hold do not count as upcoming in the overview or as `Next` in the queue.
 - **Queue (`/queue`) & Calendar (`/calendar`) Grouped Video Architecture:**
   - Every queued/published video is grouped once across platforms (10 queued, 45 published instead of 30 / 127 per-platform job duplicates), showing bunched clickable platform icons with live status dots and opening a sibling Platform Switcher inside `JobInspectorDrawer`.
   - Queue eliminates redundant KPI cards, wide dead-space table strips, and file-size noise in favor of a 2-column split panel (`Up Next · Queued` on left, `Published` with views & retention on right in `All`, or a 2-column compact grid on filtered tabs).

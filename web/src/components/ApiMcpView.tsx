@@ -133,6 +133,8 @@ export function ApiMcpView({ data, onNotify, onRefresh }: Props) {
             <div><span className="text-emerald-400">GET</span> /api/bootstrap</div>
             <div><span className="text-emerald-400">GET</span> /api/analytics/intelligence</div>
             <div><span className="text-sky-400">POST</span> /api/jobs (cross-post array)</div>
+            <div><span className="text-emerald-400">GET</span> /api/held-posts (posts on hold after Vespera was off)</div>
+            <div><span className="text-sky-400">POST</span> /api/held-posts/release &amp; /cancel (by jobIds, or all: true)</div>
             <div><span className="text-sky-400">POST</span> /api/jobs/:id/delete-remote (YouTube Delete forever)</div>
             <div><span className="text-sky-400">POST</span> /api/jobs/:id/replace-video (upload-first YouTube replace)</div>
             <div><span className="text-sky-400">POST</span> /api/channels/:id/youtube/delete-video (delete by ID/URL)</div>
