@@ -3,10 +3,14 @@ import { useLayoutEffect, useRef } from "react";
 /** A tap this soon after another one is the second half of a double tap, not an answer. */
 export const DOUBLE_CLICK_MS = 600;
 
+let pauseMs = 0;
 let ignoreUntil = 0;
 
-function ignoreTapsBriefly() {
-  ignoreUntil = performance.now() + DOUBLE_CLICK_MS;
+function ignoreTaps(ms: number) {
+  const until = performance.now() + ms;
+  if (until < ignoreUntil) return;
+  pauseMs = ms;
+  ignoreUntil = until;
 }
 
 /**
@@ -16,12 +20,12 @@ function ignoreTapsBriefly() {
  * focus does not depend on the place. Nothing is ignored after `null`, which is for a page that is
  * still loading.
  */
-export function usePauseAfterChange(shown: string | null) {
+export function usePauseAfterChange(shown: string | null, ms = DOUBLE_CLICK_MS) {
   const previous = useRef(shown);
   useLayoutEffect(() => {
-    if (previous.current !== null && previous.current !== shown) ignoreTapsBriefly();
+    if (previous.current !== null && previous.current !== shown) ignoreTaps(ms);
     previous.current = shown;
-  }, [shown]);
+  }, [shown, ms]);
 }
 
 window.addEventListener(
@@ -32,7 +36,7 @@ window.addEventListener(
     event.preventDefault();
     event.stopPropagation();
     // Whoever keeps tapping has not looked yet.
-    ignoreTapsBriefly();
+    ignoreTaps(pauseMs);
   },
   true,
 );

@@ -275,7 +275,8 @@ export class PublishWorker {
     // an automatic retry or the next sign-in would publish it after all. 'queued' does not count. It can
     // come along when someone saves the post, and another upload right away could publish it twice.
     const isOut = result.status === "published" || result.status === "scheduled";
-    const statusAfter = this.store.getJob(job.id)?.status;
+    const latest = this.store.getJob(job.id);
+    const statusAfter = latest?.status;
     if (!isOut && statusAfter !== "running" && statusAfter !== "queued") {
       if (statusAfter) {
         this.store.recordAttempt({
@@ -302,6 +303,10 @@ export class PublishWorker {
       return result;
     }
 
+    // A post that went out is saved the way it is public now. Any other keeps what someone changed during
+    // the upload, or a retry would publish the old text at the old time.
+    const current = isOut || !latest ? preparedJob : latest;
+
     const shouldAutoRetry =
       result.status === "failed"
       && isTransientRetryableError(result.message)
@@ -313,7 +318,7 @@ export class PublishWorker {
       const attemptNum = job.attemptsCount + 1;
       const retryNote = `${result.message} (Auto-retry ${attemptNum}/${AUTO_RETRY_BACKOFF_MINUTES.length} scheduled in ${delayMin}m)`;
       const retryJob: PublishJob = {
-        ...preparedJob,
+        ...current,
         status: "queued",
         lastError: retryNote,
         nextRetryAt,
@@ -350,7 +355,7 @@ export class PublishWorker {
     }
 
     const nextJob: PublishJob = {
-      ...preparedJob,
+      ...current,
       status: result.status,
       remoteId: result.remoteId ?? job.remoteId,
       remoteUrl: result.remoteUrl ?? job.remoteUrl,

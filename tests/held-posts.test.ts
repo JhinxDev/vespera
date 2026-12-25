@@ -850,6 +850,44 @@ test("a post that is saved during its upload does not go out a second time", asy
   assert.equal(statusOf(store, "breaks off"), "needs_human_action");
 });
 
+test("a post that is moved and corrected during its upload stays that way unless it went out", async t => {
+  useClock(t);
+  const { store, adapter, scheduler } = boot(t, tempDir(t));
+  addChannel(store);
+  const ends: Record<string, ExecutionResult> = {
+    "times out": { status: "failed", message: "Timeout 30000ms exceeded." },
+    "is logged out": { status: "needs_login", message: "Logged out." },
+    "goes out": { status: "published", message: "Recorded." },
+  };
+  for (const title of Object.keys(ends)) addPost(store, title, at(1), { payload: { postText: "old" } });
+  const sent: string[] = [];
+  adapter.respond = job => {
+    sent.push(`${job.title}, ${job.payload.postText}`);
+    if (job.payload.postText === "new") return { status: "published", message: "Recorded." };
+    store.updateJob(job.id, { publishAt: at(60), payload: { postText: "new" } });
+    return ends[job.title];
+  };
+  store.setSetting("auto_scheduler_enabled", "true");
+  scheduler.start();
+  await runFor(t, 30);
+  // Signing in again puts posts back in the queue, but not before their time.
+  store.saveSessionCheck({
+    channelId: "studio",
+    platform: "discord",
+    status: "signed_in",
+    expectedHandle: "studio",
+    checkedAt: at(30),
+  });
+  await runFor(t, 29);
+  assert.deepEqual(sent, ["times out, old", "is logged out, old", "goes out, old"]);
+  await runFor(t, 3);
+  assert.deepEqual(sent.slice(3), ["times out, new", "is logged out, new"]);
+  // This one shows what is public, not what someone would have liked to change.
+  const out = store.listJobs().find(job => job.title === "goes out");
+  assert.equal(out?.payload.postText, "old");
+  assert.equal(out?.publishAt, at(1));
+});
+
 test("whoever cancels a post during its upload hears that it may be public", async t => {
   useClock(t);
   const { store, adapter, worker } = boot(t, tempDir(t));
@@ -1176,6 +1214,38 @@ test("the limit is a setting", async t => {
   assert.equal(store.updateAutomationSettings({ holdAfterOfflineMinutes: 180 }).holdAfterOfflineMinutes, 180);
   scheduler.start();
   assert.deepEqual(heldTitles(store), []);
+});
+
+test("an old page cannot publish or queue a post that went out in the meantime", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: START });
+  const { store, adapter, worker, call } = await serve(t, tempDir(t));
+  addChannel(store);
+  const { id } = addPost(store, "went out", at(0));
+  await worker.runDueJobs();
+
+  const run = await call("POST", `/api/jobs/${id}/run`, { dryRun: false, expectedStatus: "queued" });
+  assert.equal(run.status, 409);
+  assert.match(String(run.body.error), /this post is 'published' now/);
+  assert.equal((await call("PATCH", `/api/jobs/${id}`, { status: "queued", expectedStatus: "failed" })).status, 409);
+  assert.equal(statusOf(store, "went out"), "published");
+  // A dry run publishes nothing, and a correction of the text changes no status.
+  assert.equal((await call("POST", `/api/jobs/${id}/run`, { dryRun: true, expectedStatus: "queued" })).status, 200);
+  assert.equal((await call("PATCH", `/api/jobs/${id}`, { title: "went out", expectedStatus: "queued" })).status, 200);
+  assert.deepEqual(adapter.sent, ["went out"]);
+
+  // A cancellation always counts, unless the post is out by now.
+  const old = { status: "cancelled", expectedStatus: "queued" };
+  assert.equal((await call("PATCH", `/api/jobs/${id}`, old)).status, 409);
+  assert.equal(statusOf(store, "went out"), "published");
+  const started = addPost(store, "started", at(60), { status: "running" });
+  assert.equal((await call("PATCH", `/api/jobs/${started.id}`, old)).status, 200);
+  assert.equal(statusOf(store, "started"), "cancelled");
+
+  // Whoever sees the right status can still do both.
+  const waits = addPost(store, "waits", at(60));
+  assert.equal((await call("PATCH", `/api/jobs/${waits.id}`, { status: "draft", expectedStatus: "queued" })).status, 200);
+  assert.equal((await call("POST", `/api/jobs/${waits.id}/run`, { dryRun: false, expectedStatus: "draft" })).status, 200);
+  assert.deepEqual(adapter.sent, ["went out", "waits"]);
 });
 
 test("REST lists, releases and cancels held posts and blocks the ways around", async t => {

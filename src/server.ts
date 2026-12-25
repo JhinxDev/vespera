@@ -52,6 +52,7 @@ import type {
   LearningStatus,
   OfflineBreak,
   PublishingManifest,
+  PublishJob,
   SessionCheckResult,
   YouTubeVisibility,
 } from "./types.js";
@@ -74,6 +75,11 @@ const MIME_MAP: Record<string, string> = {
   ".webm": "video/webm",
   ".mov": "video/quicktime",
 };
+
+/** What the web app shows can be 30 seconds old, so it also sends the status that it shows. */
+function isOutdated(job: PublishJob, body: { expectedStatus?: unknown }): boolean {
+  return body.expectedStatus !== undefined && body.expectedStatus !== job.status;
+}
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, {
@@ -1393,6 +1399,13 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 400, { ok: false, error: NO_HOLD_BY_HAND_MESSAGE });
           return;
         }
+        // Stopping a post counts even from an old page, as long as the post is not out yet.
+        const isOut = current.status === "published" || current.status === "scheduled";
+        const isStop = !isOut && (nextStatus === "cancelled" || nextStatus === "draft");
+        if (nextStatus !== undefined && !isStop && isOutdated(current, body)) {
+          sendJson(res, 409, { ok: false, error: `Not saved: this post is '${current.status}' now.` });
+          return;
+        }
         const backInQueue = nextStatus === "queued" && current.status !== "queued";
         const newTime = body.publishAt !== undefined && String(body.publishAt) !== current.publishAt;
         const updated = store.updateJob(current.id, {
@@ -1426,9 +1439,13 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 404, { ok: false, error: "Job not found" });
           return;
         }
-        const body = await readBodyJson<{ dryRun?: boolean; headless?: boolean }>(req);
+        const body = await readBodyJson<{ dryRun?: boolean; headless?: boolean; expectedStatus?: unknown }>(req);
         if (job.status === "held" && !body.dryRun) {
           sendJson(res, 409, { ok: false, error: HELD_POST_MESSAGE });
+          return;
+        }
+        if (!body.dryRun && isOutdated(job, body)) {
+          sendJson(res, 409, { ok: false, error: `Not started: this post is '${job.status}' now.` });
           return;
         }
         assertNoLiveBrowserCollision(job.channelId);

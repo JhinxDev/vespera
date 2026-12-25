@@ -59,6 +59,12 @@ interface NavItem {
 
 const AUTO_POST_BUTTON_ID = "auto-post-button";
 
+/**
+ * When a notice goes away, everything below it jumps up at once. This pause is longer than the one for a
+ * double tap, because a second tap can also come a little later, and it could hit "Run Due" then.
+ */
+const PAGE_MOVED_MS = 1_200;
+
 const NAV_ITEMS: NavItem[] = [
   { id: "overview", path: "/", label: "Overview", section: "MAIN MENU", icon: LayoutGrid },
   { id: "calendar", path: "/calendar", label: "Calendar", section: "MAIN MENU", icon: Calendar },
@@ -382,10 +388,12 @@ export function App() {
         heldJobs.map(j => j.id),
         heldNoticeOpen,
         data.scheduler?.enabled,
-        isAskingAutoPost ? dueCount : overdueQueuedCount > 0,
+        overdueQueuedCount > 0,
         attentionGroups.length > 0 || brokenConnections.length > 0,
       ]),
+    PAGE_MOVED_MS,
   );
+  usePauseAfterChange(isAskingAutoPost ? String(dueCount) : "");
 
   const failedOnlyCount = useMemo(
     () => attentionGroups.filter(g => g.hasFailed).length,

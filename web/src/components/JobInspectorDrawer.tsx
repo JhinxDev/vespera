@@ -161,7 +161,7 @@ export function JobInspectorDrawer({
         publishNowIfPastSlot,
         // Only a status that someone picked. The one that was there before could put a post back in the
         // queue that has gone out in the meantime.
-        ...(status !== job.status && { status }),
+        ...(status !== job.status && { status, expectedStatus: job.status }),
         ...(status !== job.status && status === "queued" && { lastError: null, nextRetryAt: null }),
         payload: {
           title,
@@ -183,6 +183,7 @@ export function JobInspectorDrawer({
       setFeedback({ ok: true, text: "Saved changes to job." });
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      await onUpdated();
     } finally {
       setBusy(null);
     }
@@ -220,7 +221,7 @@ export function JobInspectorDrawer({
         ok: boolean;
         result: { status: string; message: string };
         attempts?: PublishAttempt[];
-      }>(`/api/jobs/${job.id}/run`, { dryRun });
+      }>(`/api/jobs/${job.id}/run`, { dryRun, expectedStatus: job.status });
       if (res.attempts) setAttempts(res.attempts);
       await onUpdated();
       setFeedback({
@@ -229,6 +230,7 @@ export function JobInspectorDrawer({
       });
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      await onUpdated();
     } finally {
       setBusy(null);
     }
@@ -242,12 +244,13 @@ export function JobInspectorDrawer({
     setBusy("skip");
     setFeedback(null);
     try {
-      await api.patch(`/api/jobs/${jobId}`, { status: "cancelled" });
+      await api.patch(`/api/jobs/${jobId}`, { status: "cancelled", expectedStatus: job.status });
       await onUpdated();
       setFeedback({ ok: true, text: `Skipped ${label} slot for '${jobTitle}'.` });
       onNotify?.("info", `Skipped ${label} slot for '${jobTitle}'.`);
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      await onUpdated();
     } finally {
       setBusy(null);
     }
@@ -932,7 +935,8 @@ export function JobInspectorDrawer({
               <Trash2 className="h-3.5 w-3.5" />
             </button>
           </div>
-          {job.status !== "held" && (
+          {/* A post that is out would go out a second time. Whoever wants that sets it back to queued first. */}
+          {job.status !== "held" && job.status !== "scheduled" && job.status !== "published" && (
             <button
               type="button"
               disabled={busy !== null}
