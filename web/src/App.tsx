@@ -22,7 +22,7 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { api } from "./api";
 import { AnalyticsView } from "./components/AnalyticsView";
@@ -43,7 +43,7 @@ import { PlatformIcon } from "./components/PlatformIcon";
 import { QueueView, type QueueStatusFilter } from "./components/QueueView";
 import { ToastStack, type ToastItem, type ToastTone } from "./components/ToastStack";
 import { VesperaLogo } from "./components/VesperaLogo";
-import { DOUBLE_CLICK_MS, ignoreTapsBriefly } from "./doubleClick";
+import { DOUBLE_CLICK_MS, usePauseAfterChange } from "./doubleClick";
 import { getSiblingJobs, groupJobsByVideo } from "./jobGroups";
 import type { BootstrapPayload, LiveBrowserSession, PlatformDefinition, PublishJob, SchedulerStatus } from "./types";
 
@@ -343,7 +343,6 @@ export function App() {
   function keepAutoPostPaused() {
     const button = document.activeElement;
     flushSync(() => setAutoPostAskedAt(null));
-    void ignoreTapsBriefly();
     keepFocus(button);
   }
 
@@ -375,22 +374,18 @@ export function App() {
     );
   }, [data]);
 
-  // What stands above the page. When a refresh changes it, another button comes up under the finger or
-  // a question says something new, so taps wait for a pause.
-  const above = data
-    ? JSON.stringify([
+  // Everything that stands above the page and moves it when it comes, goes or changes.
+  usePauseAfterChange(
+    data &&
+      JSON.stringify([
         error,
         heldJobs.map(j => j.id),
+        heldNoticeOpen,
         data.scheduler?.enabled,
         isAskingAutoPost ? dueCount : overdueQueuedCount > 0,
         attentionGroups.length > 0 || brokenConnections.length > 0,
-      ])
-    : null;
-  const shownAboveRef = useRef(above);
-  useLayoutEffect(() => {
-    if (shownAboveRef.current !== null && above !== shownAboveRef.current) void ignoreTapsBriefly();
-    shownAboveRef.current = above;
-  }, [above]);
+      ]),
+  );
 
   const failedOnlyCount = useMemo(
     () => attentionGroups.filter(g => g.hasFailed).length,
@@ -462,7 +457,6 @@ export function App() {
       pushToast("error", err instanceof Error ? err.message : String(err));
     }
     flushSync(() => setSchedulerBusy(false));
-    void ignoreTapsBriefly();
     keepFocus(button);
   }
 

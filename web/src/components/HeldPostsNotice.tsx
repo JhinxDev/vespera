@@ -2,7 +2,7 @@ import { ChevronDown, CirclePause, Film } from "lucide-react";
 import { useId, useMemo, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { api, formatRelativeDateLabel, formatTime12h } from "../api";
-import { DOUBLE_CLICK_MS, ignoreTapsBriefly } from "../doubleClick";
+import { DOUBLE_CLICK_MS, usePauseAfterChange } from "../doubleClick";
 import { groupJobsByVideo } from "../jobGroups";
 import type { BootstrapPayload, OfflineBreak, PublishJob } from "../types";
 import { PlatformIcon } from "./PlatformIcon";
@@ -60,8 +60,6 @@ interface Question {
   action: "release" | "cancel";
   jobIds: string[];
   askedAt: number;
-  /** The question shows what is true now, and there was a pause to read it. */
-  isReady: boolean;
 }
 
 interface HeldPostsActionsProps {
@@ -91,21 +89,18 @@ export function HeldPostsActions({
   const [busy, setBusy] = useState(false);
   const id = useId();
   const releaseHint = describeRelease(jobs, data);
+  usePauseAfterChange(question ? `${question.askedAt} ${releaseHint}` : "");
 
   // An answer counts only for exactly the posts it was asked for.
   if (question && !busy && question.jobIds.join() !== jobs.map(job => job.id).join()) setQuestion(null);
 
-  async function ask(action: Question["action"]) {
-    const asked = { action, jobIds: jobs.map(job => job.id), askedAt: performance.now(), isReady: false };
-    setQuestion(asked);
-    // What a release does depends on Auto-Post, and someone may have switched it elsewhere. So nobody
-    // can say yes before the question shows what is true now.
-    await onRefresh();
-    await ignoreTapsBriefly();
-    setQuestion(current => (current === asked ? { ...asked, isReady: true } : current));
+  function ask(action: Question["action"]) {
+    setQuestion({ action, jobIds: jobs.map(job => job.id), askedAt: performance.now() });
+    // What a release does depends on Auto-Post, and someone may have switched it elsewhere.
+    void onRefresh();
   }
 
-  /** The page may be out of date by now, for example when it was in the background for a while. */
+  /** The page can be out of date, for example when it was in the background for a while. */
   async function isStillTrue({ jobIds }: Question): Promise<boolean> {
     const latest = await api.getFresh<BootstrapPayload>("/api/bootstrap");
     return describeRelease(latest.jobs.filter(job => jobIds.includes(job.id)), latest) === releaseHint;
@@ -116,8 +111,6 @@ export function HeldPostsActions({
       setQuestion(null);
       setBusy(false);
     });
-    // What was below comes up now, and it can hold a button that publishes.
-    void ignoreTapsBriefly();
     if (document.activeElement !== document.body) return;
     const button = document.getElementById(`${id}-${action}`);
     if (button instanceof HTMLButtonElement && !button.disabled) button.focus();
@@ -130,9 +123,10 @@ export function HeldPostsActions({
     let text: string;
     try {
       if (asked.action === "release" && !(await isStillTrue(asked))) {
+        await onRefresh();
+        onNotify("warning", "Something changed in the meantime, so nothing was released. Please check again.");
         setBusy(false);
-        onNotify("warning", "Something changed in the meantime, so please read the question again.");
-        await ask(asked.action);
+        setQuestion({ ...asked, askedAt: performance.now() });
         return;
       }
       const res = await api.post<{ message: string; skippedIds: string[] }>(`/api/held-posts/${asked.action}`, {
@@ -150,8 +144,8 @@ export function HeldPostsActions({
   }
 
   const button =
-    "vsp-transition vsp-press flex-1 rounded-lg px-3 py-2.5 text-[13px] disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 sm:flex-none sm:py-2";
-  const primary = `${button} bg-[var(--accent-primary)] font-semibold text-white not-aria-disabled:enabled:hover:brightness-110`;
+    "vsp-transition vsp-press flex-1 rounded-lg px-3 py-2.5 text-[13px] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none sm:py-2";
+  const primary = `${button} bg-[var(--accent-primary)] font-semibold text-white enabled:hover:brightness-110`;
   const secondary = `${button} border border-[var(--border-strong)] bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)] enabled:hover:bg-[var(--bg-hover)]`;
 
   // The keys stop React from reusing the buttons for something else.
@@ -165,7 +159,7 @@ export function HeldPostsActions({
             type="button"
             id={`${id}-cancel`}
             disabled={jobs.length === 0}
-            onClick={() => void ask("cancel")}
+            onClick={() => ask("cancel")}
             className={secondary}
           >
             Cancel {posts}
@@ -174,7 +168,7 @@ export function HeldPostsActions({
             type="button"
             id={`${id}-release`}
             disabled={jobs.length === 0}
-            onClick={() => void ask("release")}
+            onClick={() => ask("release")}
             className={primary}
           >
             Release {posts}
@@ -189,18 +183,8 @@ export function HeldPostsActions({
   const verb = isRelease ? "Release" : "Cancel";
   const repeating = jobs.filter(job => job.payload.repeatIntervalDays).length;
 
-  // Until it is ready this one is only marked as off. A button that is really off gets no taps, and
-  // ignoreTapsBriefly has to see them.
   const confirmButton = (
-    <button
-      type="button"
-      disabled={busy}
-      aria-disabled={!question.isReady}
-      onClick={() => {
-        if (question.isReady) void apply(question);
-      }}
-      className={primary}
-    >
+    <button type="button" disabled={busy} onClick={() => void apply(question)} className={primary}>
       {busy
         ? isRelease ? "Releasing..." : "Cancelling..."
         : `${verb} ${isOne ? "post" : countPosts(question.jobIds.length)}`}
