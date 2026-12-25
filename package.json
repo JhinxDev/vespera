@@ -51,20 +51,20 @@
     "mcp": "node dist/server/cli.js mcp"
   },
   "dependencies": {
-    "lucide-react": "^1.91.0",
-    "playwright": "^1.50.0",
+    "lucide-react": "^1.94.0",
+    "playwright": "^1.66.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.6",
     "@types/node": "^26.6.12",
-    "@types/react": "^19.1.2",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^6.3.1",
     "tailwindcss": "^4.1.6",
-    "tsx": "^4.19.4",
-    "typescript": "^7.0.2",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
     "vite": "^8.4.4"
   }
 }

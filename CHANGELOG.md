@@ -4,6 +4,8 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+- **Dependency Updates & README Header**: updated `typescript` to `7.1.2`, `playwright` to `1.66.1`, `lucide-react` to `1.94.0`, `@types/react` to `19.3.4`, and `tsx` to `4.23.16`, and brought the README header in line with the public repository standard.
+
 ## 1.12.0 - 2026-12-20
 
 - **Official Instagram & Threads Meta APIs (OAuth2)**: added full `instagram_graph_api` (Instagram API with Instagram Login: `instagram_business_basic`, `instagram_business_content_publish`, `instagram_business_manage_comments`, `instagram_business_manage_insights`) and `threads_api` (`threads_basic`, `threads_content_publish`, `threads_manage_insights`, `threads_manage_replies`, `threads_read_replies`) support with 60-day long-lived token exchange, automatic refresh within 14 days of expiry, Reels 3-step container publishing, Threads 2-step publishing (TEXT/IMAGE/VIDEO), API analytics collection, and API comment sync/replies.
