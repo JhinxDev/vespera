@@ -935,7 +935,7 @@ export class PublishWorker {
     if (!publishSucceeded) {
       // This copy must not go out later by itself, for example after the next sign-in. The old video is
       // still online, and whoever starts the replacement again would publish the new one twice.
-      if (savedNewJob && !isOut(savedNewJob) && savedNewJob.status !== "needs_human_action") {
+      if (savedNewJob && !isOut(savedNewJob) && !mayBePublic(savedNewJob)) {
         this.store.updateJob(newJob.id, { status: "cancelled" });
       }
       const isNewVideoOut = isOut(publishResult) || saysMaybePublic(publishResult.message);

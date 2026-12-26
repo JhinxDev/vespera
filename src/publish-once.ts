@@ -41,12 +41,16 @@ export function isOut(post: Pick<PublishJob, "status">): boolean {
 
 const STOPPED: JobStatus[] = ["failed", "needs_login", "needs_human_action", "cancelled", "draft"];
 
+export function isStopped(status: JobStatus): boolean {
+  return STOPPED.includes(status);
+}
+
 /**
  * Stopped here, but the platform can still have it: its upload broke off after it was sent, or it was
  * out once and someone only cancelled it in Vespera. Before it goes out again, someone has to look.
  */
 export function mayBePublic(post: PublishJob): boolean {
-  if (!STOPPED.includes(post.status)) return false;
+  if (!isStopped(post.status)) return false;
   return saysMaybePublic(post.lastError) || Boolean(post.remoteId && !post.payload.remoteDeletedAt);
 }
 
@@ -55,7 +59,7 @@ export function mayBePublic(post: PublishJob): boolean {
  * saying that it may be public. Not every platform tells Vespera an id, so nothing else would show it.
  */
 export function messageAfterChange(post: PublishJob, status: JobStatus, message: string | undefined): string | undefined {
-  if (!STOPPED.includes(status)) return saysMaybePublic(message) ? undefined : message;
+  if (!isStopped(status)) return saysMaybePublic(message) ? undefined : message;
   if (saysMaybePublic(post.lastError)) return post.lastError;
   const wasOut = mayBePublic(post) || (isOut(post) && !post.payload.remoteDeletedAt);
   return wasOut ? STOPPED_HERE_MESSAGE : message;

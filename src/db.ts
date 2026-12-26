@@ -4,7 +4,16 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { countPosts, HOLD_AFTER_OFFLINE_MINUTES, wasOffTooLong } from "./held-posts.js";
 import { getBuiltinPlatform, mergePlatformRegistry } from "./platforms/registry.js";
-import { isOut, mayBePublic, maybePublic, MAYBE_PUBLIC_MESSAGE, messageAfterChange } from "./publish-once.js";
+import {
+  isOut,
+  isStopped,
+  maybePublic,
+  MAYBE_PUBLIC_MESSAGE,
+  mayBePublic,
+  messageAfterChange,
+  saysMaybePublic,
+  STOPPED_HERE_MESSAGE,
+} from "./publish-once.js";
 import type {
   AdapterKind,
   AiProviderKind,
@@ -481,6 +490,7 @@ export class VesperaStore {
 
       CREATE INDEX IF NOT EXISTS idx_jobs_channel_date ON jobs(channel_id, target_date);
       CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, publish_at);
+      CREATE INDEX IF NOT EXISTS idx_attempts_job ON attempts(job_id, started_at DESC);
       CREATE INDEX IF NOT EXISTS idx_metrics_channel_views ON analytics_video_metrics(channel_id, views DESC);
       CREATE INDEX IF NOT EXISTS idx_channel_learnings_channel ON channel_learnings(channel_id, status, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_channel_benchmarks_channel ON channel_benchmarks(channel_id, updated_at DESC);
@@ -1043,17 +1053,19 @@ export class VesperaStore {
       .run(checkedAt, checkedAt, channelId, platform);
   }
 
+  /** Posts that say that they may be public stay where they are: a sign-in does not tell whether they are. */
   requeueNeedsLoginJobs(channelId: string, platform: string): number {
     const now = new Date().toISOString();
     const res = this.db
       .prepare(`
         UPDATE jobs SET status = 'queued', last_error = NULL, next_retry_at = NULL, updated_at = ?
-        WHERE channel_id = ? AND platform = ? AND status = 'needs_login'
+        WHERE channel_id = ? AND platform = ? AND status = 'needs_login' AND coalesce(last_error, '') NOT LIKE ?
       `)
-      .run(now, channelId, platform);
+      .run(now, channelId, platform, `${MAYBE_PUBLIC_MESSAGE}%`);
     return Number(res.changes ?? 0);
   }
 
+  /** Leaves out the same posts. */
   requeueSessionBrokenFailedJobs(channelId: string, platform: string): number {
     const now = new Date().toISOString();
     const rows = this.db
@@ -1068,7 +1080,7 @@ export class VesperaStore {
       "UPDATE jobs SET status = 'queued', last_error = NULL, next_retry_at = NULL, attempts_count = 0, updated_at = ? WHERE id = ?",
     );
     for (const row of rows) {
-      if (row.last_error && brokenRx.test(String(row.last_error))) {
+      if (row.last_error && !saysMaybePublic(row.last_error) && brokenRx.test(row.last_error)) {
         stmt.run(now, row.id);
         count += 1;
       }
@@ -1202,26 +1214,50 @@ export class VesperaStore {
   }
 
   /**
-   * Once, for the database of 1.13.0 or older. Those versions tried again without noting whether the post
-   * had been sent, and forgot that a post was out as soon as someone stopped it.
+   * Once, for the database of 1.13.0 or older. Those versions did not note whether a failed upload had sent
+   * the post, and forgot that a post was out as soon as someone stopped it. A mark too many costs one
+   * question, a missing one can publish a post twice.
    */
   private markUnclearJobs(): void {
     for (const job of this.listJobs()) {
-      if (job.status === "queued" && job.nextRetryAt) {
-        const reason = job.lastError?.replace(/ \(Auto-retry [^)]*\)$/, "") ?? "Unknown error";
-        const { message } = maybePublic(`An older version of Vespera did not note whether it had sent this post: ${reason}`);
-        this.saveJob({ ...job, status: "needs_human_action", nextRetryAt: undefined, lastError: message });
-      } else {
-        const lastError = this.messageFor(job, job.status, job.lastError);
+      if (isOut(job) || job.status === "running") continue;
+      const lastError = this.messageFor(job, job.status, job.lastError);
+      if (saysMaybePublic(lastError)) {
         if (lastError !== job.lastError) this.saveJob({ ...job, lastError });
+        continue;
       }
+      const unclear = this.listAttempts(job.id).find(
+        ({ outcome, message }) =>
+          (outcome === "failed" || outcome === "needs_human_action") && !/^Missing \w+ file|SHA-256 mismatch/.test(message),
+      );
+      const isQueued = job.status === "queued";
+      // Someone put it back in the queue after that, so this is not the automatic retry.
+      if (!unclear || (isQueued && !job.nextRetryAt && (job.confirmedAt ?? "") > unclear.finishedAt)) continue;
+
+      const reason = unclear.message.replace(/ \(Auto-retry [^)]*\)$/, "");
+      const { message } = maybePublic(`An older version of Vespera did not note whether it had sent this post: ${reason}`);
+      const status = isQueued ? "needs_human_action" : job.status;
+      this.saveJob({ ...job, status, nextRetryAt: undefined, lastError: message });
+      const now = new Date().toISOString();
+      const outcome = "needs_human_action";
+      this.recordAttempt({ jobId: job.id, adapter: job.adapter, startedAt: now, finishedAt: now, outcome, message });
     }
   }
 
-  /** The message to save with a new status. A post that was out counts as out, even if it was put back in the queue since. */
+  /**
+   * The message to save with a new status. The history counts as well, because someone can put a post back
+   * in the queue and stop it there, and the queue shows no old message.
+   */
   private messageFor(job: PublishJob, status: JobStatus, message: string | undefined): string | undefined {
-    const wasOut = this.listAttempts(job.id).some(({ outcome }) => outcome === "published" || outcome === "scheduled");
-    return messageAfterChange(wasOut ? { ...job, status: "published" } : job, status, message);
+    const next = messageAfterChange(job, status, message);
+    if (!isStopped(status) || saysMaybePublic(next)) return next;
+    const deletedAt = job.payload.remoteDeletedAt ?? "";
+    for (const attempt of this.listAttempts(job.id)) {
+      if (attempt.finishedAt <= deletedAt) continue;
+      if (saysMaybePublic(attempt.message)) return attempt.message;
+      if (["published", "scheduled", "reconciled_receipt"].includes(attempt.outcome)) return STOPPED_HERE_MESSAGE;
+    }
+    return next;
   }
 
   getJobByIdempotencyKey(key: string): PublishJob | undefined {
@@ -1374,7 +1410,10 @@ export class VesperaStore {
       payload: patch.payload ? { ...job.payload, ...patch.payload } : job.payload,
       remoteId: patch.remoteId === undefined ? job.remoteId : patch.remoteId ?? undefined,
       remoteUrl: patch.remoteUrl === undefined ? job.remoteUrl : patch.remoteUrl ?? undefined,
-      lastError: status === job.status ? messageAfterChange(job, status, lastError) : this.messageFor(job, status, lastError),
+      lastError:
+        status === job.status && patch.lastError === undefined && patch.remoteId === undefined
+          ? job.lastError
+          : this.messageFor(job, status, lastError),
       nextRetryAt: patch.nextRetryAt === undefined ? job.nextRetryAt : patch.nextRetryAt ?? undefined,
       attemptsCount: patch.attemptsCount !== undefined ? patch.attemptsCount : job.attemptsCount,
       confirmedAt: patch.confirmedAt ?? job.confirmedAt,

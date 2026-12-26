@@ -366,6 +366,9 @@ test("a post that was out and is only stopped in Vespera does not go out again b
     const reply = await call("POST", "/api/jobs/bulk", { ...body, jobIds: ids });
     assert.deepEqual([reply.body.affected, reply.body.maybePublic], [0, 5], body.action);
   }
+  // A sign-in puts posts back in the queue that waited for it.
+  for (const id of ids) await call("PATCH", `/api/jobs/${id}`, { status: "needs_login", expectedStatus: "cancelled" });
+  assert.equal(store.requeueNeedsLoginJobs("studio", "discord"), 0);
   for (const id of ids) {
     // No other change makes Vespera forget it.
     await call("PATCH", `/api/jobs/${id}`, { lastError: null, remoteId: null });
@@ -398,6 +401,30 @@ test("a post that was out and is only stopped in Vespera does not go out again b
   }
 });
 
+test("a post that may be public stays marked when someone puts it in the queue and stops it there", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: START });
+  const { store, adapter, worker, call } = await serve(t, tempDir(t));
+  addChannel(store);
+  adapter.respond = () => ({ status: "needs_human_action", message: `${MAYBE_PUBLIC}\nTimeout: sign-in` });
+  const { id } = addPost(store, "unsure", at(-1));
+  await worker.runDueJobs();
+  for (const status of ["cancelled", "draft", "failed", "needs_login"]) {
+    const again = { status: "queued", expectedStatus: store.getJob(id)?.status, publishAgain: true };
+    assert.equal((await call("PATCH", `/api/jobs/${id}`, again)).status, 200);
+    assert.equal(store.getJob(id)?.lastError, undefined);
+    assert.equal((await call("PATCH", `/api/jobs/${id}`, { status })).status, 200);
+    assert.equal(store.getJob(id)?.lastError, `${MAYBE_PUBLIC}\nTimeout: sign-in`, status);
+    assert.equal(store.bulkRetryJobs([id]), 0);
+    assert.equal(store.requeueNeedsLoginJobs("studio", "discord"), 0);
+    assert.equal(store.requeueSessionBrokenFailedJobs("studio", "discord"), 0);
+  }
+  // Someone agreed to publish it again, and only the sign-in was missing. So a sign-in lets it go out.
+  adapter.respond = () => ({ status: "needs_login", message: "Signed out." });
+  await call("POST", `/api/jobs/${id}/run`, { expectedStatus: "needs_login", publishAgain: true });
+  assert.equal(store.requeueNeedsLoginJobs("studio", "discord"), 1);
+  assert.deepEqual(adapter.sent, ["unsure", "unsure"]);
+});
+
 test("the database of an older version brings no post along that could go out twice", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: START });
   const dir = tempDir(t);
@@ -410,23 +437,39 @@ test("the database of an older version brings no post along that could go out tw
   };
   add("broke off", "needs_human_action", "Check on the platform whether this post is public before you run it again. Publishing broke off: x");
   add("restart", "needs_human_action", "Server restarted while job was running; verify on platform before retrying.");
-  add("retry", "queued", "Timeout 30000ms exceeded. (Auto-retry 1/3 scheduled in 5m)", at(-1));
+  const tried = (jobId: string, outcome: "published" | "failed" | "needs_human_action", message: string) =>
+    old.store.recordAttempt({ jobId, adapter: "webhook", startedAt: at(-2), finishedAt: at(-2), outcome, message });
+  const retry = "Timeout 30000ms exceeded. (Auto-retry 1/3 scheduled in 5m)";
+  tried(add("retry", "queued", retry, at(-1)), "failed", retry);
+  tried(add("retry after a sign-in", "queued"), "failed", retry);
+  tried(add("retry met a sign-in", "needs_login", "Signed out."), "failed", retry);
+  tried(add("no retry left", "failed", "Timeout 30000ms exceeded."), "failed", "Timeout 30000ms exceeded.");
+  tried(add("cancelled before the retry", "cancelled"), "failed", retry);
+  tried(add("captcha", "needs_human_action", "Complete the captcha."), "needs_human_action", "Complete the captcha.");
+  tried(add("cancelled after it was out", "cancelled"), "published", "Recorded.");
+  const held = add("on hold", "held", retry);
+  tried(held, "failed", retry);
   add("waiting", "queued");
-  add("refused", "failed", "The platform refused it.");
-  const wentOut = { adapter: "webhook", startedAt: at(-2), finishedAt: at(-2), outcome: "published", message: "Recorded." } as const;
-  old.store.recordAttempt({ ...wentOut, jobId: add("cancelled after it was out", "cancelled") });
+  tried(add("no file", "failed", "Missing video file: a.mp4"), "failed", "Missing video file: a.mp4");
+  const asked = add("asked for since", "queued");
+  tried(asked, "failed", retry);
+  old.store.updateJob(asked, { confirmedAt: at(-1) });
   old.shutDown();
   const db = new DatabaseSync(join(dir, "vespera.sqlite"));
   db.exec("ALTER TABLE jobs DROP COLUMN uploading_since;");
   db.close();
 
   const { store, adapter, worker, shutDown } = boot(t, dir);
+  assert.equal(statusOf(store, "on hold"), "held");
+  store.cancelHeldJobs([held]);
+  store.requeueNeedsLoginJobs("studio", "discord");
+  store.requeueSessionBrokenFailedJobs("studio", "discord");
   store.bulkRetryJobs(store.listJobs().filter(job => job.status !== "queued").map(job => job.id));
   await worker.runDueJobs();
-  assert.deepEqual(adapter.sent.sort(), ["refused", "waiting"]);
+  assert.deepEqual(adapter.sent.sort(), ["asked for since", "no file", "waiting"]);
   const messageOf = (title: string) => store.listJobs().find(job => job.title === title)?.lastError ?? "";
-  for (const title of ["broke off", "restart", "retry", "cancelled after it was out"]) {
-    assert.ok(messageOf(title).startsWith(`${MAYBE_PUBLIC}\n`), title);
+  for (const { title } of store.listJobs()) {
+    if (!adapter.sent.includes(title)) assert.ok(messageOf(title).startsWith(`${MAYBE_PUBLIC}\n`), title);
   }
   assert.match(messageOf("retry"), /older version .*Timeout 30000ms exceeded\.$/);
   const before = store.listJobs();

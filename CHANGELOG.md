@@ -14,7 +14,7 @@ All notable changes to Vespera are documented in this file.
 - **Questions Before You Delete or Cancel**: the trash button in the post drawer, and `Cancel` and `Delete` for several posts in the queue, now ask first and say what will happen.
 - **Replacing a Video**: if the upload of the new video fails, it no longer goes out later by itself. A second request for the same video does not upload it again, also if the old video was kept or could not be deleted, or if the first new version may be public.
 - **Dry Runs and Missing Files**: a dry run that cannot find the video file no longer turns a post that is or may be public into a failed one, which the next retry would have published again.
-- **First Start After This Update**: posts that were waiting for an automatic retry ask you to look at them once, because older versions did not note whether they had been sent. The same goes for posts that stopped in the middle of an upload, and for those that were out and then cancelled in Vespera.
+- **First Start After This Update**: posts whose last upload failed ask you to look at them once before they go out again, because older versions did not note whether they had been sent. That includes posts that were waiting for an automatic retry, and posts that were out and then cancelled in Vespera.
 
 ## 1.13.0 - 2026-12-25
 
