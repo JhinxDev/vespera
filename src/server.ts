@@ -39,6 +39,7 @@ import {
 import { verifySignedMediaToken } from "./media-signing.js";
 import { LiveBrowserManager } from "./live-browser.js";
 import { handleMcpRequest, type JsonRpcRequest } from "./mcp.js";
+import { isOut, mayBePublic, UPLOADING_MESSAGE, UPLOAD_STARTED_NOTICE } from "./publish-once.js";
 import type {
   AdapterKind,
   AiProviderKind,
@@ -76,9 +77,27 @@ const MIME_MAP: Record<string, string> = {
   ".mov": "video/quicktime",
 };
 
-/** What the web app shows can be 30 seconds old, so it also sends the status that it shows. */
-function isOutdated(job: PublishJob, body: { expectedStatus?: unknown }): boolean {
-  return body.expectedStatus !== undefined && body.expectedStatus !== job.status;
+interface CallerKnows {
+  /** What the web app shows can be 30 seconds old, so it also sends the status that it shows. */
+  expectedStatus?: unknown;
+  /** True once someone was asked and wants a post out again that is out or may be out. */
+  publishAgain?: unknown;
+}
+
+/**
+ * A post must not go out again just because someone did not know that it is out. A page from before
+ * 1.13.0 sends no status at all. And a status alone does not show that a post may be public: that only
+ * changes the message next to it.
+ */
+function isOutdated(job: PublishJob, body: CallerKnows, publishes: boolean): boolean {
+  if (!isOut(job) && !mayBePublic(job)) return body.expectedStatus !== undefined && body.expectedStatus !== job.status;
+  return body.expectedStatus !== job.status || (publishes && body.publishAgain !== true);
+}
+
+function describeOutdated(job: PublishJob): string {
+  const now = mayBePublic(job) ? `'${job.status}' and may be public already` : `'${job.status}' now`;
+  const again = isOut(job) || mayBePublic(job) ? ", and publishAgain: true to publish it again" : "";
+  return `this post is ${now}. Reload the page. Scripts have to send this status as expectedStatus${again}.`;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -113,6 +132,20 @@ async function readBodyJson<T = Record<string, unknown>>(req: IncomingMessage): 
     err.statusCode = 400;
     throw err;
   }
+}
+
+/**
+ * For requests that publish or delete in public and have `dryRun` as the safe way to try them. A typo
+ * like `dryrun` must not end in the real thing, so a field that does not exist is refused.
+ */
+async function readStrictJson<T extends object>(req: IncomingMessage, fields: Array<keyof T & string>): Promise<T> {
+  const body = await readBodyJson<T>(req);
+  const unknown = Object.keys(body).find(key => !(fields as string[]).includes(key));
+  if (unknown !== undefined) {
+    const error = new Error(`Unknown field '${unknown}'. Nothing was changed. Use: ${fields.join(", ")}.`);
+    throw Object.assign(error, { statusCode: 400 });
+  }
+  return body;
 }
 
 function streamVideoFile(req: IncomingMessage, res: ServerResponse, filePath: string): void {
@@ -787,6 +820,11 @@ export function createVesperaServer(deps: ServerDependencies): Server {
 
       if (channelItemMatch && method === "DELETE") {
         const deleted = store.deleteChannel(channelItemMatch[1]);
+        if (!deleted && store.getChannel(channelItemMatch[1])) {
+          const error = "Not deleted: a post of this channel is being uploaded right now. Wait until that has ended.";
+          sendJson(res, 409, { ok: false, error });
+          return;
+        }
         sendJson(res, deleted ? 200 : 404, { ok: deleted });
         return;
       }
@@ -1351,9 +1389,22 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 400, { ok: false, error: "Unsupported bulk action." });
           return;
         }
-        // Neither a retry nor a new time takes a post off hold, so say how many stay there.
-        const onHold = jobIds.filter(id => store.getJob(id)?.status === "held").length;
-        sendJson(res, 200, { ok: true, action, affected, onHold });
+        const isRequeue = action === "retry" || action === "reschedule";
+        const selected =
+          action === "retry" && jobIds.length === 0
+            ? store.listJobs({ channelId: body.channelId, status: body.filterStatus })
+            : jobIds.flatMap(id => store.getJob(id) ?? []);
+        sendJson(res, 200, {
+          ok: true,
+          action,
+          affected,
+          // Neither a retry nor a new time takes a post off hold, so say how many stay there.
+          onHold: selected.filter(job => job.status === "held").length,
+          // Their upload goes on and may still publish them the way they were.
+          uploading: selected.filter(job => job.uploadingSince).length,
+          // Left alone, because someone has to check them before they go out again.
+          maybePublic: isRequeue ? selected.filter(mayBePublic).length : 0,
+        });
         return;
       }
 
@@ -1399,11 +1450,13 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 400, { ok: false, error: NO_HOLD_BY_HAND_MESSAGE });
           return;
         }
-        // Stopping a post counts even from an old page, as long as the post is not out yet.
-        const isOut = current.status === "published" || current.status === "scheduled";
-        const isStop = !isOut && (nextStatus === "cancelled" || nextStatus === "draft");
-        if (nextStatus !== undefined && !isStop && isOutdated(current, body)) {
-          sendJson(res, 409, { ok: false, error: `Not saved: this post is '${current.status}' now.` });
+        // Stopping a post, or noting that it is public, cannot publish anything. So it counts even from
+        // an old page, as long as Vespera does not know the post as out.
+        const isSafe = !isOut(current) && ["cancelled", "draft", "published"].includes(nextStatus ?? "");
+        const changesStatus = nextStatus !== undefined && nextStatus !== current.status;
+        const publishes = nextStatus === "queued" || nextStatus === "running";
+        if (changesStatus && !isSafe && isOutdated(current, body, publishes)) {
+          sendJson(res, 409, { ok: false, error: `Not saved: ${describeOutdated(current)}` });
           return;
         }
         const backInQueue = nextStatus === "queued" && current.status !== "queued";
@@ -1422,12 +1475,17 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           attemptsCount: typeof body.attemptsCount === "number" ? body.attemptsCount : undefined,
           payload: typeof body.payload === "object" && body.payload !== null ? (body.payload as Record<string, unknown>) : undefined,
         });
-        sendJson(res, updated ? 200 : 404, { ok: Boolean(updated), job: updated });
+        const notice = current.uploadingSince ? UPLOAD_STARTED_NOTICE : undefined;
+        sendJson(res, updated ? 200 : 404, { ok: Boolean(updated), job: updated, notice });
         return;
       }
 
       if (jobMatch && method === "DELETE") {
         const deleted = store.deleteJob(jobMatch[1]);
+        if (!deleted && store.getJob(jobMatch[1])) {
+          sendJson(res, 409, { ok: false, error: `Not deleted: ${UPLOADING_MESSAGE}` });
+          return;
+        }
         sendJson(res, deleted ? 200 : 404, { ok: deleted });
         return;
       }
@@ -1439,13 +1497,22 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 404, { ok: false, error: "Job not found" });
           return;
         }
-        const body = await readBodyJson<{ dryRun?: boolean; headless?: boolean; expectedStatus?: unknown }>(req);
+        const body = await readStrictJson<CallerKnows & { dryRun?: boolean; headless?: boolean }>(req, [
+          "dryRun",
+          "headless",
+          "expectedStatus",
+          "publishAgain",
+        ]);
         if (job.status === "held" && !body.dryRun) {
           sendJson(res, 409, { ok: false, error: HELD_POST_MESSAGE });
           return;
         }
-        if (!body.dryRun && isOutdated(job, body)) {
-          sendJson(res, 409, { ok: false, error: `Not started: this post is '${job.status}' now.` });
+        if (job.uploadingSince && !body.dryRun) {
+          sendJson(res, 409, { ok: false, error: `Not started: ${UPLOADING_MESSAGE}` });
+          return;
+        }
+        if (!body.dryRun && isOutdated(job, body, true)) {
+          sendJson(res, 409, { ok: false, error: `Not started: ${describeOutdated(job)}` });
           return;
         }
         assertNoLiveBrowserCollision(job.channelId);
@@ -1466,12 +1533,12 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 404, { ok: false, error: "Job not found" });
           return;
         }
-        const body = await readBodyJson<{
+        const body = await readStrictJson<{
           dryRun?: boolean;
           confirm?: boolean;
           headless?: boolean;
           markJobCancelled?: boolean;
-        }>(req);
+        }>(req, ["dryRun", "confirm", "headless", "markJobCancelled"]);
         if (!body.dryRun && body.confirm !== true) {
           sendJson(res, 400, {
             ok: false,
@@ -1502,12 +1569,12 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 404, { ok: false, error: `Unknown channel '${channelId}'.` });
           return;
         }
-        const body = await readBodyJson<{
+        const body = await readStrictJson<{
           remoteId?: string;
           dryRun?: boolean;
           confirm?: boolean;
           headless?: boolean;
-        }>(req);
+        }>(req, ["remoteId", "dryRun", "confirm", "headless"]);
         if (!body.remoteId || !body.remoteId.trim()) {
           sendJson(res, 400, { ok: false, error: "remoteId (YouTube video ID or URL) is required." });
           return;
@@ -1537,7 +1604,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 404, { ok: false, error: "Job not found" });
           return;
         }
-        const body = await readBodyJson<{
+        const body = await readStrictJson<{
           videoPath?: string;
           videoSha256?: string;
           videoBytes?: number;
@@ -1549,7 +1616,19 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           deleteOld?: boolean;
           dryRun?: boolean;
           headless?: boolean;
-        }>(req);
+        }>(req, [
+          "videoPath",
+          "videoSha256",
+          "videoBytes",
+          "coverPath",
+          "coverSha256",
+          "title",
+          "description",
+          "visibility",
+          "deleteOld",
+          "dryRun",
+          "headless",
+        ]);
         if (!body.videoPath || !body.videoPath.trim()) {
           sendJson(res, 400, { ok: false, error: "videoPath is required to replace a YouTube video." });
           return;
@@ -2238,7 +2317,11 @@ export function createVesperaServer(deps: ServerDependencies): Server {
       }
 
       if (pathname === "/api/scheduler" && method === "POST") {
-        const body = await readBodyJson<{ enabled?: boolean; runNow?: boolean; dryRun?: boolean }>(req);
+        const body = await readStrictJson<{ enabled?: boolean; runNow?: boolean; dryRun?: boolean }>(req, [
+          "enabled",
+          "runNow",
+          "dryRun",
+        ]);
         if (typeof body.enabled === "boolean") {
           scheduler.setEnabled(body.enabled);
         }

@@ -209,7 +209,10 @@ test("REST and MCP enforce confirm guards, safe upload-first replace, and rich s
       remoteUrl: "https://youtu.be/KEEPOLD6789",
       message: "Published replacement (keep old).",
     };
-    const keepOldRes = await fetch(`${base}/api/jobs/${oldJob.id}/replace-video`, {
+    // A video can be replaced only once, so this is another one.
+    const keptJob = store.enqueueJob({ ...oldJob, videoId: "ep-0", idempotencyKey: "ep-0" }).job;
+    store.saveJob({ ...keptJob, remoteId: "OLDVID00000", remoteUrl: "https://youtu.be/OLDVID00000" });
+    const keepOldRes = await fetch(`${base}/api/jobs/${keptJob.id}/replace-video`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ videoPath: v2, deleteOld: false }),

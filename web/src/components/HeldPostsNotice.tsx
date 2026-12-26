@@ -1,16 +1,14 @@
 import { ChevronDown, CirclePause, Film } from "lucide-react";
 import { useId, useMemo, useState, type ReactNode } from "react";
-import { flushSync } from "react-dom";
 import { api, formatRelativeDateLabel, formatTime12h } from "../api";
-import { DOUBLE_CLICK_MS, usePauseAfterChange } from "../doubleClick";
-import { groupJobsByVideo } from "../jobGroups";
+import { usePauseAfterChange } from "../doubleClick";
+import { countPosts, describeCancel, groupJobsByVideo } from "../jobGroups";
 import type { BootstrapPayload, OfflineBreak, PublishJob } from "../types";
+import { closeQuestion, ConfirmQuestion, primaryButton, secondaryButton } from "./ConfirmQuestion";
 import { PlatformIcon } from "./PlatformIcon";
 import type { NotifyFn, ToastTone } from "./ToastStack";
 
 export const HELD_POSTS_ID = "held-posts";
-
-const countPosts = (count: number) => (count === 1 ? "1 post" : `${count} posts`);
 
 function formatMoment(iso: string): string {
   return new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
@@ -107,14 +105,11 @@ export function HeldPostsActions({
   }
 
   function close({ action }: Question) {
-    flushSync(() => {
+    const hide = () => {
       setQuestion(null);
       setBusy(false);
-    });
-    if (document.activeElement !== document.body) return;
-    const button = document.getElementById(`${id}-${action}`);
-    if (button instanceof HTMLButtonElement && !button.disabled) button.focus();
-    else onFocusLost();
+    };
+    closeQuestion(hide, `${id}-${action}`, onFocusLost);
   }
 
   async function apply(asked: Question) {
@@ -143,16 +138,10 @@ export function HeldPostsActions({
     close(asked);
   }
 
-  const button =
-    "vsp-transition vsp-press flex-1 rounded-lg px-3 py-2.5 text-[13px] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none sm:py-2";
-  const primary = `${button} bg-[var(--accent-primary)] font-semibold text-white enabled:hover:brightness-110`;
-  const secondary = `${button} border border-[var(--border-strong)] bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)] enabled:hover:bg-[var(--bg-hover)]`;
-
-  // The keys stop React from reusing the buttons for something else.
   if (!question) {
     const posts = jobs.length === 1 ? "post" : "posts";
     return (
-      <div key="actions" className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         {children}
         <div className="ml-auto flex w-full gap-2 sm:w-auto">
           <button
@@ -160,7 +149,7 @@ export function HeldPostsActions({
             id={`${id}-cancel`}
             disabled={jobs.length === 0}
             onClick={() => ask("cancel")}
-            className={secondary}
+            className={secondaryButton}
           >
             Cancel {posts}
           </button>
@@ -169,7 +158,7 @@ export function HeldPostsActions({
             id={`${id}-release`}
             disabled={jobs.length === 0}
             onClick={() => ask("release")}
-            className={primary}
+            className={primaryButton}
           >
             Release {posts}
           </button>
@@ -181,57 +170,22 @@ export function HeldPostsActions({
   const isOne = question.jobIds.length === 1;
   const isRelease = question.action === "release";
   const verb = isRelease ? "Release" : "Cancel";
-  const repeating = jobs.filter(job => job.payload.repeatIntervalDays).length;
-
-  const confirmButton = (
-    <button type="button" disabled={busy} onClick={() => void apply(question)} className={primary}>
-      {busy
-        ? isRelease ? "Releasing..." : "Cancelling..."
-        : `${verb} ${isOne ? "post" : countPosts(question.jobIds.length)}`}
-    </button>
-  );
-  const keepButton = (
-    <button
-      type="button"
-      autoFocus
-      disabled={busy}
-      onClick={() => {
-        if (performance.now() - question.askedAt >= DOUBLE_CLICK_MS) close(question);
-      }}
-      className={secondary}
-    >
-      Keep on hold
-    </button>
-  );
+  const busyLabel = isRelease ? "Releasing..." : "Cancelling...";
 
   return (
-    <div
-      key={`question-${question.askedAt}`}
-      role="group"
-      aria-labelledby={`${id}-question`}
-      onKeyDown={e => {
-        if (e.key !== "Escape" || busy) return;
-        e.stopPropagation();
-        close(question);
-      }}
-      className="flex flex-wrap items-center justify-between gap-3"
+    <ConfirmQuestion
+      key={question.askedAt}
+      title={`${verb} ${isOne ? "this post" : countPosts(question.jobIds.length)}?`}
+      confirmLabel={busy ? busyLabel : `${verb} ${isOne ? "post" : countPosts(question.jobIds.length)}`}
+      keepLabel="Keep on hold"
+      keepFirst={!isRelease}
+      busy={busy}
+      askedAt={question.askedAt}
+      onConfirm={() => void apply(question)}
+      onKeep={() => close(question)}
     >
-      <p id={`${id}-question`} className="min-w-0 max-w-[75ch] leading-relaxed text-[var(--text-secondary)]">
-        <strong className="font-semibold text-[var(--text-primary)]">
-          {verb} {isOne ? "this post" : countPosts(question.jobIds.length)}?
-        </strong>{" "}
-        {isRelease
-          ? [releaseHint, releaseNote].filter(Boolean).join(" ")
-          : `Vespera will not publish ${isOne ? "it" : "them"}. You find ${isOne ? "it" : "them"} in the queue under Cancelled.`}
-        {!isRelease && repeating > 0 && ` That also ends ${isOne ? "its repeats" : `the repeats of ${countPosts(repeating)}`}.`}
-      </p>
-      {/* "Keep on hold" takes the place of the button that asked, so clicking there again changes nothing. */}
-      <div className="ml-auto flex w-full gap-2 sm:w-auto">
-        {!isRelease && keepButton}
-        {confirmButton}
-        {isRelease && keepButton}
-      </div>
-    </div>
+      {isRelease ? [releaseHint, releaseNote].filter(Boolean).join(" ") : describeCancel(jobs)}
+    </ConfirmQuestion>
   );
 }
 

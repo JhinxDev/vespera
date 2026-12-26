@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { VesperaStore } from "./db.js";
+import { isUnclearHttpAnswer, maybePublic } from "./publish-once.js";
 import type { ChannelConfig, ExecutionResult, PublishJob, SessionCheckResult } from "./types.js";
 import { VESPERA_VERSION } from "./version.js";
 
@@ -749,10 +750,8 @@ export async function submitRedditPostViaOAuth(
   };
   const errors = payload.json?.errors ?? [];
   if (!res.ok || errors.length > 0) {
-    return {
-      status: "failed",
-      message: `Reddit API submit failed (${res.status}): ${JSON.stringify(errors)}`,
-    };
+    const message = `Reddit API submit failed (${res.status}): ${JSON.stringify(errors)}`;
+    return isUnclearHttpAnswer(res.status) ? maybePublic(message) : { status: "failed", message };
   }
   return {
     status: "published",

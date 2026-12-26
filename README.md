@@ -123,11 +123,14 @@ npm run cancel-held -- <id>        # Cancel a post on hold, or --all of them
 npm run mcp                        # Start stdio MCP server for AI agents
 ```
 
+Put `--` in front of the options, or npm keeps them for itself. A command that gets an option it does not know, for example `--dryrun` instead of `--dry-run`, stops before it does anything.
+
 In Docker, run a command inside the container, for example `docker compose exec vespera node dist/server/cli.js held`.
 
 ## API & MCP Highlights
 
 - **Scheduler:** `GET /api/scheduler` and `POST /api/scheduler` (`{ enabled, runNow, dryRun }`)
+- **Posts:** `POST /api/jobs/:id/run` (`{ expectedStatus, publishAgain, dryRun }`), `PATCH` and `DELETE /api/jobs/:id`, and `POST /api/jobs/bulk` (`{ action, jobIds }`). `expectedStatus` is the status that you know. If the post has another one by now, the answer is `409` and nothing changes. A post that is out or may be public always needs it, and to publish it again also `publishAgain: true`
 - **Posts on Hold:** `GET /api/held-posts`, `POST /api/held-posts/release` and `POST /api/held-posts/cancel` (`{ jobIds: ["<id>"] }` or `{ all: true }`)
 - **Direct Media Upload:** `POST /api/media/upload?kind=video|cover&filename=<name>`
 - **Live Browser (KasmVNC, noVNC fallback):** `GET /api/live-browser`, `POST /api/live-browser/start`, `POST /api/live-browser/stop`, and `/live-browser/`
@@ -135,6 +138,17 @@ In Docker, run a command inside the container, for example `docker compose exec 
 - **OAuth2:** `GET /api/oauth/config`, `GET /api/oauth/:platform/start?channelId=<id>`
 - **Webhooks & API Keys:** Outbound HMAC-SHA256 headers (`X-Vespera-Event`, `X-Vespera-Signature`) and scoped `vsp_live_*` Bearer keys
 - **MCP Server:** Exposes `vespera_*` status, job creation, dry-run/execution, posts on hold, analytics sync, and video intelligence tools over stdio (`npm run mcp`)
+
+## Uploads That Break Off
+
+Vespera tries again by itself only if an upload failed before the post was sent. If something goes wrong after the last click on Post, Publish or Share, nobody can tell from outside whether the post is public. It then gets the status `needs_human_action`, Vespera sends an alert, and nothing publishes the post again until you have checked it on the platform:
+
+- **It is public:** set its status to `published` and save.
+- **It is not:** open it and click **Publish / Schedule**.
+
+`Retry` and a new time for several posts leave such posts out. The same goes for posts that were out once and are only cancelled in Vespera.
+
+While a post is being uploaded, it cannot be started again or deleted. You can cancel or change it, but that only counts if the upload fails. If `npm run worker` was closed in the middle of an upload, restart the server. It then marks the post, so that you can check it.
 
 ## Posts on Hold & Restored Backups
 

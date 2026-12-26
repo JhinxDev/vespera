@@ -132,6 +132,8 @@ export interface PublishJob {
   lastError?: string;
   nextRetryAt?: string;
   heldAt?: string;
+  /** Set as long as an upload of this post is running, whatever its status says. */
+  uploadingSince?: string;
   evidencePaths: string[];
   attemptsCount: number;
   payload: {

@@ -44,7 +44,7 @@ import { QueueView, type QueueStatusFilter } from "./components/QueueView";
 import { ToastStack, type ToastItem, type ToastTone } from "./components/ToastStack";
 import { VesperaLogo } from "./components/VesperaLogo";
 import { DOUBLE_CLICK_MS, usePauseAfterChange } from "./doubleClick";
-import { getSiblingJobs, groupJobsByVideo } from "./jobGroups";
+import { describeBulkResult, getSiblingJobs, groupJobsByVideo } from "./jobGroups";
 import type { BootstrapPayload, LiveBrowserSession, PlatformDefinition, PublishJob, SchedulerStatus } from "./types";
 
 export type NavView = "overview" | "calendar" | "queue" | "analytics" | "comments" | "channels" | "automations" | "api";
@@ -431,12 +431,12 @@ export function App() {
   async function handleRetryAllFailed() {
     setSchedulerBusy(true);
     try {
-      const res = await api.post<{ ok: boolean; affected: number }>("/api/jobs/bulk", {
-        action: "retry",
-        filterStatus: "failed",
-      });
+      const result = describeBulkResult(
+        "retry",
+        await api.post("/api/jobs/bulk", { action: "retry", filterStatus: "failed" }),
+      );
       await loadData(false);
-      pushToast("success", `Re-queued ${res.affected} failed job(s) for dispatch.`);
+      pushToast(result.tone, result.text);
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {

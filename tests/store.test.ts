@@ -177,7 +177,7 @@ test("listRunnableJobs dispatches just-in-time across all platforms, recovers ru
     assert.ok(dueNow.every(j => j.videoId === "due-vid" && j.platform !== "facebook"));
 
     // Recover stale running job
-    const runningTarget = dueNow[0];
+    const runningTarget = dueNow.find(j => j.platform === "tiktok")!;
     store.saveJob({ ...runningTarget, status: "running" });
     const recovered = store.recoverStaleRunningJobs();
     assert.equal(recovered.length, 1);
@@ -214,6 +214,10 @@ test("listRunnableJobs dispatches just-in-time across all platforms, recovers ru
     assert.equal(store.getJob(ytJob.id)?.status, "queued");
     assert.equal(store.getJob(ytJob.id)?.lastError, undefined);
     assert.equal(store.getJob(igJob.id)?.status, "needs_login");
+
+    // The upload that broke off may be public, so a sign-in does not send it again
+    store.updateJob(runningTarget.id, { status: "needs_login" });
+    assert.equal(store.requeueNeedsLoginJobs("creator-a", "tiktok"), 0);
 
     // Broken-session failed jobs are also re-queued upon verified sign-in, while permanent failures stay failed
     const brokenFailed = dueNow.find(j => j.platform === "x")!;

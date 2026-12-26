@@ -1,3 +1,5 @@
+import type { PublishJob } from "./types";
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     cache: "no-store",
@@ -169,6 +171,17 @@ function platformDisplayName(platform: string): string {
   }
 }
 
+/** The server starts the message with this when an upload broke off after the post was sent. */
+export function saysMaybePublic(message?: string): boolean {
+  return Boolean(message?.startsWith("This post may be public already."));
+}
+
+/** The same rule as on the server: stopped here, but the platform can still have it. */
+export function mayBePublic(job: PublishJob): boolean {
+  if (!["failed", "needs_login", "needs_human_action", "cancelled", "draft"].includes(job.status)) return false;
+  return saysMaybePublic(job.lastError) || Boolean(job.remoteId && !job.payload.remoteDeletedAt);
+}
+
 export function diagnoseJobError(job: {
   platform: string;
   handle?: string;
@@ -183,6 +196,21 @@ export function diagnoseJobError(job: {
   const pName = platformDisplayName(job.platform);
   const handleLabel = job.handle ? ` (${job.handle})` : "";
   const lower = raw.toLowerCase();
+
+  // First, because the rest of the message can name a timeout or a sign-in, and a retry would be wrong here.
+  if (saysMaybePublic(raw)) {
+    return {
+      headline: "This post may be public already",
+      detail: `The upload to ${pName}${handleLabel} broke off after the post was sent, so Vespera cannot tell whether it went out. It does not try again by itself.`,
+      nextSteps: [
+        `Check on ${pName} whether the post is there.`,
+        "If it is, set the status below to published and save.",
+        "If it is not, click Publish / Schedule at the bottom.",
+      ],
+      suggestLiveBrowser: true,
+      suggestRetry: false,
+    };
+  }
 
   if (
     lower.includes("rendered a blank page") ||
@@ -322,6 +350,7 @@ export function formatFriendlyError(raw?: string): string {
   if (!raw) return "";
   const trimmed = raw.trim();
   const lower = trimmed.toLowerCase();
+  if (saysMaybePublic(trimmed)) return trimmed.split(/\r?\n/)[0];
   if (lower.includes("accounts.google.com") || lower.includes("accountchooser") || lower.includes("redirected to youtube sign-in")) {
     return "YouTube session expired. Click Open Live Browser to sign in once.";
   }

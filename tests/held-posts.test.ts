@@ -1,149 +1,32 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { cpSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
-import { EdgeStudioAdapter } from "../src/adapters/edge-studio.js";
-import type { AdapterExecutionOptions } from "../src/adapters/types.js";
-import { WebhookAdapter } from "../src/adapters/webhook.js";
-import { YouTubeApiAdapter } from "../src/adapters/youtube-api.js";
 import { announceHeldPosts, syncRssFeed } from "../src/automations/engine.js";
-import { resolveRuntimeConfig } from "../src/config.js";
-import { VesperaStore, type EnqueueJobInput } from "../src/db.js";
 import { changeHeldPosts, getHeldPosts, wasOffTooLong } from "../src/held-posts.js";
 import { handleMcpRequest } from "../src/mcp.js";
-import { createSchedulerManager, createVesperaServer } from "../src/server.js";
-import type {
-  ChannelConfig,
-  ChannelConnection,
-  ExecutionResult,
-  PublishingManifest,
-  PublishJob,
-} from "../src/types.js";
-import { PublishWorker } from "../src/worker.js";
-
-/** Notes what would have been published. Nothing leaves the process. */
-class RecordingAdapter extends WebhookAdapter {
-  readonly sent: string[] = [];
-  respond: (job: PublishJob) => ExecutionResult | Promise<ExecutionResult> = () => ({
-    status: "published",
-    message: "Recorded.",
-  });
-
-  override async execute(
-    job: PublishJob,
-    _channel: ChannelConfig,
-    _connection: ChannelConnection,
-    options: AdapterExecutionOptions = {},
-  ): Promise<ExecutionResult> {
-    if (options.dryRun) return { status: "queued", dryRun: true, message: "Dry run." };
-    this.sent.push(job.title);
-    return this.respond(job);
-  }
-}
-
-const START = Date.parse("2026-06-01T12:00:00.000Z");
-const at = (minutes: number) => new Date(START + minutes * 60_000).toISOString();
-
-const cleanups = new WeakMap<TestContext, Array<() => unknown>>();
-
-/** Like t.after, but last in, first out: a database has to be closed before its folder can go. */
-function onEnd(t: TestContext, cleanup: () => unknown): void {
-  const list = cleanups.get(t) ?? [];
-  if (list.length === 0) {
-    cleanups.set(t, list);
-    t.after(async () => {
-      for (const run of list.reverse()) await run();
-    });
-  }
-  list.push(cleanup);
-}
-
-function tempDir(t: TestContext): string {
-  const dir = mkdtempSync(join(tmpdir(), "vsp-held-"));
-  onEnd(t, () => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
-
-/** One start of Vespera on the database in `dir`, up to the point where it accepts requests. */
-function boot(t: TestContext, dir: string) {
-  const store = new VesperaStore(join(dir, "vespera.sqlite"), join(dir, "profiles"));
-  const adapter = new RecordingAdapter();
-  const edge = new EdgeStudioAdapter(join(dir, "evidence"), id => store.getPlatformDefinition(id));
-  const worker = new PublishWorker(store, edge, new YouTubeApiAdapter(), adapter);
-  const scheduler = createSchedulerManager(store, worker);
-  let open = true;
-  const shutDown = () => {
-    if (!open) return;
-    open = false;
-    scheduler.stop();
-    store.close();
-  };
-  onEnd(t, shutDown);
-  return { store, adapter, edge, worker, scheduler, shutDown };
-}
-
-function addChannel(store: VesperaStore, webhookUrl = "https://example.invalid/webhook"): void {
-  store.upsertChannel({ id: "studio", name: "Studio" });
-  for (const platform of ["discord", "telegram"]) {
-    store.upsertConnection({ channelId: "studio", platform, handle: "studio", adapter: "webhook", webhookUrl });
-  }
-}
-
-function addPost(store: VesperaStore, title: string, publishAt: string, extra: Partial<EnqueueJobInput> = {}): PublishJob {
-  return store.enqueueJob({
-    idempotencyKey: title,
-    channelId: "studio",
-    title,
-    platform: "discord",
-    adapter: "webhook",
-    targetDate: publishAt.slice(0, 10),
-    publishAt,
-    ...extra,
-  }).job;
-}
-
-const statusOf = (store: VesperaStore, title: string) => store.listJobs().find(job => job.title === title)?.status;
-const heldTitles = (store: VesperaStore) => store.listJobs({ status: "held" }).map(job => job.title).sort();
-
-function useClock(t: TestContext, minutes = 0): void {
-  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: START + minutes * 60_000 });
-}
-
-/** Lets the clock run while Vespera is on, minute by minute. */
-async function runFor(t: TestContext, minutes: number): Promise<void> {
-  for (let minute = 0; minute < minutes; minute++) {
-    t.mock.timers.tick(60_000);
-    for (let turn = 0; turn < 10; turn++) await new Promise(resolve => setImmediate(resolve));
-  }
-}
-
-/** Moves the clock while Vespera is off. */
-function passTime(t: TestContext, minutes: number): void {
-  t.mock.timers.setTime(Date.now() + minutes * 60_000);
-}
-
-interface Alert {
-  title: string;
-  count: number;
-  message: string;
-}
-
-/** Adds a webhook and returns the alerts it gets. */
-function collectAlerts(t: TestContext, store: VesperaStore, event = "job.held"): Alert[] {
-  store.upsertWebhook({ name: "Alerts", targetUrl: "https://example.invalid/alerts", events: [event], enabled: true });
-  const alerts: Alert[] = [];
-  t.mock.method(globalThis, "fetch", async (_url: unknown, init: { body: string }) => {
-    alerts.push((JSON.parse(init.body) as { data: Alert }).data);
-    return new Response("ok");
-  });
-  return alerts;
-}
+import type { ExecutionResult, PublishingManifest, PublishJob } from "../src/types.js";
+import {
+  START,
+  at,
+  onEnd,
+  tempDir,
+  boot,
+  addChannel,
+  addPost,
+  statusOf,
+  heldTitles,
+  useClock,
+  runFor,
+  passTime,
+  collectAlerts,
+  serve,
+  startCli,
+  cli,
+} from "./helpers.js";
 
 /** A database with one post that was missed during a two hour break, seen just before the next start. */
 function missOnePost(t: TestContext, dir: string): void {
@@ -721,7 +604,7 @@ test("a post whose upload breaks off waits for someone to look, and the next one
   assert.deepEqual(adapter.sent, ["breaks off", "next"]);
   const stopped = store.getJob(broken.id)!;
   assert.equal(stopped.status, "needs_human_action");
-  assert.match(stopped.lastError ?? "", /^Check on the platform whether this post is public.*ERR_CONNECTION_RESET/);
+  assert.match(stopped.lastError ?? "", /^This post may be public already\..*\nPublishing broke off: net::ERR_CONNECTION_RESET$/);
 
   adapter.respond = publish;
   assert.equal((await worker.runSingleJob(stopped)).status, "published");
@@ -793,13 +676,11 @@ test("a failed upload does not bring back a post that was cancelled in the meant
   const ends: Record<string, ExecutionResult> = {
     "times out": { status: "failed", message: "Request timed out" },
     "is signed out": { status: "needs_login", message: "Logged out" },
-    "is deleted": { status: "failed", message: "Request timed out" },
     "goes out": { status: "published", message: "Recorded." },
   };
   for (const title of Object.keys(ends)) addPost(store, title, at(1));
   adapter.respond = job => {
-    if (job.title === "is deleted") store.deleteJob(job.id);
-    else store.updateJob(job.id, { status: "cancelled" });
+    store.updateJob(job.id, { status: "cancelled" });
     return ends[job.title];
   };
   store.setSetting("auto_scheduler_enabled", "true");
@@ -817,7 +698,6 @@ test("a failed upload does not bring back a post that was cancelled in the meant
   assert.deepEqual(adapter.sent, Object.keys(ends));
   assert.equal(statusOf(store, "times out"), "cancelled");
   assert.equal(statusOf(store, "is signed out"), "cancelled");
-  assert.equal(statusOf(store, "is deleted"), undefined);
   // What is public is public, whatever someone wanted.
   assert.equal(statusOf(store, "goes out"), "published");
   const timedOut = store.listJobs().find(job => job.title === "times out")!;
@@ -893,18 +773,16 @@ test("whoever cancels a post during its upload hears that it may be public", asy
   const { store, adapter, worker } = boot(t, tempDir(t));
   addChannel(store);
   const alerts = collectAlerts(t, store, "job.needs_human_action");
-  const unsure = addPost(store, "cancelled, not sure", at(-3));
-  addPost(store, "deleted, not sure", at(-2));
-  const refused = addPost(store, "cancelled, refused", at(-1));
+  const unsure = addPost(store, "not sure", at(-2));
+  const refused = addPost(store, "refused", at(-1));
   adapter.respond = job => {
-    if (job.title.startsWith("deleted")) store.deleteJob(job.id);
-    else store.updateJob(job.id, { status: "cancelled" });
+    store.updateJob(job.id, { status: "cancelled" });
     return job.id === refused.id
       ? { status: "failed", message: "Daily upload limit reached." }
       : { status: "needs_human_action", message: "Nobody confirmed it." };
   };
   await worker.runDueJobs();
-  assert.deepEqual(alerts.map(alert => alert.title), ["cancelled, not sure", "deleted, not sure"]);
+  assert.deepEqual(alerts.map(alert => alert.title), ["not sure"]);
   assert.equal(store.getJob(unsure.id)?.status, "cancelled");
   assert.equal(store.getJob(unsure.id)?.lastError, "Nobody confirmed it.");
   // This one is surely not public, so there is nothing to look at.
@@ -1434,51 +1312,3 @@ test("a new database has missed nothing", t => {
   assert.equal(getHeldPosts(store).count, 0);
   assert.equal(store.getLastBreak(), undefined);
 });
-
-async function serve(t: TestContext, dir: string) {
-  const instance = boot(t, dir);
-  const config = resolveRuntimeConfig({ rootDir: dir, dataDir: dir, port: 0 });
-  const server = createVesperaServer({
-    config,
-    store: instance.store,
-    edgeAdapter: instance.edge,
-    worker: instance.worker,
-    scheduler: instance.scheduler,
-  });
-  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
-  onEnd(t, () => {
-    server.closeAllConnections();
-    server.close();
-  });
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const call = async (method: string, path: string, body?: unknown) => {
-    const res = await fetch(`${base}${path}`, {
-      method,
-      headers: { "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
-  };
-  return { ...instance, call };
-}
-
-/** Starts the real CLI on the database in `dir`, and never on the one of whoever runs the tests. */
-function startCli(dir: string, args: string[], extraEnv: Record<string, string> = {}) {
-  const { VESPERA_HOST: _host, VESPERA_PORT: _port, ...env } = process.env;
-  return spawn(
-    process.execPath,
-    ["--import", import.meta.resolve("tsx"), fileURLToPath(new URL("../src/cli.ts", import.meta.url)), ...args],
-    { cwd: dir, env: { ...env, VESPERA_DATA_DIR: dir, VESPERA_CHANNELS_FILE: join(dir, "channels.json"), ...extraEnv } },
-  );
-}
-
-/** Runs one CLI command to its end. */
-async function cli(dir: string, ...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  const child = startCli(dir, args);
-  let stdout = "";
-  let stderr = "";
-  child.stdout.on("data", chunk => (stdout += chunk));
-  child.stderr.on("data", chunk => (stderr += chunk));
-  const code = await new Promise<number | null>(resolve => child.once("close", resolve));
-  return { code: code ?? 1, stdout, stderr };
-}
