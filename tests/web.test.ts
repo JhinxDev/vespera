@@ -220,4 +220,35 @@ describe("web app", { concurrency: true }, () => {
     await drawer.getByText("Recorded.").first().waitFor();
     assert.deepEqual(adapter.sent, ["unsure"]);
   });
+
+  webTest("a post that is out goes back in the queue only after a question", async (t, browser) => {
+    const { store, page, drawer, openPost, tap } = await openQueue(t, browser, store => {
+      addPost(store, "is out", soon, { status: "published" });
+    });
+    const { id } = store.listJobs()[0];
+    await openPost("is out");
+    const save = drawer.getByRole("button", { name: "Save" });
+    const question = drawer.getByText("Put this post back in the queue?");
+    await drawer.getByRole("combobox").filter({ hasText: "queued" }).selectOption("queued");
+    await save.dblclick();
+    await question.waitFor();
+    await drawer.getByText("It is public already, so it goes out twice.").waitFor();
+    await tap(drawer.getByRole("button", { name: "Do not publish" }));
+    await page.waitForTimeout(300);
+    assert.equal(statusOf(store, "is out"), "published");
+
+    // The answer counts only for the post as it was when the question came up.
+    await tap(save);
+    await question.waitFor();
+    store.updateJob(id, { title: "is out" });
+    await page.clock.runFor(31_000);
+    await question.waitFor({ state: "detached" });
+    assert.equal(statusOf(store, "is out"), "published");
+
+    await drawer.getByRole("combobox").filter({ hasText: "queued" }).selectOption("queued");
+    await tap(save);
+    await tap(drawer.getByRole("button", { name: "Put in queue" }));
+    await drawer.getByText("Saved changes to job.").waitFor();
+    assert.equal(statusOf(store, "is out"), "queued");
+  });
 });

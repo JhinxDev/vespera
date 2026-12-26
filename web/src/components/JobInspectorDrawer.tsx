@@ -63,6 +63,13 @@ function describeDelete(job: PublishJob, platformName: string): string {
     : `Vespera will not publish it. ${ending}`;
 }
 
+/** Says why a post should not simply go out again. */
+function describeAgain(job: PublishJob, platformName: string): string {
+  if (job.status === "published") return "It is public already, so it goes out twice.";
+  if (job.status === "scheduled") return `${platformName} already has it and publishes it, so it goes out twice.`;
+  return `It may be public already. Check that it is not on ${platformName} yet, or it goes out twice.`;
+}
+
 function isSafeEvidenceName(name?: string): name is string {
   return Boolean(name && /^[a-zA-Z0-9._-]+$/.test(name));
 }
@@ -101,11 +108,16 @@ export function JobInspectorDrawer({
   const [replaceFile, setReplaceFile] = useState<File | null>(null);
   const [replaceDeleteOld, setReplaceDeleteOld] = useState(true);
   const [confirmRemoteDelete, setConfirmRemoteDelete] = useState(false);
-  const [question, setQuestion] = useState<{ about: "delete" | "publish"; jobId: string; askedAt: number } | null>(null);
+  const [question, setQuestion] = useState<{
+    about: "delete" | "publish" | "save";
+    jobId: string;
+    updatedAt: string;
+    askedAt: number;
+  } | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const platformName = platformDef?.name ?? job?.platform.toUpperCase() ?? "";
-  // An answer counts only for the post it was asked for.
-  const asked = question?.jobId === job?.id ? question : null;
+  // An answer counts only for the post it was asked for, and only as long as that post stays the same.
+  const asked = question?.jobId === job?.id && question?.updatedAt === job?.updatedAt ? question : null;
   const deleteHint = job ? describeDelete(job, platformName) : "";
   usePauseAfterChange(asked ? `${asked.askedAt} ${deleteHint}` : "");
 
@@ -157,8 +169,13 @@ export function JobInspectorDrawer({
 
   if (!job) return null;
 
-  async function handleSave() {
+  async function handleSave(publishAgain = false) {
     if (!job) return;
+    const wasOut = job.status === "published" || job.status === "scheduled" || mayBePublic(job);
+    if (status === "queued" && wasOut && !publishAgain) {
+      ask("save");
+      return;
+    }
     setBusy("save");
     setFeedback(null);
     try {
@@ -184,6 +201,7 @@ export function JobInspectorDrawer({
         // Only a status that someone picked. The one that was there before could put a post back in the
         // queue that has gone out in the meantime.
         ...(status !== job.status && { status, expectedStatus: job.status }),
+        ...(publishAgain && { publishAgain }),
         ...(status !== job.status && (status === "queued" || status === "published") && { lastError: null, nextRetryAt: null }),
         payload: {
           title,
@@ -234,7 +252,7 @@ export function JobInspectorDrawer({
     }
   }
 
-  async function handleRun(dryRun: boolean) {
+  async function handleRun(dryRun: boolean, publishAgain = false) {
     if (!job) return;
     setBusy(dryRun ? "dryRun" : "run");
     setFeedback(null);
@@ -243,7 +261,7 @@ export function JobInspectorDrawer({
         ok: boolean;
         result: { status: string; message: string };
         attempts?: PublishAttempt[];
-      }>(`/api/jobs/${job.id}/run`, { dryRun, expectedStatus: job.status });
+      }>(`/api/jobs/${job.id}/run`, { dryRun, expectedStatus: job.status, ...(publishAgain && { publishAgain }) });
       if (res.attempts) setAttempts(res.attempts);
       await onUpdated();
       const { status: outcome, message } = res.result;
@@ -299,11 +317,11 @@ export function JobInspectorDrawer({
     }
   }
 
-  function ask(about: "delete" | "publish") {
-    if (job) setQuestion({ about, jobId: job.id, askedAt: performance.now() });
+  function ask(about: "delete" | "publish" | "save") {
+    if (job) setQuestion({ about, jobId: job.id, updatedAt: job.updatedAt, askedAt: performance.now() });
   }
 
-  function closeAsked(about: "delete" | "publish") {
+  function closeAsked(about: "delete" | "publish" | "save") {
     closeQuestion(() => setQuestion(null), `inspector-${about}`, () => dialogRef.current?.focus());
   }
 
@@ -970,10 +988,27 @@ export function JobInspectorDrawer({
               keepLabel="Do not publish"
               busy={busy !== null}
               askedAt={asked.askedAt}
-              onConfirm={() => void handleRun(false).then(() => closeAsked("publish"))}
+              onConfirm={() => void handleRun(false, true).then(() => closeAsked("publish"))}
               onKeep={() => closeAsked("publish")}
             >
-              It may be public already. Check that it is not on {platformName} yet, or it goes out twice.
+              {describeAgain(job, platformName)}
+            </ConfirmQuestion>
+          </div>
+        )}
+        {asked?.about === "save" && (
+          <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
+            <ConfirmQuestion
+              key={asked.askedAt}
+              title="Put this post back in the queue?"
+              confirmLabel={busy === "save" ? "Saving..." : "Put in queue"}
+              keepLabel="Do not publish"
+              keepFirst
+              busy={busy !== null}
+              askedAt={asked.askedAt}
+              onConfirm={() => void handleSave(true).then(() => closeAsked("save"))}
+              onKeep={() => closeAsked("save")}
+            >
+              {describeAgain(job, platformName)}
             </ConfirmQuestion>
           </div>
         )}
@@ -984,8 +1019,9 @@ export function JobInspectorDrawer({
           <div className="flex items-center gap-2">
             <button
               type="button"
+              id="inspector-save"
               disabled={busy !== null}
-              onClick={handleSave}
+              onClick={() => void handleSave()}
               className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
             >
               {busy === "save" ? "Saving..." : "Save"}

@@ -1401,11 +1401,15 @@ interface PublishRun {
 
 /** The last click of every platform. Use it for the button that makes the post public, and only there. */
 async function clickToPublish(button: Locator, run: PublishRun): Promise<void> {
-  // Only moves the mouse there. A button that is covered, gone or disabled fails here, while nothing has
-  // gone out, so a retry stays possible. A trial click would not do: it presses the button for real and
+  // A button that is covered, gone or disabled fails here, while nothing has gone out, so a retry stays
+  // possible. The mouse only moves there. A trial click would not do: it presses the button for real and
   // only hides that from the page.
+  const deadline = Date.now() + 30_000;
+  while (await button.isDisabled()) {
+    if (Date.now() >= deadline) throw new Error("Timed out: the button that publishes the post is still disabled.");
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
   await button.hover();
-  if (await button.isDisabled()) throw new Error("Timed out: the button that publishes the post is still disabled.");
   run.sent = true;
   await button.click();
 }

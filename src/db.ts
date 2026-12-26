@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { countPosts, HOLD_AFTER_OFFLINE_MINUTES, wasOffTooLong } from "./held-posts.js";
 import { getBuiltinPlatform, mergePlatformRegistry } from "./platforms/registry.js";
-import { isOut, mayBePublic, maybePublic } from "./publish-once.js";
+import { isOut, mayBePublic, maybePublic, MAYBE_PUBLIC_MESSAGE, messageAfterChange } from "./publish-once.js";
 import type {
   AdapterKind,
   AiProviderKind,
@@ -543,7 +543,20 @@ export class VesperaStore {
       this.db.exec("ALTER TABLE jobs ADD COLUMN confirmed_at TEXT;");
     }
     if (!jobColumns.some(col => col.name === "uploading_since")) {
-      this.db.exec("ALTER TABLE jobs ADD COLUMN uploading_since TEXT;");
+      this.inTransaction(() => {
+        this.db.exec("ALTER TABLE jobs ADD COLUMN uploading_since TEXT;");
+        this.markUnclearJobs();
+      });
+    }
+    // Up to 1.13.0, these two messages meant the same. Not only once, because someone can go back to such
+    // a version for a while.
+    for (const start of ["Check on the platform whether this post is public", "Server restarted while job was running"]) {
+      this.db
+        .prepare(`
+          UPDATE jobs SET last_error = ? || char(10) || last_error
+          WHERE last_error LIKE ? AND status IN ('failed', 'needs_login', 'needs_human_action', 'cancelled', 'draft')
+        `)
+        .run(MAYBE_PUBLIC_MESSAGE, `${start}%`);
     }
 
     const feedColumns = this.db.prepare("PRAGMA table_info(rss_feeds)").all() as Array<{ name?: string }>;
@@ -1188,6 +1201,29 @@ export class VesperaStore {
     return row ? this.mapJob(row) : undefined;
   }
 
+  /**
+   * Once, for the database of 1.13.0 or older. Those versions tried again without noting whether the post
+   * had been sent, and forgot that a post was out as soon as someone stopped it.
+   */
+  private markUnclearJobs(): void {
+    for (const job of this.listJobs()) {
+      if (job.status === "queued" && job.nextRetryAt) {
+        const reason = job.lastError?.replace(/ \(Auto-retry [^)]*\)$/, "") ?? "Unknown error";
+        const { message } = maybePublic(`An older version of Vespera did not note whether it had sent this post: ${reason}`);
+        this.saveJob({ ...job, status: "needs_human_action", nextRetryAt: undefined, lastError: message });
+      } else {
+        const lastError = this.messageFor(job, job.status, job.lastError);
+        if (lastError !== job.lastError) this.saveJob({ ...job, lastError });
+      }
+    }
+  }
+
+  /** The message to save with a new status. A post that was out counts as out, even if it was put back in the queue since. */
+  private messageFor(job: PublishJob, status: JobStatus, message: string | undefined): string | undefined {
+    const wasOut = this.listAttempts(job.id).some(({ outcome }) => outcome === "published" || outcome === "scheduled");
+    return messageAfterChange(wasOut ? { ...job, status: "published" } : job, status, message);
+  }
+
   getJobByIdempotencyKey(key: string): PublishJob | undefined {
     const row = this.db.prepare("SELECT * FROM jobs WHERE idempotency_key = ?").get(key) as Record<string, unknown> | undefined;
     return row ? this.mapJob(row) : undefined;
@@ -1326,17 +1362,19 @@ export class VesperaStore {
   ): PublishJob | undefined {
     const job = this.getJob(id);
     if (!job) return undefined;
+    const status = patch.status ?? job.status;
+    const lastError = patch.lastError === undefined ? job.lastError : patch.lastError ?? undefined;
     const updated: PublishJob = {
       ...job,
       title: patch.title ?? job.title,
-      status: patch.status ?? job.status,
+      status,
       targetDate: patch.targetDate ?? job.targetDate,
       publishAt: patch.publishAt ?? job.publishAt,
       publishNowIfPastSlot: patch.publishNowIfPastSlot ?? job.publishNowIfPastSlot,
       payload: patch.payload ? { ...job.payload, ...patch.payload } : job.payload,
       remoteId: patch.remoteId === undefined ? job.remoteId : patch.remoteId ?? undefined,
       remoteUrl: patch.remoteUrl === undefined ? job.remoteUrl : patch.remoteUrl ?? undefined,
-      lastError: patch.lastError === undefined ? job.lastError : patch.lastError ?? undefined,
+      lastError: status === job.status ? messageAfterChange(job, status, lastError) : this.messageFor(job, status, lastError),
       nextRetryAt: patch.nextRetryAt === undefined ? job.nextRetryAt : patch.nextRetryAt ?? undefined,
       attemptsCount: patch.attemptsCount !== undefined ? patch.attemptsCount : job.attemptsCount,
       confirmedAt: patch.confirmedAt ?? job.confirmedAt,
@@ -1424,10 +1462,13 @@ export class VesperaStore {
     const now = new Date().toISOString();
     let changed = 0;
     const stmt = this.db.prepare(
-      "UPDATE jobs SET status = 'cancelled', next_retry_at = NULL, updated_at = ? WHERE id = ? AND status <> 'published'",
+      "UPDATE jobs SET status = 'cancelled', next_retry_at = NULL, last_error = ?, updated_at = ? WHERE id = ? AND status <> 'published'",
     );
     for (const id of jobIds) {
-      changed += Number(stmt.run(now, id).changes ?? 0);
+      const job = this.getJob(id);
+      if (!job) continue;
+      const lastError = this.messageFor(job, "cancelled", job.lastError);
+      changed += Number(stmt.run(lastError ?? null, now, id).changes ?? 0);
     }
     return changed;
   }
@@ -1597,6 +1638,8 @@ export class VesperaStore {
     if (!Number.isFinite(breakEndMs)) return { newBreak, jobs: [] };
 
     const jobs = this.listJobs({ status: "queued" }).filter(job => {
+      // How its upload ends decides. On hold, a release would publish it again.
+      if (job.uploadingSince) return false;
       const askedAfterBreak = Date.parse(job.confirmedAt ?? job.createdAt) >= breakEndMs;
       return Date.parse(job.publishAt) <= breakEndMs && !askedAfterBreak;
     });
@@ -1676,7 +1719,8 @@ export class VesperaStore {
 
   cancelHeldJobs(jobIds: string[], nowIso = new Date().toISOString()): PublishJob[] {
     return this.changeHeldJobs(jobIds, job => {
-      const next: PublishJob = { ...job, status: "cancelled", nextRetryAt: undefined, updatedAt: nowIso };
+      const lastError = this.messageFor(job, "cancelled", job.lastError);
+      const next: PublishJob = { ...job, status: "cancelled", lastError, nextRetryAt: undefined, updatedAt: nowIso };
       this.recordHoldStep(next, "cancelled", "Cancelled while on hold.", nowIso);
       return next;
     });

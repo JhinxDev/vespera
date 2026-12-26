@@ -77,19 +77,27 @@ const MIME_MAP: Record<string, string> = {
   ".mov": "video/quicktime",
 };
 
+interface CallerKnows {
+  /** What the web app shows can be 30 seconds old, so it also sends the status that it shows. */
+  expectedStatus?: unknown;
+  /** True once someone was asked and wants a post out again that is out or may be out. */
+  publishAgain?: unknown;
+}
+
 /**
- * What the web app shows can be 30 seconds old, so it also sends the status that it shows. A page from
- * before that and other callers do not. Then a post that is out or may be out counts as news to them,
- * because it must not go out again just because someone did not know.
+ * A post must not go out again just because someone did not know that it is out. A page from before
+ * 1.13.0 sends no status at all. And a status alone does not show that a post may be public: that only
+ * changes the message next to it.
  */
-function isOutdated(job: PublishJob, body: { expectedStatus?: unknown }): boolean {
-  if (body.expectedStatus === undefined) return isOut(job) || mayBePublic(job);
-  return body.expectedStatus !== job.status;
+function isOutdated(job: PublishJob, body: CallerKnows, publishes: boolean): boolean {
+  if (!isOut(job) && !mayBePublic(job)) return body.expectedStatus !== undefined && body.expectedStatus !== job.status;
+  return body.expectedStatus !== job.status || (publishes && body.publishAgain !== true);
 }
 
 function describeOutdated(job: PublishJob): string {
   const now = mayBePublic(job) ? `'${job.status}' and may be public already` : `'${job.status}' now`;
-  return `this post is ${now}. Reload the page. Scripts have to send this status as expectedStatus.`;
+  const again = isOut(job) || mayBePublic(job) ? ", and publishAgain: true to publish it again" : "";
+  return `this post is ${now}. Reload the page. Scripts have to send this status as expectedStatus${again}.`;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -1446,7 +1454,8 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         // an old page, as long as Vespera does not know the post as out.
         const isSafe = !isOut(current) && ["cancelled", "draft", "published"].includes(nextStatus ?? "");
         const changesStatus = nextStatus !== undefined && nextStatus !== current.status;
-        if (changesStatus && !isSafe && isOutdated(current, body)) {
+        const publishes = nextStatus === "queued" || nextStatus === "running";
+        if (changesStatus && !isSafe && isOutdated(current, body, publishes)) {
           sendJson(res, 409, { ok: false, error: `Not saved: ${describeOutdated(current)}` });
           return;
         }
@@ -1488,10 +1497,11 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 404, { ok: false, error: "Job not found" });
           return;
         }
-        const body = await readStrictJson<{ dryRun?: boolean; headless?: boolean; expectedStatus?: unknown }>(req, [
+        const body = await readStrictJson<CallerKnows & { dryRun?: boolean; headless?: boolean }>(req, [
           "dryRun",
           "headless",
           "expectedStatus",
+          "publishAgain",
         ]);
         if (job.status === "held" && !body.dryRun) {
           sendJson(res, 409, { ok: false, error: HELD_POST_MESSAGE });
@@ -1501,7 +1511,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 409, { ok: false, error: `Not started: ${UPLOADING_MESSAGE}` });
           return;
         }
-        if (!body.dryRun && isOutdated(job, body)) {
+        if (!body.dryRun && isOutdated(job, body, true)) {
           sendJson(res, 409, { ok: false, error: `Not started: ${describeOutdated(job)}` });
           return;
         }

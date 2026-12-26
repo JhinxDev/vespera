@@ -129,7 +129,7 @@ async function main() {
     server.listen(config.port, config.host, () => {
       // Not before the port is ours. A start that fails, or a second one by mistake, must not touch the
       // queue, and it does not count as Vespera being back. No request is answered before this is done.
-      const recovered = store.recoverStaleRunningJobs();
+      const recovered = worker.recoverInterruptedUploads();
       if (recovered.length > 0) {
         console.warn(`[startup] Recovered ${recovered.length} stale 'running' job(s) to needs_human_action.`);
       }

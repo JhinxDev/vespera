@@ -309,6 +309,7 @@ test("HTTP server and MCP tools manage platforms, jobs, range media streaming, a
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         expectedStatus: "published",
+        publishAgain: true,
         status: "queued",
         remoteId: null,
         remoteUrl: null,

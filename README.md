@@ -130,7 +130,7 @@ In Docker, run a command inside the container, for example `docker compose exec 
 ## API & MCP Highlights
 
 - **Scheduler:** `GET /api/scheduler` and `POST /api/scheduler` (`{ enabled, runNow, dryRun }`)
-- **Posts:** `POST /api/jobs/:id/run` (`{ expectedStatus, dryRun }`), `PATCH` and `DELETE /api/jobs/:id`, and `POST /api/jobs/bulk` (`{ action, jobIds }`). `expectedStatus` is the status that you know. If the post has another one by now, the answer is `409` and nothing changes. A post that is out or may be public always needs it
+- **Posts:** `POST /api/jobs/:id/run` (`{ expectedStatus, publishAgain, dryRun }`), `PATCH` and `DELETE /api/jobs/:id`, and `POST /api/jobs/bulk` (`{ action, jobIds }`). `expectedStatus` is the status that you know. If the post has another one by now, the answer is `409` and nothing changes. A post that is out or may be public always needs it, and to publish it again also `publishAgain: true`
 - **Posts on Hold:** `GET /api/held-posts`, `POST /api/held-posts/release` and `POST /api/held-posts/cancel` (`{ jobIds: ["<id>"] }` or `{ all: true }`)
 - **Direct Media Upload:** `POST /api/media/upload?kind=video|cover&filename=<name>`
 - **Live Browser (KasmVNC, noVNC fallback):** `GET /api/live-browser`, `POST /api/live-browser/start`, `POST /api/live-browser/stop`, and `/live-browser/`

@@ -26,6 +26,9 @@ export function saysMaybePublic(message: string | undefined): boolean {
   return Boolean(message?.startsWith(MAYBE_PUBLIC_MESSAGE));
 }
 
+/** For a post that was out, and that someone then stopped in Vespera only. */
+export const STOPPED_HERE_MESSAGE = maybePublic("It was out already, and someone only stopped it in Vespera.").message;
+
 /** What went wrong, without the first line. For notes about the account instead of the post. */
 export function reasonOf(message: string): string {
   return saysMaybePublic(message) ? message.slice(MAYBE_PUBLIC_MESSAGE.length).trim() : message;
@@ -45,6 +48,17 @@ const STOPPED: JobStatus[] = ["failed", "needs_login", "needs_human_action", "ca
 export function mayBePublic(post: PublishJob): boolean {
   if (!STOPPED.includes(post.status)) return false;
   return saysMaybePublic(post.lastError) || Boolean(post.remoteId && !post.payload.remoteDeletedAt);
+}
+
+/**
+ * The saved message after someone gave a post another status. As long as the post is stopped, it keeps
+ * saying that it may be public. Not every platform tells Vespera an id, so nothing else would show it.
+ */
+export function messageAfterChange(post: PublishJob, status: JobStatus, message: string | undefined): string | undefined {
+  if (!STOPPED.includes(status)) return saysMaybePublic(message) ? undefined : message;
+  if (saysMaybePublic(post.lastError)) return post.lastError;
+  const wasOut = mayBePublic(post) || (isOut(post) && !post.payload.remoteDeletedAt);
+  return wasOut ? STOPPED_HERE_MESSAGE : message;
 }
 
 /** An answer like this says nothing about the post: the platform may have published it all the same. */

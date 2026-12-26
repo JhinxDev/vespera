@@ -14,7 +14,15 @@ import {
 import type { VesperaStore } from "./db.js";
 import { HELD_POST_MESSAGE } from "./held-posts.js";
 import { submitRedditPostViaOAuth } from "./oauth.js";
-import { isOut, maybePublic, reasonOf, saysMaybePublic, UPLOADING_MESSAGE } from "./publish-once.js";
+import {
+  isOut,
+  maybePublic,
+  mayBePublic,
+  reasonOf,
+  saysMaybePublic,
+  STOPPED_HERE_MESSAGE,
+  UPLOADING_MESSAGE,
+} from "./publish-once.js";
 import type {
   ExecutionResult,
   JobStatus,
@@ -122,9 +130,11 @@ export class PublishWorker {
       const updated: PublishJob = {
         ...job,
         // A dry run may find a problem, but it must not take a post off hold. And one that is out or on
-        // its way stays that way: as 'failed', the next retry of everything that failed would publish it again.
-        status: job.status === "held" || job.status === "running" || isOut(job) ? job.status : "failed",
-        lastError: integrity.reason,
+        // its way stays that way: as 'failed', the next retry of everything that failed would publish it
+        // again. The same goes for one that may be public, and that also keeps saying so.
+        status:
+          job.status === "held" || job.status === "running" || isOut(job) || mayBePublic(job) ? job.status : "failed",
+        lastError: mayBePublic(job) ? job.lastError : integrity.reason,
         attemptsCount: job.attemptsCount + 1,
         updatedAt: finishedAt,
       };
@@ -366,6 +376,8 @@ export class PublishWorker {
 
     const nextJob: PublishJob = {
       ...current,
+      // Someone may have deleted an earlier upload of it. This one is there.
+      payload: wentOut ? { ...current.payload, remoteDeletedAt: undefined, deletedRemoteId: undefined } : current.payload,
       status: result.status,
       remoteId: result.remoteId ?? job.remoteId,
       remoteUrl: result.remoteUrl ?? job.remoteUrl,
@@ -404,6 +416,24 @@ export class PublishWorker {
     );
 
     return result;
+  }
+
+  /**
+   * For the start of the server: marks the posts whose upload was cut off, and sends the same alert as
+   * for any other upload that broke off.
+   */
+  recoverInterruptedUploads(): PublishJob[] {
+    const recovered = this.store.recoverStaleRunningJobs();
+    for (const job of recovered) {
+      void dispatchWebhookEvent(this.store, "job.needs_human_action", {
+        jobId: job.id,
+        channelId: job.channelId,
+        platform: job.platform,
+        title: job.title,
+        message: formatFriendlyError(job.lastError),
+      }).catch(() => {});
+    }
+    return recovered;
   }
 
   async runDueJobs(options: WorkerRunOptions = {}): Promise<Array<{ jobId: string; platform: string; result: ExecutionResult }>> {
@@ -627,6 +657,7 @@ export class PublishWorker {
       const updatedJob: PublishJob = {
         ...job,
         status: params.markJobCancelled === false ? job.status : "cancelled",
+        lastError: job.lastError === STOPPED_HERE_MESSAGE ? undefined : job.lastError,
         evidencePaths,
         payload: {
           ...job.payload,
@@ -703,6 +734,28 @@ export class PublishWorker {
     }
   }
 
+  /** Why the video of this post must not be replaced now: an earlier new version is out or may be out. */
+  private describeEarlierReplacement(oldJob: PublishJob): string | undefined {
+    const copies = this.store
+      .listJobs({ channelId: oldJob.channelId, platform: "youtube" })
+      .filter(post => post.payload.replacesJobId === oldJob.id);
+    if (copies.some(post => post.uploadingSince)) {
+      return "The new video is being uploaded right now. Wait until that has ended.";
+    }
+    const unclear = copies.find(mayBePublic);
+    if (unclear) {
+      return `An earlier new version may be public already. Check YouTube. If it is not there, delete the post ${unclear.id} in Vespera and try again.`;
+    }
+    const { replacedByJobId, replacedByRemoteId, remoteDeletedAt } = oldJob.payload;
+    const isCopyKnown = Boolean(replacedByJobId && this.store.getJob(replacedByJobId));
+    const copy = copies.find(isOut);
+    const newId = copy ? copy.remoteId ?? `the post ${copy.id}` : isCopyKnown ? undefined : replacedByRemoteId;
+    if (!newId) return undefined;
+    return `This video was replaced already, by ${newId}. ${
+      remoteDeletedAt ? "Replace that one instead." : "The old one is still online. If it should go, delete it instead of replacing it again."
+    }`;
+  }
+
   private async uploadReplacement(
     params: Parameters<PublishWorker["replaceYouTubeVideo"]>[0],
   ): Promise<ReplaceVideoResult> {
@@ -726,14 +779,15 @@ export class PublishWorker {
         message: `Safe upload-first replace is currently supported for YouTube only (got '${oldJob.platform}').`,
       };
     }
-    if (oldJob.payload.remoteDeletedAt && oldJob.payload.replacedByRemoteId) {
+    const replacedAlready = this.describeEarlierReplacement(oldJob);
+    if (replacedAlready) {
       return {
         ok: false,
         status: "failed",
         oldJobId: oldJob.id,
         oldRemoteId: oldJob.remoteId,
-        oldVideoPreserved: false,
-        message: `This video was replaced already, by ${oldJob.payload.replacedByRemoteId}. Replace that one instead.`,
+        oldVideoPreserved: !oldJob.payload.remoteDeletedAt,
+        message: replacedAlready,
       };
     }
     const videoPath = params.videoPath.trim();
