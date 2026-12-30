@@ -153,7 +153,7 @@ export function PlatformIcon({
     return (
       <span
         className={`inline-flex shrink-0 items-center justify-center bg-[#0A66C2] text-white font-bold shadow-sm ${boxClass}`}
-        style={{ fontSize: Math.round(svgSize * 0.65) }}
+        style={{ fontSize: Math.max(12, Math.round(svgSize * 0.65)) }}
         title={title}
       >
         in
@@ -210,7 +210,7 @@ export function PlatformIcon({
     return (
       <span
         className={`inline-flex shrink-0 items-center justify-center bg-[#E60023] text-white font-bold shadow-sm ${boxClass}`}
-        style={{ fontSize: Math.round(svgSize * 0.72) }}
+        style={{ fontSize: Math.max(12, Math.round(svgSize * 0.72)) }}
         title={title}
       >
         P
@@ -228,7 +228,8 @@ export function PlatformIcon({
       className={`inline-flex shrink-0 items-center justify-center font-sans font-bold text-white shadow-sm ${boxClass}`}
       style={{
         backgroundColor: accent,
-        fontSize: Math.max(9, Math.round(svgSize * 0.56)),
+        fontSize: 12,
+        lineHeight: 1,
       }}
       title={title}
     >

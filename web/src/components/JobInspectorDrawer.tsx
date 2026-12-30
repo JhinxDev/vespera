@@ -1,17 +1,19 @@
-import { CheckCircle2, ChevronDown, ChevronRight, CirclePause, ExternalLink, Monitor, Play, RefreshCw, ShieldAlert, Trash2, Upload, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { CheckCircle2, ChevronDown, ChevronRight, CirclePause, Copy, ExternalLink, Monitor, Play, RefreshCw, ShieldAlert, Trash2, X } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, type MutableRefObject } from "react";
 import {
   api,
+  buildChannelZonedIso,
   diagnoseJobError,
-  formatBytesCompact,
   formatFriendlyError,
-  formatRelativeTime,
   mayBePublic,
   saysMaybePublic,
-  statusColorClasses,
+  uploadMedia,
+  copyTextSafely,
 } from "../api";
 import { usePauseAfterChange } from "../doubleClick";
-import { jobStatusLabel, statusDotClass } from "../jobGroups";
+import { instagramPostsComment } from "../followUp";
+import { formatBytes, formatRelativeTime } from "../format";
+import { isPausedJob, jobStatusLabel, listActiveAccounts, statusDotClass } from "../jobGroups";
 import type {
   BootstrapPayload,
   JobStatus,
@@ -21,11 +23,24 @@ import type {
   PublishJob,
   YouTubeVisibility,
 } from "../types";
+import { isWallTime, wallTimeOf } from "../zonedTime";
+import { AttemptHistory, isSafeEvidenceName, type History } from "./AttemptHistory";
 import { closeQuestion, ConfirmQuestion } from "./ConfirmQuestion";
+import { Dialog } from "./Dialog";
+import { Field } from "./Field";
 import { HeldPostsActions } from "./HeldPostsNotice";
 import { PlatformIcon } from "./PlatformIcon";
 import { PlatformBadge } from "./PlatformPill";
+import { StatusChip } from "./StatusChip";
 import type { NotifyFn } from "./ToastStack";
+import { cutForX, X_LIMIT, XCutNote } from "./XLimitNote";
+import { YouTubeActions } from "./YouTubeActions";
+
+/**
+ * Set while the open post has unsaved edits. Calling it asks whether to discard them, and `proceed` runs
+ * after a yes.
+ */
+export type LeaveGuard = MutableRefObject<((proceed: () => void) => void) | null>;
 
 interface Props {
   job: PublishJob | null;
@@ -38,6 +53,8 @@ interface Props {
   onOpenLiveBrowser?: (session: LiveBrowserSession) => void;
   onNotify?: NotifyFn;
   onUpdated: () => Promise<void>;
+  /** Lets the page around it ask before it takes the post away, such as on Back. */
+  leaveRef?: LeaveGuard;
 }
 
 const JOB_STATUS_OPTIONS: JobStatus[] = [
@@ -70,11 +87,55 @@ function describeAgain(job: PublishJob, platformName: string): string {
   return `It may be public already. Check that it is not on ${platformName} yet, or it goes out twice.`;
 }
 
-function isSafeEvidenceName(name?: string): name is string {
-  return Boolean(name && /^[a-zA-Z0-9._-]+$/.test(name));
+/** A list from the post. An edit through the API can leave plain text there, which must not break the drawer. */
+const joined = (value: unknown, separator: string) => (Array.isArray(value) ? value.join(separator) : typeof value === "string" ? value : "");
+
+/** The fields someone can edit, as they stand on the post. */
+function formOf(job: PublishJob, timeZone?: string) {
+  const { payload } = job;
+  const copy =
+    job.platform === "youtube"
+      ? payload.description ?? payload.caption ?? payload.postText
+      : job.platform === "x"
+        ? payload.postText ?? payload.caption ?? payload.description
+        : payload.caption ?? payload.description ?? payload.postText;
+  const when = wallTimeOf(job.publishAt, timeZone);
+  return {
+    title: payload.title ?? job.title,
+    copy: copy ?? "",
+    hashtags: joined(payload.hashtags, " "),
+    tags: joined(payload.tags, ", "),
+    category: payload.category ?? "",
+    videoLanguage: payload.videoLanguage ?? "",
+    visibility: payload.visibility ?? ("public" as YouTubeVisibility),
+    subreddit: payload.subreddit ?? "",
+    status: job.status,
+    date: when.date || job.targetDate,
+    time: when.time,
+    publishNowIfPastSlot: job.publishNowIfPastSlot,
+    aiDisclosure: payload.aiDisclosure ?? true,
+  };
 }
 
-export function JobInspectorDrawer({
+export function JobInspectorDrawer(props: Props) {
+  const ownGuard = useRef<((proceed: () => void) => void) | null>(null);
+  const leaveRef = props.leaveRef ?? ownGuard;
+  const { job, onClose } = props;
+  if (!job) return null;
+
+  const leave = (proceed: () => void) => (leaveRef.current ? leaveRef.current(proceed) : proceed());
+
+  return (
+    <Dialog label={`Inspect ${job.title}`} placement="right" onClose={() => leave(onClose)}>
+      {/* A new post starts with nothing left over from the one before. */}
+      <PostEditor key={job.id} {...props} job={job} leaveRef={leaveRef} leave={leave} />
+    </Dialog>
+  );
+}
+
+type Question = "delete" | "publish" | "save";
+
+function PostEditor({
   job,
   data,
   platformDef,
@@ -85,144 +146,150 @@ export function JobInspectorDrawer({
   onOpenLiveBrowser,
   onNotify,
   onUpdated,
-}: Props) {
-  const [attempts, setAttempts] = useState<PublishAttempt[]>([]);
-  const [title, setTitle] = useState("");
-  const [copy, setCopy] = useState("");
-  const [hashtags, setHashtags] = useState("");
-  const [tags, setTags] = useState("");
-  const [category, setCategory] = useState("");
-  const [videoLanguage, setVideoLanguage] = useState("");
-  const [visibility, setVisibility] = useState<YouTubeVisibility>("public");
-  const [subreddit, setSubreddit] = useState("");
-  const [status, setStatus] = useState<JobStatus>("queued");
-  const [targetDate, setTargetDate] = useState("");
-  const [publishAt, setPublishAt] = useState("");
-  const [publishNowIfPastSlot, setPublishNowIfPastSlot] = useState(true);
-  const [aiDisclosure, setAiDisclosure] = useState(true);
-  const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
+  leaveRef,
+  leave,
+}: Props & { job: PublishJob; leaveRef: LeaveGuard; leave: (proceed: () => void) => void }) {
+  const channel = data?.channels.find(c => c.id === job.channelId);
+  const timeZone = channel?.timezone;
+  const [saved, setSaved] = useState(() => ({ at: job.updatedAt, form: formOf(job, timeZone) }));
+  const [form, setForm] = useState(saved.form);
+  const [history, setHistory] = useState<History>("loading");
+  const [historyTry, setHistoryTry] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [lightboxShot, setLightboxShot] = useState<string | null>(null);
   const [showRawError, setShowRawError] = useState(false);
   const [replaceFile, setReplaceFile] = useState<File | null>(null);
-  const [replaceDeleteOld, setReplaceDeleteOld] = useState(true);
-  const [confirmRemoteDelete, setConfirmRemoteDelete] = useState(false);
-  const [question, setQuestion] = useState<{
-    about: "delete" | "publish" | "save";
-    jobId: string;
-    updatedAt: string;
-    askedAt: number;
-  } | null>(null);
-  const dialogRef = useRef<HTMLDivElement>(null);
-  const platformName = platformDef?.name ?? job?.platform.toUpperCase() ?? "";
-  // An answer counts only for the post it was asked for, and only as long as that post stays the same.
-  const asked = question?.jobId === job?.id && question?.updatedAt === job?.updatedAt ? question : null;
-  const deleteHint = job ? describeDelete(job, platformName) : "";
-  usePauseAfterChange(asked ? `${asked.askedAt} ${deleteHint}` : "");
+  const [uploaded, setUploaded] = useState<number | null>(null);
+  const [question, setQuestion] = useState<{ about: Question; updatedAt: string; askedAt: number } | null>(null);
+  const [discard, setDiscard] = useState<{ proceed: () => void; askedAt: number } | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const mounted = useRef(true);
 
-  useEffect(() => {
-    if (!job) return;
-    setTitle(job.payload.title ?? job.title);
-    const initialCopy =
-      job.platform === "youtube"
-        ? job.payload.description ?? job.payload.caption ?? job.payload.postText ?? ""
-        : job.platform === "x"
-          ? job.payload.postText ?? job.payload.caption ?? job.payload.description ?? ""
-          : job.payload.caption ?? job.payload.description ?? job.payload.postText ?? "";
-    setCopy(initialCopy);
-    setHashtags((job.payload.hashtags ?? []).join(" "));
-    setTags((job.payload.tags ?? []).join(", "));
-    setCategory(job.payload.category ?? "");
-    setVideoLanguage(job.payload.videoLanguage ?? "");
-    setVisibility(job.payload.visibility ?? "public");
-    setSubreddit(job.payload.subreddit ?? "");
-    setStatus(job.status);
-    setTargetDate(job.targetDate);
-    setPublishAt(job.publishAt);
-    setPublishNowIfPastSlot(job.publishNowIfPastSlot);
-    setAiDisclosure(job.payload.aiDisclosure ?? true);
-    setHasUnsavedEdits(false);
+  // Every refresh of the page brings a new copy. Only a post that really changed may replace what
+  // someone is typing.
+  if (saved.at !== job.updatedAt) {
+    const next = formOf(job, timeZone);
+    setSaved({ at: job.updatedAt, form: next });
+    setForm(next);
     setReplaceFile(null);
-    setReplaceDeleteOld(true);
-    setConfirmRemoteDelete(false);
+  }
 
-    api
-      .get<{ ok: boolean; attempts: PublishAttempt[] }>(`/api/jobs/${job.id}`)
-      .then(res => setAttempts(res.attempts ?? []))
-      .catch(() => setAttempts([]));
-    // Every refresh of the page brings a new copy. Only a post that really changed may replace what
-    // someone is typing.
-  }, [job?.id, job?.updatedAt]);
+  const dirty = replaceFile !== null || JSON.stringify(form) !== JSON.stringify(saved.form);
+  const platformName = platformDef?.name ?? job.platform.toUpperCase();
+  // An answer counts only as long as the post stays the same.
+  const asked = question?.updatedAt === job.updatedAt ? question : null;
+  const deleteHint = describeDelete(job, platformName);
+  usePauseAfterChange(asked ? `${asked.askedAt} ${deleteHint}` : "");
+  usePauseAfterChange(discard ? String(discard.askedAt) : "");
+  const paused = data ? isPausedJob(job, listActiveAccounts(data.channels)) : false;
+  const followUp = job.payload.followUpComment?.trim();
+  const commentPostedByInstagram = data
+    ? instagramPostsComment(data, job.channelId, channel?.connections.find(c => c.platform === job.platform))
+    : false;
 
-  // Saving or running a post changes it, so what came of that stays until another post is opened.
-  useEffect(() => setFeedback(null), [job?.id]);
+  useLayoutEffect(() => {
+    leaveRef.current = dirty ? proceed => setDiscard({ proceed, askedAt: performance.now() }) : null;
+    return () => {
+      leaveRef.current = null;
+    };
+  }, [dirty, leaveRef]);
 
   useEffect(() => {
-    if (!job) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [job, onClose]);
+  }, []);
 
-  if (!job) return null;
+  useEffect(() => {
+    let current = true;
+    api
+      .getFresh<{ attempts?: PublishAttempt[] }>(`/api/jobs/${job.id}`)
+      .then(res => current && setHistory(res.attempts ?? []))
+      .catch(() => current && setHistory("failed"));
+    return () => {
+      current = false;
+    };
+  }, [job.id, job.updatedAt, historyTry]);
+
+  function edit(patch: Partial<typeof form>) {
+    setForm(prev => ({ ...prev, ...patch }));
+    setFeedback(current => (current?.ok ? null : current));
+  }
+
+  /** What came of an action. If someone moved on to another post meanwhile, a toast says it. */
+  function report(ok: boolean, text: string) {
+    if (mounted.current) setFeedback({ ok, text });
+    else onNotify?.(ok ? "success" : "error", text);
+  }
+
+  const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+  async function copyFollowUp(text: string) {
+    if (await copyTextSafely(text)) onNotify?.("success", "Follow-up comment copied.");
+    else onNotify?.("error", "Copying failed. Select the text and copy it.");
+  }
 
   async function handleSave(publishAgain = false) {
-    if (!job) return;
+    const moved = form.date !== saved.form.date || form.time !== saved.form.time;
+    if (moved && !isWallTime(form)) {
+      setFeedback({ ok: false, text: "Choose a date and a time before saving." });
+      return;
+    }
     const wasOut = job.status === "published" || job.status === "scheduled" || mayBePublic(job);
-    if (status === "queued" && wasOut && !publishAgain) {
+    if (form.status === "queued" && wasOut && !publishAgain) {
       ask("save");
       return;
     }
     setBusy("save");
     setFeedback(null);
     try {
-      const parsedHashtags = hashtags
+      const hashtags = form.hashtags
         .split(/[\s,]+/)
         .map(t => t.trim())
         .filter(Boolean);
-      const parsedTags = tags
+      const tags = form.tags
         .split(",")
         .map(t => t.trim())
         .filter(Boolean);
       const copyPatch =
         job.platform === "youtube"
-          ? { description: copy }
+          ? { description: form.copy }
           : job.platform === "x"
-            ? { postText: copy.slice(0, 280) }
-            : { caption: copy };
+            ? { postText: cutForX(form.copy).kept }
+            : { caption: form.copy };
       const { notice } = await api.patch<{ notice?: string }>(`/api/jobs/${job.id}`, {
-        title,
-        targetDate,
-        publishAt,
-        publishNowIfPastSlot,
+        title: form.title,
+        // The calendar reads the date and the scheduler the time, so both come from the same two fields.
+        ...(isWallTime(form) && { targetDate: form.date }),
+        ...(moved && { publishAt: buildChannelZonedIso(form.date, form.time, timeZone) }),
+        publishNowIfPastSlot: form.publishNowIfPastSlot,
         // Only a status that someone picked. The one that was there before could put a post back in the
         // queue that has gone out in the meantime.
-        ...(status !== job.status && { status, expectedStatus: job.status }),
+        ...(form.status !== job.status && { status: form.status, expectedStatus: job.status }),
         ...(publishAgain && { publishAgain }),
-        ...(status !== job.status && (status === "queued" || status === "published") && { lastError: null, nextRetryAt: null }),
+        ...(form.status !== job.status &&
+          (form.status === "queued" || form.status === "published") && { lastError: null, nextRetryAt: null }),
         payload: {
-          title,
+          title: form.title,
           ...copyPatch,
-          hashtags: parsedHashtags,
-          ...(job.platform === "youtube"
-            ? {
-                tags: parsedTags,
-                category: category.trim() || undefined,
-                videoLanguage: videoLanguage.trim() || undefined,
-                visibility,
-              }
-            : {}),
-          subreddit: subreddit.trim() || undefined,
-          aiDisclosure,
+          hashtags,
+          // An empty string clears a field; a missing one would keep what the post has.
+          ...(job.platform === "youtube" && {
+            tags,
+            category: form.category.trim(),
+            videoLanguage: form.videoLanguage.trim(),
+            visibility: form.visibility,
+          }),
+          ...(hasSubreddit && { subreddit: form.subreddit.trim() }),
+          aiDisclosure: form.aiDisclosure,
         },
       });
       await onUpdated();
-      setFeedback(notice ? { ok: false, text: notice } : { ok: true, text: "Saved changes to job." });
+      report(!notice, notice ?? "Saved changes to job.");
     } catch (err) {
-      setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      report(false, messageOf(err));
       await onUpdated();
     } finally {
       setBusy(null);
@@ -230,7 +297,6 @@ export function JobInspectorDrawer({
   }
 
   async function handleOpenLiveBrowser() {
-    if (!job) return;
     setBusy("liveBrowser");
     setFeedback(null);
     try {
@@ -240,20 +306,19 @@ export function JobInspectorDrawer({
       });
       if (res.session && onOpenLiveBrowser) {
         onOpenLiveBrowser(res.session);
-        onClose();
+        // With unsaved edits the post stays open behind the browser.
+        if (!leaveRef.current) onClose();
       }
       await onUpdated();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setFeedback({ ok: false, text: msg });
-      onNotify?.("error", msg);
+      report(false, messageOf(err));
+      onNotify?.("error", messageOf(err));
     } finally {
       setBusy(null);
     }
   }
 
   async function handleRun(dryRun: boolean, publishAgain = false) {
-    if (!job) return;
     setBusy(dryRun ? "dryRun" : "run");
     setFeedback(null);
     try {
@@ -262,15 +327,15 @@ export function JobInspectorDrawer({
         result: { status: string; message: string };
         attempts?: PublishAttempt[];
       }>(`/api/jobs/${job.id}/run`, { dryRun, expectedStatus: job.status, ...(publishAgain && { publishAgain }) });
-      if (res.attempts) setAttempts(res.attempts);
+      if (res.attempts) setHistory(res.attempts);
       await onUpdated();
       const { status: outcome, message } = res.result;
-      setFeedback({
-        ok: outcome === "published" || outcome === "scheduled" || outcome === "queued",
-        text: saysMaybePublic(message) ? formatFriendlyError(message) : message,
-      });
+      report(
+        outcome === "published" || outcome === "scheduled" || outcome === "queued",
+        saysMaybePublic(message) ? formatFriendlyError(message) : message,
+      );
     } catch (err) {
-      setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      report(false, messageOf(err));
       await onUpdated();
     } finally {
       setBusy(null);
@@ -278,23 +343,19 @@ export function JobInspectorDrawer({
   }
 
   async function handleSkipSlot() {
-    if (!job) return;
-    const jobId = job.id;
-    const jobTitle = job.title;
-    const label = platformDef?.name ?? job.platform.toUpperCase();
     setBusy("skip");
     setFeedback(null);
     try {
-      const { notice } = await api.patch<{ notice?: string }>(`/api/jobs/${jobId}`, {
+      const { notice } = await api.patch<{ notice?: string }>(`/api/jobs/${job.id}`, {
         status: "cancelled",
         expectedStatus: job.status,
       });
       await onUpdated();
-      const text = notice ?? `Skipped ${label} slot for '${jobTitle}'.`;
-      setFeedback({ ok: !notice, text });
+      const text = notice ?? `Skipped ${platformName} slot for '${job.title}'.`;
+      report(!notice, text);
       onNotify?.(notice ? "warning" : "info", text);
     } catch (err) {
-      setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      report(false, messageOf(err));
       await onUpdated();
     } finally {
       setBusy(null);
@@ -302,31 +363,20 @@ export function JobInspectorDrawer({
   }
 
   async function handleDelete() {
-    if (!job) return;
     setBusy("delete");
     try {
       await api.del(`/api/jobs/${job.id}`);
       await onUpdated();
       onClose();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setFeedback({ ok: false, text: msg });
-      onNotify?.("error", msg);
+      report(false, messageOf(err));
+      onNotify?.("error", messageOf(err));
     } finally {
       setBusy(null);
     }
   }
 
-  function ask(about: "delete" | "publish" | "save") {
-    if (job) setQuestion({ about, jobId: job.id, updatedAt: job.updatedAt, askedAt: performance.now() });
-  }
-
-  function closeAsked(about: "delete" | "publish" | "save") {
-    closeQuestion(() => setQuestion(null), `inspector-${about}`, () => dialogRef.current?.focus());
-  }
-
   async function handleRemoteDelete() {
-    if (!job) return;
     setBusy("remoteDelete");
     setFeedback(null);
     try {
@@ -335,745 +385,624 @@ export function JobInspectorDrawer({
         result: { status: string; message: string };
         attempts?: PublishAttempt[];
       }>(`/api/jobs/${job.id}/delete-remote`, { confirm: true });
-      if (res.attempts) setAttempts(res.attempts);
-      setConfirmRemoteDelete(false);
+      if (res.attempts) setHistory(res.attempts);
       await onUpdated();
-      setFeedback({ ok: res.ok, text: res.result.message });
+      report(res.ok, res.result.message);
       onNotify?.(res.ok ? "success" : "error", res.result.message);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setFeedback({ ok: false, text: msg });
-      onNotify?.("error", msg);
+      report(false, messageOf(err));
+      onNotify?.("error", messageOf(err));
     } finally {
       setBusy(null);
     }
   }
 
-  async function handleReplaceVideo() {
-    if (!job || !replaceFile) return;
+  async function handleReplaceVideo(deleteOld: boolean) {
+    if (!replaceFile) return;
     setBusy("replace");
     setFeedback(null);
     try {
-      const uploadUrl = `/api/media/upload?kind=video&filename=${encodeURIComponent(replaceFile.name)}`;
-      const upRes = await fetch(uploadUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/octet-stream" },
-        body: replaceFile,
-      });
-      const upData = (await upRes.json()) as {
-        ok?: boolean;
-        error?: string;
-        path?: string;
-        sha256?: string;
-        bytes?: number;
-      };
-      if (!upRes.ok || !upData.ok || !upData.path) {
-        throw new Error(upData.error ?? `Upload failed (HTTP ${upRes.status}).`);
-      }
-
+      const media = await uploadMedia("video", replaceFile, { onProgress: setUploaded });
       const res = await api.post<{
         ok: boolean;
         result: { status: string; message: string; newRemoteUrl?: string };
       }>(`/api/jobs/${job.id}/replace-video`, {
-        videoPath: upData.path,
-        videoSha256: upData.sha256,
-        videoBytes: upData.bytes,
-        deleteOld: replaceDeleteOld,
+        videoPath: media.path,
+        videoSha256: media.sha256,
+        videoBytes: media.bytes,
+        deleteOld,
       });
       setReplaceFile(null);
       await onUpdated();
-      setFeedback({ ok: res.ok, text: res.result.message });
+      report(res.ok, res.result.message);
       onNotify?.(res.ok ? "success" : "error", res.result.message);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setFeedback({ ok: false, text: msg });
-      onNotify?.("error", msg);
+      report(false, messageOf(err));
+      onNotify?.("error", messageOf(err));
     } finally {
+      setUploaded(null);
       setBusy(null);
     }
   }
 
-  return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-[2px]" onClick={onClose}>
-      <div
-        ref={dialogRef}
-        tabIndex={-1}
-        role="dialog"
-        aria-label={`Inspect ${job.title}`}
-        onClick={e => e.stopPropagation()}
-        className="flex h-full w-full max-w-[460px] flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl outline-none"
-      >
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-4">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <PlatformBadge platformId={job.platform} platform={platformDef} size="md" />
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="truncate text-sm font-semibold">{job.handle}</span>
-                <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusColorClasses(job.status)}`}>
-                  {jobStatusLabel(job.status)}
-                </span>
-                {job.platform === "youtube" && job.payload.visibility && job.payload.visibility !== "public" && (
-                  <span className="rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
-                    {job.payload.visibility}
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-[var(--text-muted)] font-mono-num">
-                {job.channelId} · {job.episode} · {formatBytesCompact(job.videoBytes)}
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close inspector"
-            className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
+  function ask(about: Question) {
+    setQuestion({ about, updatedAt: job.updatedAt, askedAt: performance.now() });
+  }
 
-        {siblingJobs && siblingJobs.length > 1 && onSwitchJob && (
-          <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-5 py-2">
-            <span className="mr-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-              Platforms
-            </span>
-            {siblingJobs.map(sib => {
-              const pDef = platforms?.find(p => p.id === sib.platform);
-              const isCurrent = sib.id === job.id;
-              return (
-                <button
-                  key={sib.id}
-                  type="button"
-                  onClick={() => onSwitchJob(sib)}
-                  title={`${pDef?.name ?? sib.platform} (${sib.handle}) · ${jobStatusLabel(sib.status)}`}
-                  className={`vsp-transition inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium ${
-                    isCurrent
-                      ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--text-primary)] font-semibold"
-                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  <PlatformIcon platformId={sib.platform} platform={pDef} size="xs" />
-                  <span>{pDef?.shortCode ?? sib.platform.toUpperCase()}</span>
-                  <span className={`h-1.5 w-1.5 rounded-full ${statusDotClass(sib.status)}`} />
-                </button>
-              );
-            })}
+  const focusBody = () => bodyRef.current?.focus();
+  const closeAsked = (about: Question) => closeQuestion(() => setQuestion(null), `inspector-${about}`, focusBody);
+  const keepEditing = () => closeQuestion(() => setDiscard(null), "inspector-close", focusBody);
+
+  function discardEdits() {
+    if (!discard) return;
+    leaveRef.current = null;
+    setDiscard(null);
+    setForm(saved.form);
+    setReplaceFile(null);
+    discard.proceed();
+  }
+
+  const hasSubreddit = job.platform === "reddit" || Boolean(platformDef?.supportsSubreddit);
+  const textInput = "vsp-input vsp-field";
+
+  return (
+    <>
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-5 py-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <PlatformBadge platformId={job.platform} platform={platformDef} size="md" />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="truncate text-sm font-semibold">{job.handle}</span>
+              <StatusChip status={job.status} paused={paused} />
+              {job.platform === "youtube" && job.payload.visibility && job.payload.visibility !== "public" && (
+                <span className="rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-xs font-semibold capitalize text-[var(--text-warning)]">
+                  {job.payload.visibility}
+                </span>
+              )}
+            </div>
+            <p className="truncate text-xs tabular-nums text-[var(--text-muted)]">
+              {channel?.name ?? job.channelId} · {job.episode} ·{" "}
+              {job.videoBytes ? formatBytes(job.videoBytes) : job.videoPath ? "Video on the server" : "No video"}
+            </p>
+          </div>
+        </div>
+        <button type="button" id="inspector-close" onClick={() => leave(onClose)} aria-label="Close inspector" className="vsp-icon-button -mr-2">
+          <X className="h-4 w-4" aria-hidden="true" />
+        </button>
+      </div>
+
+      {siblingJobs && siblingJobs.length > 1 && onSwitchJob && (
+        <div
+          role="group"
+          aria-label="Platforms of this video"
+          className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-5 py-2"
+        >
+          {siblingJobs.map(sib => {
+            const pDef = platforms?.find(p => p.id === sib.platform);
+            const isCurrent = sib.id === job.id;
+            const name = `${pDef?.name ?? sib.platform} (${sib.handle}) · ${jobStatusLabel(sib.status)}`;
+            return (
+              <button
+                key={sib.id}
+                type="button"
+                aria-current={isCurrent || undefined}
+                onClick={() => !isCurrent && leave(() => onSwitchJob(sib))}
+                title={name}
+                className={`vsp-transition vsp-tap inline-flex min-h-7 items-center gap-1.5 rounded-lg border px-2 py-1 text-xs font-medium ${
+                  isCurrent
+                    ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--text-primary)] font-semibold"
+                    : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <PlatformIcon platformId={sib.platform} platform={pDef} size="xs" />
+                <span>{pDef?.shortCode ?? sib.platform.toUpperCase()}</span>
+                <span className={`h-1.5 w-1.5 rounded-full ${statusDotClass(sib.status)}`} aria-hidden="true" />
+                <span className="sr-only">{jobStatusLabel(sib.status)}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      <div ref={bodyRef} tabIndex={-1} className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 outline-none">
+        {job.videoPath ? (
+          <div className="h-[300px] overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-black">
+            <video
+              controls
+              preload="metadata"
+              poster={job.coverPath ? `/api/media/thumb/${job.id}?w=480` : undefined}
+              src={`/api/media/video/${job.id}`}
+              className="h-full w-full object-contain"
+            />
+          </div>
+        ) : job.coverPath ? (
+          <img
+            src={`/api/media/thumb/${job.id}?w=480`}
+            alt={`Cover of ${job.title}`}
+            className="mx-auto h-[240px] rounded-xl border border-[var(--border-subtle)] object-contain"
+          />
+        ) : null}
+
+        {job.remoteUrl && (
+          <a
+            href={job.remoteUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="vsp-tap flex items-center justify-between rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-[var(--text-success)] hover:bg-emerald-500/15"
+          >
+            <span className="truncate tabular-nums">{job.remoteUrl}</span>
+            <ExternalLink className="h-3.5 w-3.5 shrink-0 ml-2" aria-hidden="true" />
+          </a>
+        )}
+
+        {paused && (
+          <p className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+            <strong className="font-semibold text-[var(--text-primary)]">Paused.</strong> This account is switched off,
+            so the post does not go out. Turn it on under Channels.
+          </p>
+        )}
+
+        {job.status === "held" && data && (
+          <div className="flex items-start gap-2.5 rounded-xl border border-[var(--status-violet)]/40 bg-[var(--status-violet)]/8 p-3.5 text-[13px]">
+            <CirclePause className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-violet)]" aria-hidden="true" />
+            <HeldPostsActions
+              jobs={[job]}
+              data={data}
+              releaseNote={dirty ? "Save your changes below first, or they are lost." : undefined}
+              onNotify={(tone, text) => onNotify?.(tone, text)}
+              onRefresh={onUpdated}
+              onFocusLost={focusBody}
+            >
+              <p className="leading-relaxed text-[var(--text-secondary)]">
+                <strong className="font-semibold text-[var(--text-primary)]">This post is on hold.</strong> It was
+                overdue when Vespera came back, so it did not go out by itself. Check that it is not public yet, then
+                release or cancel it.
+              </p>
+            </HeldPostsActions>
           </div>
         )}
 
-        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
-          {job.videoPath ? (
-            <div className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-black">
-              <video
-                key={job.id}
-                controls
-                preload="metadata"
-                poster={job.coverPath ? `/api/media/thumb/${job.id}` : undefined}
-                src={`/api/media/video/${job.id}`}
-                className="mx-auto max-h-[300px] w-full object-contain"
-              />
-            </div>
-          ) : job.coverPath ? (
-            <img
-              src={`/api/media/thumb/${job.id}`}
-              alt={job.title}
-              className="mx-auto max-h-[240px] rounded-xl border border-[var(--border-subtle)] object-cover"
-            />
-          ) : null}
+        {job.nextRetryAt && job.status === "queued" && Date.parse(job.nextRetryAt) > Date.now() && (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-xs text-[var(--text-info)]">
+            <span>
+              <strong>Auto-retry scheduled</strong> ({formatRelativeTime(job.nextRetryAt)} · attempt {job.attemptsCount}/3)
+            </span>
+            <button type="button" disabled={busy !== null} onClick={() => void handleRun(false)} className="vsp-button">
+              Retry Now
+            </button>
+          </div>
+        )}
 
-          {job.remoteUrl && (
-            <a
-              href={job.remoteUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="flex items-center justify-between rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400 hover:bg-emerald-500/15"
-            >
-              <span className="truncate tabular-nums">{job.remoteUrl}</span>
-              <ExternalLink className="h-3.5 w-3.5 shrink-0 ml-2" />
-            </a>
-          )}
-
-          {job.status === "held" && data && (
-            <div className="flex items-start gap-2.5 rounded-xl border border-[var(--status-violet)]/40 bg-[var(--status-violet)]/8 p-3.5 text-[13px]">
-              <CirclePause className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-violet)]" aria-hidden="true" />
-              <HeldPostsActions
-                key={job.id}
-                jobs={[job]}
-                data={data}
-                releaseNote={hasUnsavedEdits ? "Save your changes below first, or they are lost." : undefined}
-                onNotify={(tone, text) => onNotify?.(tone, text)}
-                onRefresh={onUpdated}
-                onFocusLost={() => dialogRef.current?.focus()}
-              >
-                <p className="leading-relaxed text-[var(--text-secondary)]">
-                  <strong className="font-semibold text-[var(--text-primary)]">This post is on hold.</strong> It was
-                  overdue when Vespera came back, so it did not go out by itself. Check that it is not public yet, then
-                  release or cancel it.
-                </p>
-              </HeldPostsActions>
-            </div>
-          )}
-
-          {job.nextRetryAt && job.status === "queued" && Date.parse(job.nextRetryAt) > Date.now() && (
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-3 py-2 text-xs text-indigo-200">
-              <span>
-                <strong>Auto-retry scheduled</strong> ({formatRelativeTime(job.nextRetryAt)} · attempt {job.attemptsCount}/3)
-              </span>
-              <button
-                type="button"
-                disabled={busy !== null}
-                onClick={() => void handleRun(false)}
-                className="rounded-lg bg-indigo-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-400 disabled:opacity-50"
-              >
-                Retry Now
-              </button>
-            </div>
-          )}
-
-          {job.lastError && (() => {
-            const diagnosis = diagnoseJobError(job);
-            const liveSiblings = (siblingJobs ?? []).filter(s => s.id !== job.id && s.status === "published");
-            const latestShot =
-              attempts.find(a => isSafeEvidenceName(a.screenshotFile))?.screenshotFile ??
-              [...(job.evidencePaths ?? [])].reverse().find(p => isSafeEvidenceName(p));
-            const pLabel = platformDef?.name ?? job.platform.toUpperCase();
-            return (
-              <div className="space-y-3 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs text-rose-200">
-                {liveSiblings.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-300">
-                    <span>
-                      Live on {liveSiblings.map(s => platforms?.find(p => p.id === s.platform)?.name ?? s.platform).join(", ")}
-                    </span>
-                    <span className="text-emerald-200/80">· Only {pLabel} needs attention</span>
-                  </div>
-                )}
-                <div className="flex items-start gap-2.5">
-                  <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-rose-400" />
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    <div className="text-[13px] font-semibold text-rose-100">
-                      {diagnosis?.headline ?? formatFriendlyError(job.lastError)}
-                    </div>
-                    {diagnosis?.detail && (
-                      <p className="text-xs leading-relaxed text-rose-200/90">{diagnosis.detail}</p>
-                    )}
-                    {diagnosis && diagnosis.nextSteps.length > 0 && job.status !== "held" && (
-                      <ol className="list-decimal space-y-1 pl-4 text-xs text-rose-100/90">
-                        {diagnosis.nextSteps.map((step, idx) => (
-                          <li key={idx}>{step}</li>
-                        ))}
-                      </ol>
-                    )}
-                  </div>
+        {job.lastError && (() => {
+          const diagnosis = diagnoseJobError(job);
+          const liveSiblings = (siblingJobs ?? []).filter(s => s.id !== job.id && s.status === "published");
+          const latestShot =
+            (Array.isArray(history) ? history.find(a => isSafeEvidenceName(a.screenshotFile))?.screenshotFile : undefined) ??
+            [...(job.evidencePaths ?? [])].reverse().find(p => isSafeEvidenceName(p));
+          return (
+            <div className="space-y-3 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs text-[var(--text-secondary)]">
+              {liveSiblings.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 font-medium text-[var(--text-success)]">
+                  <span>
+                    Live on {liveSiblings.map(s => platforms?.find(p => p.id === s.platform)?.name ?? s.platform).join(", ")}
+                  </span>
+                  <span>· Only {platformName} needs attention</span>
                 </div>
-
-                {latestShot && (
-                  <div className="overflow-hidden rounded-lg border border-rose-500/25 bg-black/50">
-                    <button
-                      type="button"
-                      onClick={() => setLightboxShot(`/api/evidence/${latestShot}`)}
-                      className="group relative block w-full text-left"
-                    >
-                      <img
-                        src={`/api/evidence/${latestShot}`}
-                        alt={`Latest ${pLabel} failure screenshot`}
-                        className="max-h-36 w-full object-cover object-top"
-                      />
-                      <div className="flex items-center justify-between bg-black/75 px-2.5 py-1.5 text-[11px] text-rose-100">
-                        <span>Latest browser capture ({latestShot})</span>
-                        <span className="font-semibold text-[var(--accent-hover)] group-hover:underline">Expand →</span>
-                      </div>
-                    </button>
+              )}
+              <div className="flex items-start gap-2.5">
+                <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-[var(--text-danger)]" aria-hidden="true" />
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="text-[13px] font-semibold text-[var(--text-danger)]">
+                    {diagnosis?.headline ?? formatFriendlyError(job.lastError)}
                   </div>
-                )}
-
-                {job.status !== "held" && (
-                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                    {(diagnosis?.suggestRetry ?? true) && (
-                      <button
-                        type="button"
-                        disabled={busy !== null}
-                        onClick={() => void handleRun(false)}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
-                      >
-                        <RefreshCw className={`h-3.5 w-3.5 ${busy === "run" ? "animate-spin" : ""}`} />
-                        {busy === "run" ? `Retrying ${pLabel}...` : `Retry ${pLabel} Now`}
-                      </button>
-                    )}
-                    {onOpenLiveBrowser && (job.status === "failed" || job.status === "needs_human_action" || job.status === "needs_login") && (
-                      <button
-                        type="button"
-                        disabled={busy !== null}
-                        onClick={() => void handleOpenLiveBrowser()}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
-                      >
-                        <Monitor className="h-3.5 w-3.5" />
-                        {busy === "liveBrowser" ? "Starting Live Browser..." : `Open ${pLabel} in Live Browser`}
-                      </button>
-                    )}
-                    {job.status !== "cancelled" && (
-                      <button
-                        type="button"
-                        disabled={busy !== null}
-                        onClick={() => void handleSkipSlot()}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/35 bg-black/25 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-60"
-                      >
-                        {busy === "skip" ? "Skipping..." : `Skip ${pLabel} Slot`}
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                <div className="border-t border-rose-500/20 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowRawError(v => !v)}
-                    className="inline-flex items-center gap-1 text-xs text-rose-300/80 hover:text-rose-200"
-                  >
-                    {showRawError ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                    Technical details
-                  </button>
-                  {showRawError && (
-                    <pre className="mt-1.5 max-h-32 overflow-auto rounded bg-black/45 p-2 font-mono text-[11px] whitespace-pre-wrap text-rose-200/90">
-                      {job.lastError}
-                    </pre>
+                  {diagnosis?.detail && <p className="leading-relaxed">{diagnosis.detail}</p>}
+                  {diagnosis && diagnosis.nextSteps.length > 0 && job.status !== "held" && (
+                    <ol className="list-decimal space-y-1 pl-4">
+                      {diagnosis.nextSteps.map((step, idx) => (
+                        <li key={idx}>{step}</li>
+                      ))}
+                    </ol>
                   )}
                 </div>
               </div>
-            );
-          })()}
 
+              {latestShot && (
+                <button
+                  type="button"
+                  onClick={() => setLightboxShot(`/api/evidence/${latestShot}`)}
+                  className="group block w-full overflow-hidden rounded-lg border border-rose-500/25 text-left"
+                >
+                  <img
+                    src={`/api/evidence/${latestShot}`}
+                    alt={`Latest ${platformName} failure screenshot`}
+                    className="h-36 w-full object-cover object-top"
+                  />
+                  <span className="flex items-center justify-between gap-2 bg-black/75 px-2.5 py-1.5 text-white">
+                    <span className="truncate">Latest browser capture ({latestShot})</span>
+                    <span className="shrink-0 font-semibold group-hover:underline">Expand</span>
+                  </span>
+                </button>
+              )}
+
+              {job.status !== "held" && (
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  {(diagnosis?.suggestRetry ?? true) && (
+                    <button type="button" disabled={busy !== null} onClick={() => void handleRun(false)} className="vsp-button-primary">
+                      <RefreshCw className={`h-3.5 w-3.5 ${busy === "run" ? "animate-spin" : ""}`} aria-hidden="true" />
+                      {busy === "run" ? `Retrying ${platformName}...` : `Retry ${platformName} Now`}
+                    </button>
+                  )}
+                  {onOpenLiveBrowser && (job.status === "failed" || job.status === "needs_human_action" || job.status === "needs_login") && (
+                    <button type="button" disabled={busy !== null} onClick={() => void handleOpenLiveBrowser()} className="vsp-button">
+                      <Monitor className="h-3.5 w-3.5" aria-hidden="true" />
+                      {busy === "liveBrowser" ? "Starting Live Browser..." : `Open ${platformName} in Live Browser`}
+                    </button>
+                  )}
+                  {job.status !== "cancelled" && (
+                    <button type="button" disabled={busy !== null} onClick={() => void handleSkipSlot()} className="vsp-button text-[var(--text-danger)]">
+                      {busy === "skip" ? "Skipping..." : `Skip ${platformName} Slot`}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="border-t border-rose-500/20 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowRawError(v => !v)}
+                  aria-expanded={showRawError}
+                  className="vsp-tap inline-flex min-h-7 items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  {showRawError ? <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /> : <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />}
+                  Technical details
+                </button>
+                {showRawError && (
+                  <pre className="mt-1.5 max-h-32 overflow-auto rounded bg-[var(--bg-canvas)] p-2 text-xs whitespace-pre-wrap">
+                    {job.lastError}
+                  </pre>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+        <div role="status">
           {feedback && (
             <div
               className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
                 feedback.ok
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                  : "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-[var(--text-success)]"
+                  : "border-rose-500/30 bg-rose-500/10 text-[var(--text-danger)]"
               }`}
             >
-              <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+              {feedback.ok ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+              ) : (
+                <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+              )}
               <span>{feedback.text}</span>
             </div>
           )}
+        </div>
 
-          <div
-            className="space-y-3"
-            onChange={() => {
-              setHasUnsavedEdits(true);
-              setFeedback(current => (current?.ok ? null : current));
-            }}
-          >
-            <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">Title / Hook</label>
-              <input
-                type="text"
-                value={title}
-                onChange={e => setTitle(e.target.value)}
-                className="vsp-input w-full rounded-lg px-3 py-2 text-sm"
-              />
-            </div>
+        <div className="space-y-3">
+          <Field label="Title / Hook">
+            {control => (
+              <input {...control} type="text" value={form.title} onChange={e => edit({ title: e.target.value })} className={textInput} />
+            )}
+          </Field>
 
-            <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">Caption / Description</label>
-              <textarea
-                rows={4}
-                value={copy}
-                onChange={e => setCopy(e.target.value)}
-                className="vsp-input w-full rounded-lg px-3 py-2 text-sm leading-relaxed"
-              />
-            </div>
+          <div>
+            <Field
+              label="Caption / Description"
+              aside={job.platform === "x" ? `${form.copy.length} / ${X_LIMIT}` : undefined}
+            >
+              {control => (
+                <textarea
+                  {...control}
+                  rows={4}
+                  value={form.copy}
+                  onChange={e => edit({ copy: e.target.value })}
+                  className={`${textInput} leading-relaxed`}
+                />
+              )}
+            </Field>
+            {job.platform === "x" && <XCutNote text={form.copy} />}
+          </div>
 
-            <div className="grid grid-cols-3 gap-2.5">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">Status</label>
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+            <Field label="Status" className="col-span-2 sm:col-span-1">
+              {control => (
                 <select
+                  {...control}
                   aria-label="Job status"
-                  value={status}
-                  onChange={e => setStatus(e.target.value as JobStatus)}
-                  className="vsp-input w-full rounded-lg px-2.5 py-2 text-xs"
+                  value={form.status}
+                  onChange={e => edit({ status: e.target.value as JobStatus })}
+                  className={textInput}
                 >
                   {/* Only a release puts a held post back in the queue. */}
-                  {JOB_STATUS_OPTIONS.map(opt => (job.status === "held" && opt === "queued" ? "held" : opt)).map(opt => (
-                    <option key={opt} value={opt}>
-                      {jobStatusLabel(opt)}
-                    </option>
-                  ))}
+                  {[...new Set([job.status, ...JOB_STATUS_OPTIONS])]
+                    .filter(opt => !(job.status === "held" && opt === "queued"))
+                    .map(opt => (
+                      <option key={opt} value={opt}>
+                        {jobStatusLabel(opt)}
+                      </option>
+                    ))}
                 </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">Target Date</label>
-                <input
-                  type="date"
-                  value={targetDate}
-                  onChange={e => setTargetDate(e.target.value)}
-                  className="vsp-input w-full rounded-lg px-2.5 py-2 text-xs font-mono-num"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">Publish Slot ISO</label>
-                <input
-                  type="text"
-                  value={publishAt}
-                  onChange={e => setPublishAt(e.target.value)}
-                  className="vsp-input w-full rounded-lg px-2.5 py-2 text-xs font-mono-num"
-                />
-              </div>
-            </div>
+              )}
+            </Field>
+            <Field label="Date" error={form.date ? undefined : "Enter a full date."}>
+              {control => (
+                <input {...control} type="date" value={form.date} onChange={e => edit({ date: e.target.value })} className={textInput} />
+              )}
+            </Field>
+            <Field label="Time" error={form.time || !saved.form.time ? undefined : "Enter a full time."}>
+              {control => (
+                <input {...control} type="time" value={form.time} onChange={e => edit({ time: e.target.value })} className={textInput} />
+              )}
+            </Field>
+          </div>
+          {timeZone && <p className="-mt-1.5 text-xs text-[var(--text-muted)]">Date and time in {timeZone.replace(/_/g, " ")}.</p>}
 
-            {job.platform === "youtube" && (
-              <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  YouTube Studio Metadata
-                </div>
-                <div>
-                  <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">Tags (comma-separated)</label>
+          {job.platform === "youtube" && (
+            <fieldset className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
+              <legend className="sr-only">YouTube Studio metadata</legend>
+              <p className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]" aria-hidden="true">
+                YouTube Studio metadata
+              </p>
+              <Field label="Tags (comma-separated)">
+                {control => (
                   <input
+                    {...control}
                     type="text"
                     placeholder="coding, docker, shorts"
-                    value={tags}
-                    onChange={e => setTags(e.target.value)}
-                    className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                    value={form.tags}
+                    onChange={e => edit({ tags: e.target.value })}
+                    className={textInput}
                   />
-                </div>
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                  <div>
-                    <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">Category</label>
+                )}
+              </Field>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                <Field label="Category">
+                  {control => (
                     <input
+                      {...control}
                       type="text"
                       placeholder="Science & Technology"
-                      value={category}
-                      onChange={e => setCategory(e.target.value)}
-                      className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                      value={form.category}
+                      onChange={e => edit({ category: e.target.value })}
+                      className={textInput}
                     />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">Video Language</label>
+                  )}
+                </Field>
+                <Field label="Video Language">
+                  {control => (
                     <input
+                      {...control}
                       type="text"
                       placeholder="English"
-                      value={videoLanguage}
-                      onChange={e => setVideoLanguage(e.target.value)}
-                      className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                      value={form.videoLanguage}
+                      onChange={e => edit({ videoLanguage: e.target.value })}
+                      className={textInput}
                     />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">Visibility</label>
+                  )}
+                </Field>
+                <Field label="Visibility">
+                  {control => (
                     <select
+                      {...control}
                       aria-label="YouTube visibility"
-                      value={visibility}
-                      onChange={e => setVisibility(e.target.value as YouTubeVisibility)}
-                      className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                      value={form.visibility}
+                      onChange={e => edit({ visibility: e.target.value as YouTubeVisibility })}
+                      className={textInput}
                     >
                       <option value="public">Public</option>
                       <option value="unlisted">Unlisted</option>
                       <option value="private">Private</option>
                     </select>
-                  </div>
-                </div>
+                  )}
+                </Field>
               </div>
-            )}
+            </fieldset>
+          )}
 
-            <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">Hashtags</label>
+          <Field label="Hashtags">
+            {control => (
               <input
+                {...control}
                 type="text"
                 placeholder="#shorts #history"
-                value={hashtags}
-                onChange={e => setHashtags(e.target.value)}
-                className="vsp-input w-full rounded-lg px-3 py-2 text-xs"
+                value={form.hashtags}
+                onChange={e => edit({ hashtags: e.target.value })}
+                className={textInput}
               />
-            </div>
+            )}
+          </Field>
 
-            {(job.platform === "reddit" || platformDef?.supportsSubreddit) && (
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">Subreddit</label>
+          {followUp && (
+            <div className="vsp-subcard space-y-1.5 rounded-lg p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <p className="font-semibold text-[var(--text-primary)]">Follow-up comment</p>
+                <button type="button" onClick={() => void copyFollowUp(followUp)} className="vsp-button min-h-7 px-2.5 py-1 text-xs">
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  Copy
+                </button>
+              </div>
+              <p className="whitespace-pre-wrap break-words text-[13px] text-[var(--text-primary)]">{followUp}</p>
+              <p className="text-[var(--text-muted)]">
+                {commentPostedByInstagram
+                  ? "Instagram posts it as the first comment, together with the post."
+                  : "Vespera does not post this. Copy it and post it yourself."}
+              </p>
+            </div>
+          )}
+
+          {hasSubreddit && (
+            <Field label="Subreddit">
+              {control => (
                 <input
+                  {...control}
                   type="text"
                   placeholder="r/videos"
-                  value={subreddit}
-                  onChange={e => setSubreddit(e.target.value)}
-                  className="vsp-input w-full rounded-lg px-3 py-2 text-xs"
+                  value={form.subreddit}
+                  onChange={e => edit({ subreddit: e.target.value })}
+                  className={textInput}
                 />
-              </div>
-            )}
-
-            <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={publishNowIfPastSlot}
-                onChange={e => setPublishNowIfPastSlot(e.target.checked)}
-                className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
-              />
-              Publish immediately if scheduled slot has passed
-            </label>
-
-            <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={aiDisclosure}
-                onChange={e => setAiDisclosure(e.target.checked)}
-                className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
-              />
-              Mark Altered / AI-Generated Content disclosure where supported
-            </label>
-          </div>
-
-          {job.platform === "youtube" && job.payload.remoteDeletedAt && (
-            <div className="vsp-subcard rounded-xl px-3.5 py-2.5 text-xs text-[var(--text-secondary)]">
-              <span className="font-semibold text-[var(--text-primary)]">Deleted from YouTube</span>
-              <span className="tabular-nums text-[var(--text-muted)]">
-                {" · "}{job.payload.remoteDeletedAt.slice(0, 10)}
-                {job.payload.deletedRemoteId ? ` (${job.payload.deletedRemoteId})` : ""}
-              </span>
-              {job.payload.replacedByRemoteId && (
-                <div className="mt-1 text-xs text-[var(--text-muted)]">
-                  Replaced by{" "}
-                  <a
-                    href={`https://youtu.be/${job.payload.replacedByRemoteId}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="font-medium text-[var(--accent-primary)] hover:underline"
-                  >
-                    https://youtu.be/{job.payload.replacedByRemoteId}
-                  </a>
-                </div>
               )}
-            </div>
+            </Field>
           )}
 
-          {job.platform === "youtube"
-            && job.remoteId
-            && !job.payload.remoteDeletedAt
-            && (job.status === "published" || job.status === "scheduled") && (
-              <div className="vsp-subcard space-y-3 rounded-xl p-3.5">
-                <div className="flex items-center justify-between gap-2">
-                  <h4 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                    YouTube Live Actions
-                  </h4>
-                  <span className="tabular-nums text-xs text-[var(--text-muted)]">{job.remoteId}</span>
-                </div>
+          <label className="vsp-check">
+            <input
+              type="checkbox"
+              checked={form.publishNowIfPastSlot}
+              onChange={e => edit({ publishNowIfPastSlot: e.target.checked })}
+            />
+            Publish immediately if scheduled slot has passed
+          </label>
 
-                <div className="space-y-2">
-                  <label className="block text-xs font-medium text-[var(--text-secondary)]">
-                    Safe Upload-First Replace
-                  </label>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]">
-                      <Upload className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                      <span className="max-w-[180px] truncate">{replaceFile ? replaceFile.name : "Choose replacement video"}</span>
-                      <input
-                        type="file"
-                        accept=".mp4,.mov,.webm,.m4v"
-                        className="sr-only"
-                        onChange={e => setReplaceFile(e.target.files?.[0] ?? null)}
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      disabled={busy !== null || !replaceFile}
-                      onClick={handleReplaceVideo}
-                      className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-45"
-                    >
-                      {busy === "replace" ? "Replacing..." : "Upload & Replace"}
-                    </button>
-                  </div>
-                  <label className="flex cursor-pointer select-none items-center gap-2 text-xs text-[var(--text-secondary)]">
-                    <input
-                      type="checkbox"
-                      checked={replaceDeleteOld}
-                      onChange={e => setReplaceDeleteOld(e.target.checked)}
-                      className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
-                    />
-                    Delete previous YouTube video after new upload succeeds
-                  </label>
-                </div>
-
-                <div className="border-t border-[var(--border-subtle)] pt-2.5">
-                  {!confirmRemoteDelete ? (
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() => setConfirmRemoteDelete(true)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      Delete from YouTube
-                    </button>
-                  ) : (
-                    <div className="space-y-2 rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs">
-                      <p className="text-rose-200">
-                        Permanently delete <span className="font-semibold tabular-nums">{job.remoteId}</span> from YouTube? This cannot be undone.
-                      </p>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={busy !== null}
-                          onClick={handleRemoteDelete}
-                          className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
-                        >
-                          {busy === "remoteDelete" ? "Deleting..." : "Confirm Delete Forever"}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy !== null}
-                          onClick={() => setConfirmRemoteDelete(false)}
-                          className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-          <div className="border-t border-[var(--border-subtle)] pt-3">
-            <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-              Execution History ({attempts.length})
-            </h4>
-            {attempts.length === 0 ? (
-              <p className="text-xs text-[var(--text-muted)]">No execution attempts recorded yet.</p>
-            ) : (
-              <div className="space-y-2">
-                {attempts.map(att => (
-                  <div key={att.id} className="vsp-subcard rounded-lg p-2.5 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono-num font-semibold text-[var(--text-primary)]">{att.outcome}</span>
-                      <span className="text-[11px] text-[var(--text-muted)] font-mono-num">
-                        {att.finishedAt.slice(0, 19).replace("T", " ")}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-[var(--text-secondary)]">{att.message}</p>
-                    {isSafeEvidenceName(att.screenshotFile) && (
-                      <button
-                        type="button"
-                        onClick={() => setLightboxShot(`/api/evidence/${att.screenshotFile}`)}
-                        className="mt-1.5 text-[11px] font-medium text-[var(--accent-primary)] hover:underline"
-                      >
-                        View screenshot evidence ({att.screenshotFile})
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+          <label className="vsp-check">
+            <input type="checkbox" checked={form.aiDisclosure} onChange={e => edit({ aiDisclosure: e.target.checked })} />
+            Mark Altered / AI-Generated Content disclosure where supported
+          </label>
         </div>
 
-        {asked?.about === "delete" && (
-          <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
-            <ConfirmQuestion
-              key={asked.askedAt}
-              title="Delete this post?"
-              confirmLabel={busy === "delete" ? "Deleting..." : "Delete post"}
-              keepLabel="Keep post"
-              keepFirst
-              isDanger
-              busy={busy !== null}
-              askedAt={asked.askedAt}
-              onConfirm={() => void handleDelete().then(() => closeAsked("delete"))}
-              onKeep={() => closeAsked("delete")}
-            >
-              {deleteHint}
-            </ConfirmQuestion>
-          </div>
-        )}
-        {asked?.about === "publish" && (
-          <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
-            <ConfirmQuestion
-              key={asked.askedAt}
-              title="Publish this post again?"
-              confirmLabel={busy === "run" ? "Publishing..." : "Publish again"}
-              keepLabel="Do not publish"
-              busy={busy !== null}
-              askedAt={asked.askedAt}
-              onConfirm={() => void handleRun(false, true).then(() => closeAsked("publish"))}
-              onKeep={() => closeAsked("publish")}
-            >
-              {describeAgain(job, platformName)}
-            </ConfirmQuestion>
-          </div>
-        )}
-        {asked?.about === "save" && (
-          <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
-            <ConfirmQuestion
-              key={asked.askedAt}
-              title="Put this post back in the queue?"
-              confirmLabel={busy === "save" ? "Saving..." : "Put in queue"}
-              keepLabel="Do not publish"
-              keepFirst
-              busy={busy !== null}
-              askedAt={asked.askedAt}
-              onConfirm={() => void handleSave(true).then(() => closeAsked("save"))}
-              onKeep={() => closeAsked("save")}
-            >
-              {describeAgain(job, platformName)}
-            </ConfirmQuestion>
-          </div>
-        )}
-        <div
-          hidden={asked !== null}
-          className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5"
-        >
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              id="inspector-save"
-              disabled={busy !== null}
-              onClick={() => void handleSave()}
-              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
-            >
-              {busy === "save" ? "Saving..." : "Save"}
-            </button>
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => handleRun(true)}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3 w-3 ${busy === "dryRun" ? "animate-spin" : ""}`} />
-              Dry-Run
-            </button>
-            <button
-              type="button"
-              id="inspector-delete"
-              disabled={busy !== null}
-              onClick={() => ask("delete")}
-              aria-label="Delete post"
-              className="rounded-lg border border-rose-500/30 px-2.5 py-1.5 text-xs text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
-          </div>
-          {/* A post that is out or on its way would go out a second time. Whoever wants that sets it back to queued first. */}
-          {job.status !== "held" && job.status !== "scheduled" && job.status !== "published" && !job.uploadingSince && (
-            <button
-              type="button"
-              id="inspector-publish"
-              disabled={busy !== null}
-              onClick={() => (mayBePublic(job) ? ask("publish") : void handleRun(false))}
-              className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
-            >
-              <Play className="h-3.5 w-3.5" />
-              {busy === "run" ? "Running..." : "Publish / Schedule"}
-            </button>
-          )}
+        <YouTubeActions
+          job={job}
+          busy={busy !== null}
+          file={replaceFile}
+          onPickFile={setReplaceFile}
+          uploaded={uploaded}
+          running={busy === "replace" || busy === "remoteDelete" ? busy : null}
+          onReplace={handleReplaceVideo}
+          onDelete={handleRemoteDelete}
+          onFocusLost={focusBody}
+        />
+
+        <AttemptHistory
+          history={history}
+          onRetry={() => {
+            setHistory("loading");
+            setHistoryTry(n => n + 1);
+          }}
+          onShowEvidence={setLightboxShot}
+        />
+      </div>
+
+      {discard ? (
+        <div className="border-t border-[var(--border-subtle)] px-5 py-3.5">
+          <ConfirmQuestion
+            key={discard.askedAt}
+            title="Discard your changes?"
+            confirmLabel="Discard changes"
+            keepLabel="Keep editing"
+            keepFirst
+            isDanger
+            busy={false}
+            askedAt={discard.askedAt}
+            onConfirm={discardEdits}
+            onKeep={keepEditing}
+          >
+            What you changed on this post is not saved yet.
+          </ConfirmQuestion>
         </div>
+      ) : asked?.about === "delete" ? (
+        <div className="border-t border-[var(--border-subtle)] px-5 py-3.5">
+          <ConfirmQuestion
+            key={asked.askedAt}
+            title="Delete this post?"
+            confirmLabel={busy === "delete" ? "Deleting..." : "Delete post"}
+            keepLabel="Keep post"
+            keepFirst
+            isDanger
+            busy={busy !== null}
+            askedAt={asked.askedAt}
+            onConfirm={() => void handleDelete().then(() => closeAsked("delete"))}
+            onKeep={() => closeAsked("delete")}
+          >
+            {deleteHint}
+          </ConfirmQuestion>
+        </div>
+      ) : asked?.about === "publish" ? (
+        <div className="border-t border-[var(--border-subtle)] px-5 py-3.5">
+          <ConfirmQuestion
+            key={asked.askedAt}
+            title="Publish this post again?"
+            confirmLabel={busy === "run" ? "Publishing..." : "Publish again"}
+            keepLabel="Do not publish"
+            busy={busy !== null}
+            askedAt={asked.askedAt}
+            onConfirm={() => void handleRun(false, true).then(() => closeAsked("publish"))}
+            onKeep={() => closeAsked("publish")}
+          >
+            {describeAgain(job, platformName)}
+          </ConfirmQuestion>
+        </div>
+      ) : asked?.about === "save" ? (
+        <div className="border-t border-[var(--border-subtle)] px-5 py-3.5">
+          <ConfirmQuestion
+            key={asked.askedAt}
+            title="Put this post back in the queue?"
+            confirmLabel={busy === "save" ? "Saving..." : "Put in queue"}
+            keepLabel="Do not publish"
+            keepFirst
+            busy={busy !== null}
+            askedAt={asked.askedAt}
+            onConfirm={() => void handleSave(true).then(() => closeAsked("save"))}
+            onKeep={() => closeAsked("save")}
+          >
+            {describeAgain(job, platformName)}
+          </ConfirmQuestion>
+        </div>
+      ) : null}
+      <div
+        hidden={asked !== null || discard !== null}
+        className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-5 py-3"
+      >
+        <div className="flex items-center gap-2">
+          <button type="button" id="inspector-save" disabled={busy !== null} onClick={() => void handleSave()} className="vsp-button">
+            {busy === "save" ? "Saving..." : "Save"}
+          </button>
+          <button type="button" disabled={busy !== null} onClick={() => void handleRun(true)} className="vsp-button">
+            <RefreshCw className={`h-3 w-3 ${busy === "dryRun" ? "animate-spin" : ""}`} aria-hidden="true" />
+            Dry-Run
+          </button>
+          <button
+            type="button"
+            id="inspector-delete"
+            disabled={busy !== null}
+            onClick={() => ask("delete")}
+            aria-label="Delete post"
+            className="vsp-icon-button border border-rose-500/30 text-[var(--text-danger)] disabled:opacity-50"
+          >
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+        {/* A post that is out or on its way would go out a second time. Whoever wants that sets it back to queued first. */}
+        {job.status !== "held" && job.status !== "scheduled" && job.status !== "published" && !job.uploadingSince && (
+          <button
+            type="button"
+            id="inspector-publish"
+            disabled={busy !== null}
+            onClick={() => (mayBePublic(job) ? ask("publish") : void handleRun(false))}
+            className="vsp-button-primary ml-auto"
+          >
+            <Play className="h-3.5 w-3.5" aria-hidden="true" />
+            {busy === "run" ? "Running..." : "Publish / Schedule"}
+          </button>
+        )}
       </div>
 
       {lightboxShot && (
-        <div
-          className="fixed inset-0 z-60 flex items-center justify-center bg-black/85 p-6"
-          onClick={() => setLightboxShot(null)}
-        >
-          <img
-            src={lightboxShot}
-            alt="Execution evidence screenshot"
-            className="max-h-[90vh] max-w-[90vw] rounded-xl border border-[var(--border-subtle)] shadow-2xl"
-          />
-        </div>
+        <Dialog label="Execution evidence screenshot" placement="full" onClose={() => setLightboxShot(null)}>
+          <div className="flex min-h-0 flex-1 flex-col gap-2 p-3">
+            <button type="button" data-autofocus onClick={() => setLightboxShot(null)} className="vsp-button self-end">
+              Close screenshot
+            </button>
+            <img src={lightboxShot} alt="Execution evidence screenshot" className="min-h-0 w-full flex-1 object-contain" />
+          </div>
+        </Dialog>
       )}
-    </div>
+    </>
   );
 }

@@ -11,6 +11,7 @@ import {
   normalizeYouTubeBenchmarkHandle,
   parseYouTubeBenchmarkAbout,
   parseYouTubeBenchmarkVideos,
+  syncChannelBenchmarks,
 } from "../src/analytics/benchmarks.js";
 import { buildAnalyticsTimeSeries } from "../src/analytics/timeseries.js";
 import { resolveRuntimeConfig } from "../src/config.js";
@@ -18,6 +19,7 @@ import { VesperaStore } from "../src/db.js";
 import { handleMcpRequest } from "../src/mcp.js";
 import { createVesperaServer } from "../src/server.js";
 import type { ChannelAnalyticsSnapshot, ChannelConfig } from "../src/types.js";
+import { boot, tempDir } from "./helpers.js";
 import { PublishWorker } from "../src/worker.js";
 
 function makeTestChannels(): ChannelConfig[] {
@@ -140,6 +142,23 @@ test("YouTube benchmark parsers normalize handles and extract about/shorts metad
   assert.equal(parsed.videos[0]?.views, 1_400_000);
   assert.equal(parsed.videos[0]?.hookStyle, "Number / Stat");
   assert.equal(parsed.avgRecentViews, 820_000);
+});
+
+test("a similar channel that cannot be read is named and keeps its numbers", async t => {
+  const { store } = boot(t, tempDir(t));
+  store.upsertChannel({ id: "host", name: "Host" });
+  for (const name of ["Good", "Blocked"]) {
+    store.upsertChannelBenchmark({
+      channelId: "host", platform: "youtube", handle: `@${name}`, displayName: name,
+      channelUrl: `https://www.youtube.com/@${name}`, subscribers: 5,
+    });
+  }
+  const page = `<script>var ytInitialData = {"metadata":{"aboutChannelViewModel":{"subscriberCountText":"9 subscribers"}}};</script>`;
+  t.mock.method(globalThis, "fetch", async (url: string | URL) =>
+    String(url).includes("@Good") ? new Response(page) : new Response("", { status: 429 }));
+  const { benchmarks, errors } = await syncChannelBenchmarks(store, "host");
+  assert.deepEqual(errors.map(error => error.handle), ["@Blocked"]);
+  assert.deepEqual(Object.fromEntries(benchmarks.map(b => [b.handle, b.subscribers])), { "@Good": 9, "@Blocked": 5 });
 });
 
 test("Benchmark REST API and MCP tools manage peer benchmarks cleanly", async () => {

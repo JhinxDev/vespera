@@ -1,5 +1,5 @@
 import { createInterface } from "node:readline";
-import { normalizeYouTubeBenchmarkHandle, syncChannelBenchmark } from "./analytics/benchmarks.js";
+import { normalizeYouTubeBenchmarkHandle, syncChannelBenchmark, syncChannelBenchmarks } from "./analytics/benchmarks.js";
 import { collectChannelAnalytics } from "./analytics/collector.js";
 import { buildVideoIntelligence } from "./analytics/intelligence.js";
 import { generateCommentReplySuggestions } from "./comments/ai-replies.js";
@@ -597,16 +597,7 @@ export async function handleMcpRequest(
         if (args.id) {
           data = await syncChannelBenchmark(store, String(args.id));
         } else {
-          const list = store.listChannelBenchmarks(args.channelId ? String(args.channelId) : undefined);
-          const synced = [];
-          for (const b of list) {
-            try {
-              synced.push(await syncChannelBenchmark(store, b.id));
-            } catch {
-              synced.push(b);
-            }
-          }
-          data = { benchmarks: synced };
+          data = await syncChannelBenchmarks(store, args.channelId ? String(args.channelId) : undefined);
         }
       } else if (name === "vespera_list_comments") {
         const channelId = args.channelId ? String(args.channelId) : undefined;

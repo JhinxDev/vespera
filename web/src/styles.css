@@ -1,5 +1,31 @@
 @import "tailwindcss";
 
+/*
+ * Fallbacks sized to the web fonts (size-adjust measured against Arial), so text does not move when the
+ * font arrives.
+ */
+@font-face {
+  font-family: "Inter Fallback";
+  src: local("Arial"), local("Liberation Sans"), local("Helvetica");
+  size-adjust: 106%;
+  ascent-override: 91.5%;
+  descent-override: 22.6%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: "Jakarta Fallback";
+  src: local("Arial"), local("Liberation Sans"), local("Helvetica");
+  size-adjust: 105%;
+  ascent-override: 98.8%;
+  descent-override: 21%;
+  line-gap-override: 0%;
+}
+
+@theme {
+  --font-sans: "Inter Variable", "Inter Fallback", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
 :root,
 :root[data-theme="dark"] {
   --bg-canvas: #090a0e;
@@ -11,12 +37,19 @@
   --border-strong: rgba(255, 255, 255, 0.15);
   --text-primary: #f4f6fb;
   --text-secondary: #9aa2b4;
-  --text-muted: #677085;
-  --accent-primary: #6366f1;
-  --accent-hover: #818cf8;
-  --accent-soft: rgba(99, 102, 241, 0.14);
-  --accent-glow: rgba(99, 102, 241, 0.34);
+  --text-muted: #838ca0;
+  /* Fill of filled buttons: white text on it passes 4.5:1. Text in the accent colour uses --accent-text. */
+  --accent-primary: #6d55e0;
+  --accent-hover: #7660e6;
+  --accent-text: #a99cf9;
+  --accent-soft: rgba(124, 101, 236, 0.16);
+  --accent-glow: rgba(124, 101, 236, 0.34);
+  --text-success: #6ee7b7;
+  --text-warning: #fcd34d;
+  --text-danger: #fda4af;
+  --text-info: #7dd3fc;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   --status-green: #10b981;
   --status-sky: #38bdf8;
   --status-amber: #f59e0b;
@@ -35,11 +68,16 @@
   --border-strong: rgba(15, 23, 42, 0.16);
   --text-primary: #0f172a;
   --text-secondary: #475569;
-  --text-muted: #64748b;
-  --accent-primary: #4f46e5;
-  --accent-hover: #4338ca;
-  --accent-soft: rgba(79, 70, 229, 0.1);
-  --accent-glow: rgba(79, 70, 229, 0.24);
+  --text-muted: #586478;
+  --accent-primary: #5b45c9;
+  --accent-hover: #4c38b0;
+  --accent-text: #5b45c9;
+  --accent-soft: rgba(91, 69, 201, 0.1);
+  --accent-glow: rgba(91, 69, 201, 0.24);
+  --text-success: #036b4d;
+  --text-warning: #92400e;
+  --text-danger: #be123c;
+  --text-info: #0369a1;
   --status-green: #059669;
   --status-sky: #0284c7;
   --status-amber: #d97706;
@@ -48,21 +86,39 @@
   color-scheme: light;
 }
 
+/* Views that still write text in the fill colour get the readable text colour instead. */
+.text-\[var\(--accent-primary\)\],
+.text-\[var\(--accent-hover\)\],
+.hover\:text-\[var\(--accent-primary\)\]:hover {
+  color: var(--accent-text);
+}
+
 @layer base {
   html {
     scroll-padding-top: 5.5rem;
+    /* Keeps the page from moving sideways when a scrollbar comes or goes. */
+    scrollbar-gutter: stable;
+  }
+
+  html:has(dialog[open]) {
+    overflow: hidden;
   }
 
   html,
   body {
     background-color: var(--bg-canvas);
     color: var(--text-primary);
-    font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     overflow-x: clip;
-    caret-color: var(--accent-primary);
+    caret-color: var(--accent-text);
     min-height: 100%;
     margin: 0;
+  }
+
+  /* Chart labels name a font themselves; this keeps them on the app's. */
+  svg text {
+    font-family: var(--font-sans);
   }
 
   ::selection {
@@ -90,7 +146,7 @@
   }
 
   .font-wordmark {
-    font-family: "Plus Jakarta Sans", "Inter", system-ui, -apple-system, sans-serif;
+    font-family: "Plus Jakarta Sans Variable", "Jakarta Fallback", "Inter Variable", system-ui, sans-serif;
   }
 
   code,
@@ -108,7 +164,7 @@
   }
 
   :focus-visible {
-    outline: 2px solid var(--accent-primary);
+    outline: 2px solid var(--accent-text);
     outline-offset: 2px;
   }
 }
@@ -270,7 +326,7 @@
 
   .vsp-table tbody td[data-label]::before {
     content: attr(data-label);
-    font-size: 0.6875rem;
+    font-size: 0.75rem;
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.04em;
@@ -353,4 +409,283 @@
     inset: 4.25rem 1rem auto auto;
     margin: 0;
   }
+}
+
+/*
+ * Shared controls. Buttons and fields are at least 28px high, 44px on touch screens.
+ * They are in the components layer, so a utility such as md:hidden still works on them. The touch sizes
+ * below are outside every layer on purpose, so that no utility can make a target smaller.
+ */
+@layer components {
+  .vsp-button,
+  .vsp-button-primary,
+  .vsp-button-danger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    min-height: 2.25rem;
+    padding: 0.375rem 0.875rem;
+    border-radius: 0.5rem;
+    border: 1px solid transparent;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    line-height: 1.25rem;
+    white-space: nowrap;
+    transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out),
+      transform 120ms var(--ease-out), opacity 150ms var(--ease-out);
+  }
+
+  .vsp-button {
+    background-color: var(--bg-elevated);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+    font-weight: 500;
+  }
+
+  .vsp-button-primary {
+    background-color: var(--accent-primary);
+    color: #fff;
+  }
+
+  .vsp-button-danger {
+    background-color: #be123c;
+    color: #fff;
+  }
+
+  .vsp-button:enabled:hover {
+    background-color: var(--bg-hover);
+  }
+
+  .vsp-button-primary:enabled:hover {
+    background-color: var(--accent-hover);
+  }
+
+  .vsp-button-danger:enabled:hover {
+    background-color: #e11d48;
+  }
+
+  .vsp-button:enabled:active,
+  .vsp-button-primary:enabled:active,
+  .vsp-button-danger:enabled:active {
+    transform: scale(0.98);
+  }
+
+  .vsp-button:disabled,
+  .vsp-button-primary:disabled,
+  .vsp-button-danger:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+
+  .vsp-icon-button {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    min-width: 2rem;
+    min-height: 2rem;
+    border-radius: 0.5rem;
+    color: var(--text-secondary);
+    transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out), transform 120ms var(--ease-out);
+  }
+
+  .vsp-icon-button:hover {
+    background-color: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .vsp-icon-button:active {
+    transform: scale(0.96);
+  }
+
+  .vsp-icon-button:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+
+  .vsp-field {
+    width: 100%;
+    min-height: 2.25rem;
+    padding: 0.375rem 0.75rem;
+    border-radius: 0.5rem;
+    font-size: 0.8125rem;
+    line-height: 1.25rem;
+  }
+
+  .vsp-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.5rem;
+    min-height: 1.75rem;
+    padding-block: 0.25rem;
+    font-size: 0.8125rem;
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .vsp-check input {
+    width: 1rem;
+    height: 1rem;
+    margin-top: 0.125rem;
+    flex-shrink: 0;
+    accent-color: var(--accent-primary);
+  }
+}
+
+.vsp-field[aria-invalid="true"] {
+  border-color: var(--status-rose);
+}
+
+@media (pointer: coarse) {
+  .vsp-tap,
+  .vsp-button,
+  .vsp-button-primary,
+  .vsp-button-danger,
+  .vsp-field,
+  .vsp-check {
+    min-height: 2.75rem;
+  }
+
+  .vsp-icon-button {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+  }
+
+  .vsp-check {
+    align-items: center;
+  }
+
+  /* Smaller text in a focused field makes iOS zoom the whole page. */
+  .vsp-field,
+  .vsp-input {
+    font-size: 1rem;
+  }
+}
+
+.vsp-skeleton {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  animation: vsp-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes vsp-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+/* Dialogs. The native element gives the focus trap; these place and move it. */
+.vsp-dialog {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  max-width: none;
+  max-height: none;
+  overflow: visible;
+}
+
+.vsp-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.vsp-dialog::backdrop {
+  background: rgb(0 0 0 / 0.62);
+}
+
+.vsp-dialog-panel {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  box-shadow: 0 24px 60px rgb(0 0 0 / 0.45);
+}
+
+.vsp-dialog[data-placement="center"] {
+  margin: auto;
+  width: min(var(--dialog-width, 40rem), calc(100vw - 1.5rem));
+  max-height: calc(100dvh - 2rem);
+}
+
+.vsp-dialog[data-placement="top"] {
+  margin: 4.5rem auto auto;
+  width: min(32rem, calc(100vw - 1.5rem));
+  max-height: calc(100dvh - 6rem);
+}
+
+.vsp-dialog[data-placement="full"] {
+  margin: auto;
+  width: calc(100vw - 1.5rem);
+  height: calc(100dvh - 1.5rem);
+}
+
+.vsp-dialog[data-placement="right"],
+.vsp-dialog[data-placement="left"] {
+  height: 100dvh;
+}
+
+.vsp-dialog[data-placement="right"] {
+  margin: 0 0 0 auto;
+  width: min(460px, 100vw);
+}
+
+.vsp-dialog[data-placement="left"] {
+  margin: 0 auto 0 0;
+  width: min(20rem, 88vw);
+}
+
+.vsp-dialog[data-placement="right"] > .vsp-dialog-panel,
+.vsp-dialog[data-placement="left"] > .vsp-dialog-panel {
+  border-radius: 0;
+  border-block: 0;
+}
+
+/* The command search opens from the keyboard, so it does not move. */
+.vsp-dialog:not([data-placement="top"])[open] {
+  opacity: 1;
+  transition: opacity 180ms var(--ease-out), translate 220ms var(--ease-drawer), scale 180ms var(--ease-out);
+}
+
+@starting-style {
+  .vsp-dialog:not([data-placement="top"])[open] {
+    opacity: 0;
+  }
+
+  .vsp-dialog[data-placement="right"][open] {
+    translate: 2rem 0;
+  }
+
+  .vsp-dialog[data-placement="left"][open] {
+    translate: -2rem 0;
+  }
+
+  .vsp-dialog[data-placement="center"][open] {
+    scale: 0.97;
+  }
+}
+
+.vsp-toasts {
+  position: fixed;
+  inset: 4.25rem 1rem auto auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: visible;
+  background: transparent;
+  color: var(--text-primary);
+  width: min(26rem, calc(100vw - 2rem));
+  height: fit-content;
+}
+
+.vsp-toasts:popover-open {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
 }

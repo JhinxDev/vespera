@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 import { DOUBLE_CLICK_MS } from "../doubleClick";
 
 const button =
-  "vsp-transition vsp-press flex-1 rounded-lg px-3 py-2.5 text-[13px] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none sm:py-2";
+  "vsp-transition vsp-press vsp-tap flex-1 rounded-lg px-3 py-2.5 text-[13px] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none sm:py-2";
 export const primaryButton = `${button} bg-[var(--accent-primary)] font-semibold text-white enabled:hover:brightness-110`;
 export const secondaryButton = `${button} border border-[var(--border-strong)] bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)] enabled:hover:bg-[var(--bg-hover)]`;
 const dangerButton = `${button} bg-rose-600 font-semibold text-white enabled:hover:bg-rose-500`;
@@ -66,9 +66,11 @@ export function ConfirmQuestion({
       role="group"
       aria-labelledby={id}
       onKeyDown={e => {
-        if (e.key !== "Escape" || busy) return;
+        if (e.key !== "Escape") return;
+        // Escape answers the question, not the dialog around it, and not at all while it works.
+        e.preventDefault();
         e.stopPropagation();
-        onKeep();
+        if (!busy) onKeep();
       }}
       className="flex flex-wrap items-center justify-between gap-3 text-[13px]"
     >

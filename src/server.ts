@@ -18,7 +18,7 @@ import {
   isProfileInUseByEdge,
   type EdgeStudioAdapter,
 } from "./adapters/edge-studio.js";
-import { normalizeYouTubeBenchmarkHandle, syncChannelBenchmark } from "./analytics/benchmarks.js";
+import { normalizeYouTubeBenchmarkHandle, syncChannelBenchmark, syncChannelBenchmarks } from "./analytics/benchmarks.js";
 import { collectChannelAnalytics } from "./analytics/collector.js";
 import { buildVideoIntelligence } from "./analytics/intelligence.js";
 import { announceHeldPosts, dispatchWebhookEvent, sendTestWebhook, syncRssFeed } from "./automations/engine.js";
@@ -1988,16 +1988,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
 
       if (pathname === "/api/analytics/benchmarks/sync" && method === "POST") {
         const body = await readBodyJson<{ channelId?: string }>(req).catch(() => ({} as { channelId?: string }));
-        const targets = store.listChannelBenchmarks(body.channelId);
-        const updated = [];
-        for (const item of targets) {
-          try {
-            updated.push(await syncChannelBenchmark(store, item.id));
-          } catch {
-            updated.push(item);
-          }
-        }
-        sendJson(res, 200, { ok: true, benchmarks: updated });
+        sendJson(res, 200, { ok: true, ...(await syncChannelBenchmarks(store, body.channelId)) });
         return;
       }
 

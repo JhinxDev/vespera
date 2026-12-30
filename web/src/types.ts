@@ -58,15 +58,20 @@ export interface AutomationSettings {
   sessionWatchdogHours: number;
   sessionWatchdogLastAt?: string;
   sessionWatchdogLastSummary?: string;
+  /** Why the last background run of this step failed. Missing when it worked. */
+  sessionWatchdogLastError?: string;
   analyticsAutoSyncEnabled: boolean;
   analyticsAutoSyncHours: number;
   analyticsAutoSyncLastAt?: string;
+  analyticsAutoSyncLastError?: string;
   rssAutoSyncEnabled: boolean;
   rssAutoSyncMinutes: number;
   rssAutoSyncLastAt?: string;
+  rssAutoSyncLastError?: string;
   commentsAutoSyncEnabled: boolean;
   commentsAutoSyncMinutes: number;
   commentsAutoSyncLastAt?: string;
+  commentsAutoSyncLastError?: string;
   holdAfterOfflineMinutes: number;
 }
 
@@ -524,7 +529,10 @@ export interface YouTubeMonetizationProgress {
   subsPerDay: number;
   viewsPerDay: number;
   estDaysTo1000Subs?: number;
+  /** Why there is no estimate. */
+  estDaysTo1000SubsReason?: string;
   estDaysTo10MShorts?: number;
+  estDaysTo10MShortsReason?: string;
   twoStepEnabled?: boolean;
   noActiveStrikes?: boolean;
   countryNotSet?: boolean;
@@ -546,7 +554,18 @@ export interface SeriesCohortSummary {
   lastDate: string;
 }
 
+export interface CommentChannelCounts {
+  totalCount: number;
+  unreadCount: number;
+  needsReplyCount: number;
+  repliedCount: number;
+  handledCount: number;
+  dismissedCount: number;
+}
+
 export interface CommentInboxSummary {
+  /** By channel id, whatever channel the other counts are for. */
+  byChannel?: Record<string, CommentChannelCounts>;
   unreadCount: number;
   unreadNeedsReplyCount?: number;
   needsReplyCount: number;
@@ -618,6 +637,9 @@ export interface SchedulerStatus {
   lastError?: string;
   /** Posts that go out as soon as Auto-Post is on. */
   dueCount: number;
+  /** Waiting posts whose account is switched off. */
+  pausedCount?: number;
+  nextPublishAt?: string;
   overdueCount?: number;
   lastBreak?: OfflineBreak;
 }
@@ -640,6 +662,17 @@ export interface OAuthProviderStatus {
   threadsConfigured: boolean;
 }
 
+/** What the platform's own list of posts says about an account. */
+export interface AccountCheck {
+  channelId: string;
+  platform: string;
+  checkedAt: string;
+  /** Posts that Vespera has as published, but that the platform does not list. */
+  missing: Array<{ jobId: string; title: string; publishAt: string }>;
+  /** Such as "TikTok shows 0 views on all 8 videos". */
+  note?: string;
+}
+
 export interface BootstrapPayload {
   ok: boolean;
   name: string;
@@ -653,12 +686,16 @@ export interface BootstrapPayload {
   };
   scheduler?: SchedulerStatus;
   automationSettings?: AutomationSettings;
+  /** Accounts connected through a platform's own API. */
+  oauthConnections?: Array<{ channelId: string; platform: string; accountLabel?: string; expiresAt?: string; updatedAt: string }>;
   summary: {
     channels: number;
     connections: number;
     signedInConnections: number;
     jobsByStatus: Record<string, number>;
     totalJobs: number;
+    /** Waiting posts whose account is switched off. */
+    pausedJobs: number;
   };
   platforms: PlatformDefinition[];
   groups: GroupConfig[];
@@ -671,13 +708,12 @@ export interface BootstrapPayload {
   webhooks: WebhookSubscription[];
   apiKeys: ApiKeyRecord[];
   analytics: {
-    snapshots: ChannelAnalyticsSnapshot[];
-    history?: ChannelAnalyticsSnapshot[];
     videos?: VideoAnalyticsMetric[];
     playbooks?: ChannelPlaybook[];
     learnings?: ChannelLearning[];
     benchmarks?: ChannelBenchmark[];
     intelligence: VideoIntelligenceReport;
+    accountChecks?: AccountCheck[];
   };
   comments?: {
     items: ChannelComment[];

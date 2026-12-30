@@ -1,37 +1,86 @@
-import type { PublishJob } from "./types";
+import type { BootstrapPayload, PublishJob } from "./types";
+
+export {
+  formatBytes as formatBytesCompact,
+  formatRelativeDateLabel,
+  formatRelativeTime,
+  formatTime12h,
+  formatTimeDisplay,
+} from "./format";
+
+let writes = 0;
+
+/**
+ * Counts requests that may have changed something on the server. An answer from before a write is never
+ * trusted as "still current" afterwards.
+ */
+export const writeCount = () => writes;
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    cache: "no-store",
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string; ok?: boolean };
-  if (!res.ok) {
-    throw new Error(data.error ?? `Request failed (${res.status})`);
+  const isWrite = Boolean(init?.method && init.method !== "GET");
+  if (isWrite) writes += 1;
+  try {
+    const res = await fetch(url, {
+      cache: "no-store",
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...(init?.headers ?? {}),
+      },
+    });
+    const data = (await res.json().catch(() => ({}))) as T & { error?: string; ok?: boolean };
+    if (!res.ok) {
+      throw new Error(data.error ?? `Request failed (${res.status})`);
+    }
+    return data;
+  } finally {
+    if (isWrite) writes += 1;
   }
-  return data;
 }
 
 /** Buttons stay off while the page waits for the server, so the wait has to end at some point. */
 const ANSWER_LIMIT_MS = 30_000;
+const NO_ANSWER = "Vespera did not answer in time. Please try again.";
+
+const withTimestamp = (url: string) => `${url}${url.includes("?") ? "&" : "?"}_ts=${Date.now()}`;
+
+export type BootstrapAnswer =
+  | { changed: false }
+  | { changed: true; data: BootstrapPayload; etag: string | null };
+
+/** Everything the app shows. With the ETag of what is on screen, an unchanged answer costs almost nothing. */
+export async function fetchBootstrap(etag: string | null): Promise<BootstrapAnswer> {
+  const signal = AbortSignal.timeout(ANSWER_LIMIT_MS);
+  try {
+    const res = await fetch(withTimestamp("/api/bootstrap"), {
+      cache: "no-store",
+      signal,
+      headers: etag ? { "If-None-Match": etag } : {},
+    });
+    if (res.status === 304) return { changed: false };
+    const data = (await res.json().catch(() => ({}))) as BootstrapPayload & { error?: string };
+    if (!res.ok) throw new Error(data.error ?? `Request failed (${res.status})`);
+    // An answer that breaks off halfway arrives here as an empty one.
+    if (signal.aborted || !Array.isArray(data.jobs)) throw new Error(NO_ANSWER);
+    return { changed: true, data, etag: res.headers.get("ETag") };
+  } catch (err) {
+    if (signal.aborted) throw new Error(NO_ANSWER);
+    throw err;
+  }
+}
 
 export const api = {
   get: <T>(url: string) => requestJson<T>(url, { method: "GET" }),
   getFresh: async <T>(url: string): Promise<T> => {
-    const sep = url.includes("?") ? "&" : "?";
     const signal = AbortSignal.timeout(ANSWER_LIMIT_MS);
     try {
-      const data = await requestJson<T>(`${url}${sep}_ts=${Date.now()}`, { method: "GET", signal });
+      const data = await requestJson<T>(withTimestamp(url), { method: "GET", signal });
       // An answer that breaks off halfway arrives here as an empty one.
       if (!signal.aborted) return data;
     } catch (err) {
       if (!signal.aborted) throw err;
     }
-    throw new Error("Vespera did not answer in time. Please try again.");
+    throw new Error(NO_ANSWER);
   },
   post: <T>(url: string, body?: unknown) =>
     requestJson<T>(url, { method: "POST", body: body !== undefined ? JSON.stringify(body) : "{}" }),
@@ -41,6 +90,46 @@ export const api = {
     requestJson<T>(url, { method: "PATCH", body: body !== undefined ? JSON.stringify(body) : "{}" }),
   del: <T>(url: string) => requestJson<T>(url, { method: "DELETE" }),
 };
+
+export interface UploadedMedia {
+  path: string;
+  sha256?: string;
+  bytes?: number;
+}
+
+/** Sends a file to the server's media folder. XHR, because `fetch` cannot report upload progress. */
+export function uploadMedia(
+  kind: "video" | "cover" | "captions",
+  file: File,
+  { onProgress, signal }: { onProgress?: (percent: number) => void; signal?: AbortSignal } = {},
+): Promise<UploadedMedia> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/media/upload?kind=${kind}&filename=${encodeURIComponent(file.name)}`, true);
+    xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+    xhr.upload.onprogress = evt => {
+      if (evt.lengthComputable && evt.total > 0) onProgress?.(Math.round((evt.loaded / evt.total) * 100));
+    };
+    xhr.onload = () => {
+      let json: { ok?: boolean; path?: string; sha256?: string; bytes?: number; error?: string } = {};
+      try {
+        json = JSON.parse(xhr.responseText || "{}");
+      } catch {
+        // A proxy can answer with a page instead of JSON; the status below says enough.
+      }
+      if (xhr.status < 200 || xhr.status >= 300 || !json.ok || !json.path) {
+        reject(new Error(json.error || `Upload failed (${xhr.status}).`));
+        return;
+      }
+      resolve({ path: json.path, sha256: json.sha256, bytes: json.bytes });
+    };
+    xhr.onerror = () => reject(new Error("Network error during file upload."));
+    xhr.onabort = () => reject(new DOMException("Upload stopped.", "AbortError"));
+    signal?.addEventListener("abort", () => xhr.abort(), { once: true });
+    if (signal?.aborted) reject(new DOMException("Upload stopped.", "AbortError"));
+    else xhr.send(file);
+  });
+}
 
 export async function copyTextSafely(text: string): Promise<boolean> {
   try {
@@ -79,67 +168,27 @@ export function statusColorClasses(status: string): string {
   switch (status) {
     case "published":
     case "signed_in":
-      return "bg-emerald-500/12 text-emerald-400 border-emerald-500/30";
+      return "bg-emerald-500/12 text-[var(--text-success)] border-emerald-500/30";
     case "scheduled":
-      return "bg-sky-500/12 text-sky-400 border-sky-500/30";
+      return "bg-sky-500/12 text-[var(--text-info)] border-sky-500/30";
     case "held":
       return "bg-[var(--status-violet)]/12 text-[var(--status-violet)] border-[var(--status-violet)]/30";
     case "queued":
     case "draft":
     case "unconnected":
-      return "bg-amber-500/12 text-amber-400 border-amber-500/30";
+      return "bg-amber-500/12 text-[var(--text-warning)] border-amber-500/30";
     case "running":
-      return "bg-indigo-500/15 text-indigo-400 border-indigo-500/35";
+      return "bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-primary)]/35";
     case "needs_login":
     case "needs_human_action":
     case "wrong_account":
     case "logged_out":
     case "challenge":
     case "failed":
-      return "bg-rose-500/12 text-rose-400 border-rose-500/30";
+      return "bg-rose-500/12 text-[var(--text-danger)] border-rose-500/30";
     default:
-      return "bg-zinc-500/12 text-zinc-400 border-zinc-500/30";
+      return "bg-zinc-500/12 text-[var(--text-secondary)] border-zinc-500/30";
   }
-}
-
-export function formatTimeDisplay(isoOrDatetime: string): string {
-  const m = /T(\d{2}:\d{2})/.exec(isoOrDatetime);
-  return m ? m[1] : isoOrDatetime.slice(0, 10);
-}
-
-export function formatTime12h(isoOrTime: string): string {
-  const m = /(?:T|^)(\d{2}):(\d{2})/.exec(isoOrTime.trim());
-  if (!m) return formatTimeDisplay(isoOrTime);
-  const hh = Number(m[1]);
-  const mm = m[2];
-  if (!Number.isFinite(hh)) return formatTimeDisplay(isoOrTime);
-  const period = hh >= 12 ? "PM" : "AM";
-  const hr12 = hh % 12 === 0 ? 12 : hh % 12;
-  return `${hr12}:${mm} ${period}`;
-}
-
-export function formatRelativeDateLabel(isoDate: string, todayIso = new Date().toLocaleDateString("en-CA")): string {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return isoDate;
-  const [ty, tm, td] = todayIso.split("-").map(Number);
-  const [y, m, d] = isoDate.split("-").map(Number);
-  const todayMs = Date.UTC(ty, (tm || 1) - 1, td || 1);
-  const targetMs = Date.UTC(y, (m || 1) - 1, d || 1);
-  const diffDays = Math.round((targetMs - todayMs) / 86_400_000);
-  if (diffDays === 0) return "Today";
-  if (diffDays === 1) return "Tomorrow";
-  if (diffDays === -1) return "Yesterday";
-  return new Date(targetMs).toLocaleDateString("en-US", {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-    timeZone: "UTC",
-  });
-}
-
-export function formatBytesCompact(bytes?: number): string {
-  if (!bytes || bytes <= 0) return "No file";
-  const mb = bytes / (1024 * 1024);
-  return `${mb.toFixed(1)} MB`;
 }
 
 export interface JobErrorDiagnosis {
@@ -384,18 +433,14 @@ export function formatFriendlyError(raw?: string): string {
   return trimmed.split(/\r?\n/)[0]?.slice(0, 180) ?? trimmed;
 }
 
-export function formatRelativeTime(iso?: string): string {
-  if (!iso) return "Never";
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return "Unknown";
-  const diffSec = Math.round((Date.now() - ms) / 1000);
-  if (Math.abs(diffSec) < 60) return diffSec >= 0 ? "Just now" : "In <1m";
-  const diffMin = Math.round(diffSec / 60);
-  if (Math.abs(diffMin) < 60) return diffMin > 0 ? `${diffMin}m ago` : `In ${Math.abs(diffMin)}m`;
-  const diffHr = Math.round(diffMin / 60);
-  if (Math.abs(diffHr) < 48) return diffHr > 0 ? `${diffHr}h ago` : `In ${Math.abs(diffHr)}h`;
-  const diffDay = Math.round(diffHr / 24);
-  return diffDay > 0 ? `${diffDay}d ago` : `In ${Math.abs(diffDay)}d`;
+/** The offset of `timeZone` at this instant, such as "-04:00". */
+function offsetAt(instant: number, timeZone: string): string | null {
+  const part = new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: "shortOffset" })
+    .formatToParts(instant)
+    .find(p => p.type === "timeZoneName")?.value;
+  if (part === "GMT") return "+00:00";
+  const match = /^GMT([+-])(\d{1,2})(?::?(\d{2}))?$/i.exec(part ?? "");
+  return match ? `${match[1]}${match[2].padStart(2, "0")}:${match[3] ?? "00"}` : null;
 }
 
 export function buildChannelZonedIso(targetDate: string, timeHHMM: string, timeZone?: string): string {
@@ -403,20 +448,11 @@ export function buildChannelZonedIso(targetDate: string, timeHHMM: string, timeZ
   const base = `${targetDate}T${safeTime}:00`;
   if (!timeZone) return base;
   try {
-    const [y, m, d] = targetDate.split("-").map(Number);
-    const [hh, mm] = safeTime.split(":").map(Number);
-    const approxUtc = new Date(Date.UTC(y, (m || 1) - 1, d || 1, hh || 10, mm || 0));
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      timeZoneName: "shortOffset",
-    }).formatToParts(approxUtc);
-    const tzPart = parts.find(p => p.type === "timeZoneName")?.value ?? "";
-    const match = /^GMT([+-])(\d{1,2})(?::?(\d{2}))?$/i.exec(tzPart);
-    if (!match) return base;
-    const sign = match[1];
-    const hrs = match[2].padStart(2, "0");
-    const mins = (match[3] ?? "00").padStart(2, "0");
-    return `${base}${sign}${hrs}:${mins}`;
+    const wallAsUtc = Date.parse(`${base}Z`);
+    const guess = offsetAt(wallAsUtc, timeZone);
+    if (!guess) return base;
+    // On the days the clocks change, the offset at the real instant can differ from the first guess.
+    return `${base}${offsetAt(Date.parse(`${base}${guess}`), timeZone) ?? guess}`;
   } catch {
     return base;
   }

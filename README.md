@@ -164,7 +164,7 @@ While a post is being uploaded, it cannot be started again or deleted. You can c
 
 ## Posts on Hold & Restored Backups
 
-Vespera saves every minute that it is running. If it finds a gap of more than 30 minutes, it puts every waiting post that came due before the end of the gap on hold. Those posts stay on hold, also after more restarts, until you release or cancel them. The scheduler, **Run Due**, `npm run worker` and the MCP tool `vespera_run_due_jobs` all skip them. After a short restart, posts go out as usual.
+Vespera saves every minute that it is running. If it finds a gap of more than 30 minutes, it puts every waiting post that came due before the end of the gap on hold. Those posts stay on hold, also after more restarts, until you release or cancel them. The scheduler, **Run due posts**, `npm run worker` and the MCP tool `vespera_run_due_jobs` all skip them. After a short restart, posts go out as usual.
 
 You change the limit under **Automations > Watchdog & Sync > Hold Missed Posts** or with `PATCH /api/automation-settings` (`{ "holdAfterOfflineMinutes": 60 }`), from 5 minutes to 7 days.
 

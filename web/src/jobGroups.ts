@@ -1,4 +1,5 @@
-import type { JobStatus, PublishJob, VideoAnalyticsMetric } from "./types";
+import { formatCompact } from "./format";
+import type { ChannelConfig, JobStatus, PublishJob, VideoAnalyticsMetric } from "./types";
 
 export const PLATFORM_ORDER = ["youtube", "tiktok", "instagram", "x", "reddit", "facebook", "threads"] as const;
 
@@ -14,6 +15,25 @@ export function normalizeTitleKey(raw: string): string {
 export function videoGroupKey(job: Pick<PublishJob, "channelId" | "targetDate" | "episode" | "videoId" | "title">): string {
   const identity = (job.episode || job.videoId || job.title || "").trim().toLowerCase();
   return `${job.channelId}:${job.targetDate}:${identity}`;
+}
+
+const accountKey = (channelId: string, platform: string) => `${channelId}:${platform}`;
+
+/** Accounts that can publish. Everything else is switched off, or was removed from the channel. */
+export type ActiveAccounts = ReadonlySet<string>;
+
+export function listActiveAccounts(channels: ChannelConfig[]): ActiveAccounts {
+  return new Set(
+    channels.flatMap(ch => ch.connections.filter(c => c.enabled).map(c => accountKey(ch.id, c.platform))),
+  );
+}
+
+/**
+ * A waiting post whose account is switched off never goes out, however late it is. So it is neither
+ * the next post nor overdue, and nobody has to act on it until the account is back.
+ */
+export function isPausedJob(job: Pick<PublishJob, "channelId" | "platform" | "status">, active: ActiveAccounts): boolean {
+  return (job.status === "queued" || job.status === "held") && !active.has(accountKey(job.channelId, job.platform));
 }
 
 export function jobUrgencyRank(status: JobStatus): number {
@@ -110,11 +130,7 @@ export function statusDotClass(status: JobStatus): string {
   }
 }
 
-export function formatCompactMetric(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.00$/, "")}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
-  return n.toLocaleString();
-}
+export const formatCompactMetric = formatCompact;
 
 export interface VideoGroup {
   key: string;
@@ -126,6 +142,10 @@ export interface VideoGroup {
   primaryJob: PublishJob;
   jobs: PublishJob[];
   activeJobs: PublishJob[];
+  /** Waiting posts of this video whose account is switched off. The fields below leave them out. */
+  pausedJobs: PublishJob[];
+  /** Nothing of this video is left but posts whose account is switched off. */
+  isPaused: boolean;
   status: JobStatus;
   hasAttention: boolean;
   hasFailed: boolean;
@@ -144,7 +164,8 @@ export interface VideoGroup {
   issueJobs: PublishJob[];
 }
 
-export function groupJobsByVideo(jobs: PublishJob[], nowMs = Date.now()): VideoGroup[] {
+/** Without `active`, every post counts as if its account were on. */
+export function groupJobsByVideo(jobs: PublishJob[], active?: ActiveAccounts, nowMs = Date.now()): VideoGroup[] {
   const buckets = new Map<string, PublishJob[]>();
   for (const job of jobs) {
     const key = videoGroupKey(job);
@@ -165,8 +186,12 @@ export function groupJobsByVideo(jobs: PublishJob[], nowMs = Date.now()): VideoG
     const nonCancelled = sortedJobs.filter(j => j.status !== "cancelled");
     const activeJobs = nonCancelled.length > 0 ? nonCancelled : sortedJobs;
 
+    const pausedJobs = active ? activeJobs.filter(j => isPausedJob(j, active)) : [];
+    const isPaused = pausedJobs.length === activeJobs.length;
+    const liveJobs = isPaused ? [] : activeJobs.filter(j => !pausedJobs.includes(j));
+
     const primaryJob =
-      activeJobs
+      (isPaused ? activeJobs : liveJobs)
         .slice()
         .sort(
           (a, b) =>
@@ -175,13 +200,13 @@ export function groupJobsByVideo(jobs: PublishJob[], nowMs = Date.now()): VideoG
             platformSortRank(a.platform) - platformSortRank(b.platform),
         )[0] ?? sortedJobs[0];
 
-    const issueJobs = activeJobs.filter(
+    const issueJobs = liveJobs.filter(
       j => j.status === "needs_login" || j.status === "needs_human_action" || j.status === "failed",
     );
     const hasAttention = issueJobs.length > 0;
-    const hasFailed = activeJobs.some(j => j.status === "failed");
-    const hasHeld = activeJobs.some(j => j.status === "held");
-    const waitingJobs = activeJobs.filter(
+    const hasFailed = liveJobs.some(j => j.status === "failed");
+    const hasHeld = liveJobs.some(j => j.status === "held");
+    const waitingJobs = liveJobs.filter(
       j => j.status === "queued" || j.status === "scheduled" || j.status === "running",
     );
     const hasQueued = waitingJobs.length > 0;
@@ -191,12 +216,12 @@ export function groupJobsByVideo(jobs: PublishJob[], nowMs = Date.now()): VideoG
     const hasCancelled = sortedJobs.some(j => j.status === "cancelled");
 
     const status = primaryJob.status;
-    const nextRetryAt = activeJobs
+    const nextRetryAt = liveJobs
       .filter(j => j.status === "queued" && j.nextRetryAt && Date.parse(j.nextRetryAt) > nowMs)
       .map(j => j.nextRetryAt!)
       .sort()[0];
 
-    const isOverdue = activeJobs.some(j => {
+    const isOverdue = liveJobs.some(j => {
       if (j.status !== "queued") return false;
       if (j.nextRetryAt && Date.parse(j.nextRetryAt) > nowMs) return false;
       const ms = Date.parse(j.publishAt);
@@ -219,6 +244,8 @@ export function groupJobsByVideo(jobs: PublishJob[], nowMs = Date.now()): VideoG
       primaryJob,
       jobs: sortedJobs,
       activeJobs,
+      pausedJobs,
+      isPaused,
       status,
       hasAttention,
       hasFailed,

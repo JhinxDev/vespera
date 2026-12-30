@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { chromium, type Browser, type Locator } from "playwright";
+import { chromium, type Browser, type Locator, type Page } from "playwright";
 import { build } from "vite";
 import type { VesperaStore } from "../src/db.js";
 import { addChannel, addPost as enqueue, onEnd, serve, statusOf, tempDir } from "./helpers.js";
@@ -39,7 +39,12 @@ after(async () => {
 });
 
 /** Opens the queue in Chrome, with a server and a database of its own. */
-async function openQueue(t: TestContext, browser: Browser, addPosts: (store: VesperaStore) => void) {
+async function openQueue(
+  t: TestContext,
+  browser: Browser,
+  addPosts: (store: VesperaStore) => void,
+  prepare?: (page: Page) => Promise<void>,
+) {
   const vespera = await serve(t, tempDir(t), webRoot);
   addChannel(vespera.store);
   addPosts(vespera.store);
@@ -47,6 +52,7 @@ async function openQueue(t: TestContext, browser: Browser, addPosts: (store: Ves
   onEnd(t, () => page.close());
   page.setDefaultTimeout(5_000);
   await page.route(url => url.origin !== vespera.base, route => route.abort());
+  await prepare?.(page);
   // The time on the page stands still until a test moves it, so a slow computer cannot change a result.
   await page.clock.install();
   await page.goto(`${vespera.base}/queue`);
@@ -65,6 +71,35 @@ async function openQueue(t: TestContext, browser: Browser, addPosts: (store: Ves
   };
   return { ...vespera, page, drawer, openPost, tap };
 }
+
+/**
+ * Counts in `window.renders` how often React put a change on the screen, by standing in for React's
+ * developer tools. It is a string, because tsx adds a helper to functions that the page does not have.
+ */
+async function countRenders(page: Page): Promise<void> {
+  await page.addInitScript(`
+    window.renders = 0;
+    window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+      supportsFiber: true,
+      inject() { return 1; },
+      onCommitFiberRoot() { window.renders += 1; },
+      onCommitFiberUnmount() {},
+      onPostCommitFiberRoot() {},
+      checkDCE() {},
+    };
+  `);
+}
+
+const rendersOf = (page: Page) => page.evaluate(() => (window as unknown as { renders: number }).renders);
+
+/** Lets the next poll happen and returns the server's answer to it. */
+async function poll(page: Page) {
+  const answer = page.waitForResponse(res => res.url().includes("/api/bootstrap"));
+  await page.clock.runFor(31_000);
+  return answer;
+}
+
+const addressOf = (page: Page, key: string) => new URL(page.url()).searchParams.get(key);
 
 function webTest(name: string, run: (t: TestContext, browser: Browser) => Promise<void>): void {
   it(name, async t => {
@@ -137,6 +172,9 @@ describe("web app", { concurrency: true }, () => {
     });
     const notice = page.locator("#held-posts");
     const release = notice.getByRole("button", { name: "Release post" });
+    await tap(notice.getByRole("button", { name: "Review" }));
+    // The list has just pushed the page down, so give the next tap the time a person would take.
+    await page.clock.runFor(1_300);
     await notice.getByRole("checkbox", { name: "Select all" }).check();
     await release.click();
     // The question has a button with the same name, and this tap was not meant for it.
@@ -155,7 +193,7 @@ describe("web app", { concurrency: true }, () => {
     assert.deepEqual(adapter.sent, []);
 
     await tap(runDue);
-    await page.getByText("Executed 1 due job(s) live.").waitFor();
+    await page.getByText("Ran 1 due post.").waitFor();
     assert.deepEqual(adapter.sent, ["missed"]);
   });
 
@@ -250,5 +288,117 @@ describe("web app", { concurrency: true }, () => {
     await tap(drawer.getByRole("button", { name: "Put in queue" }));
     await drawer.getByText("Saved changes to job.").waitFor();
     assert.equal(statusOf(store, "is out"), "queued");
+  });
+
+  webTest("a poll that finds nothing new renders nothing", async (t, browser) => {
+    const { store, page } = await openQueue(t, browser, store => addPost(store, "waiting", soon), countRenders);
+    await page.getByText("waiting", { exact: true }).first().waitFor();
+    await poll(page);
+    await page.waitForTimeout(300);
+    const before = await rendersOf(page);
+    assert.ok(before > 0);
+    assert.equal((await poll(page)).status(), 304);
+    await page.waitForTimeout(300);
+    assert.equal(await rendersOf(page), before);
+
+    store.updateJob(store.listJobs()[0].id, { title: "renamed" });
+    assert.equal((await poll(page)).status(), 200);
+    await page.getByText("renamed", { exact: true }).first().waitFor();
+  });
+
+  webTest("New Post keeps what was typed when new data arrives", async (t, browser) => {
+    const { store, page, drawer } = await openQueue(t, browser, store => addPost(store, "waiting", soon));
+    await page.getByRole("button", { name: "New Post" }).first().click();
+    const title = drawer.getByRole("textbox", { name: "Title / Hook" });
+    await title.fill("half written");
+    store.upsertChannel({ id: "studio", name: "Studio renamed" });
+    await poll(page);
+    await drawer.getByRole("option", { name: "Studio renamed" }).waitFor({ state: "attached" });
+    assert.equal(await title.inputValue(), "half written");
+    // Closing asks first, and keeping the form keeps the text.
+    await page.keyboard.press("Escape");
+    await drawer.getByText("What you entered is not saved.").waitFor();
+    assert.equal(await title.inputValue(), "half written");
+  });
+
+  webTest("New Post cannot be saved while a file is still uploading", async (t, browser) => {
+    const { page, drawer } = await openQueue(t, browser, store => addPost(store, "waiting", soon));
+    let finish = () => {};
+    const held = new Promise<void>(resolve => (finish = resolve));
+    await page.route("**/api/media/upload*", async route => {
+      await held;
+      await route.fulfill({ json: { ok: true, path: "media/clip.mp4", bytes: 4 } });
+    });
+    await page.getByRole("button", { name: "New Post" }).first().click();
+    await drawer
+      .getByLabel("Choose video")
+      .setInputFiles({ name: "clip.mp4", mimeType: "video/mp4", buffer: Buffer.from("clip") });
+    const waiting = drawer.getByRole("button", { name: "Waiting for upload..." });
+    await waiting.waitFor();
+    assert.equal(await waiting.isDisabled(), true);
+    finish();
+    await drawer.getByText("Uploaded (", { exact: false }).waitFor();
+    assert.equal(await drawer.getByRole("button", { name: "Add to Queue" }).isEnabled(), true);
+  });
+
+  webTest("a new date in the drawer moves the publish time with it", async (t, browser) => {
+    const { store, drawer, openPost } = await openQueue(t, browser, store => addPost(store, "move me", soon));
+    await openPost("move me");
+    await drawer.getByLabel("Date", { exact: true }).fill("2027-03-05");
+    await drawer.getByLabel("Time", { exact: true }).fill("14:30");
+    await drawer.getByRole("button", { name: "Save" }).click();
+    await drawer.getByText("Saved changes to job.").waitFor();
+    const job = store.listJobs()[0];
+    assert.equal(job.targetDate, "2027-03-05");
+    const zone = store.listChannels()[0].timezone;
+    const local = new Intl.DateTimeFormat("sv-SE", { timeZone: zone, dateStyle: "short", timeStyle: "short" });
+    assert.equal(local.format(new Date(job.publishAt!)), "2027-03-05 14:30");
+  });
+
+  webTest("?post= opens that post, stays over a reload, and Back closes it", async (t, browser) => {
+    const { store, base, page, drawer, openPost, tap } = await openQueue(t, browser, store => addPost(store, "linked", soon));
+    const { id } = store.listJobs()[0];
+    await openPost("linked");
+    assert.equal(addressOf(page, "post"), id);
+    await page.reload();
+    await drawer.waitFor();
+
+    // Back does not throw unsaved text away.
+    await drawer.getByRole("textbox").first().fill("changed");
+    await page.evaluate(() => history.back());
+    await drawer.getByText("Discard your changes?").waitFor();
+    assert.equal(addressOf(page, "post"), id);
+    await tap(drawer.getByRole("button", { name: "Discard changes" }));
+    await drawer.waitFor({ state: "detached" });
+    assert.equal(addressOf(page, "post"), null);
+
+    await page.goto(`${base}/queue?post=nope`);
+    await page.getByText("That post does not exist any more.").waitFor();
+    assert.equal(addressOf(page, "post"), null);
+    assert.equal(await drawer.count(), 0);
+  });
+
+  webTest("a page that does not load offers a reload, and the others keep working", async (t, browser) => {
+    const { page, tap } = await openQueue(t, browser, store => addPost(store, "waiting", soon));
+    await page.route("**/assets/AnalyticsView-*.js", route => route.abort());
+    const menu = page.getByRole("navigation", { name: "Pages" });
+    await menu.getByRole("button", { name: "Analytics" }).click();
+    await page.getByText("Vespera was updated.", { exact: false }).waitFor();
+    assert.equal(await page.getByRole("alert").getByRole("button", { name: "Reload" }).isVisible(), true);
+    // The banner pushed the page down, so this takes a tap like any after that.
+    await tap(menu.getByRole("button", { name: "Queue" }));
+    await page.getByText("waiting", { exact: true }).first().waitFor();
+  });
+
+  webTest("posts for a switched-off account are not counted as waiting or late", async (t, browser) => {
+    const { page } = await openQueue(t, browser, store => {
+      store.upsertConnection({ channelId: "studio", platform: "telegram", handle: "studio", enabled: false });
+      addPost(store, "waiting", soon);
+      addPost(store, "late but off", overdue, { platform: "telegram" });
+      addPost(store, "held but off", overdue, { platform: "telegram", status: "held" });
+    });
+    await page.getByText("1 queued", { exact: false }).waitFor();
+    assert.equal(await page.locator("#held-posts").count(), 0);
+    assert.equal(await page.getByText("Auto-Post is paused", { exact: false }).count(), 0);
   });
 });
