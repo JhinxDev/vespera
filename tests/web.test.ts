@@ -56,7 +56,8 @@ async function openQueue(
   // The time on the page stands still until a test moves it, so a slow computer cannot change a result.
   await page.clock.install();
   await page.goto(`${vespera.base}/queue`);
-  await page.clock.pauseAt(Date.now() + 1_000);
+  // Far enough ahead that a slow computer gets there in time, and before the page asks for data again.
+  await page.clock.pauseAt(Date.now() + 10_000);
 
   const drawer = page.getByRole("dialog");
   const openPost = async (title: string) => {
