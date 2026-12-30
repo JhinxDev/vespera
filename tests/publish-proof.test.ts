@@ -44,6 +44,7 @@ interface Item {
   item_id: string;
   desc: string;
   create_time: string;
+  visibility?: number;
 }
 
 const item = (id: string, desc: string, secondsAgo = 0): Item => ({
@@ -145,7 +146,8 @@ test("TikTok counts as published only with the new post in its own list", async 
     // The question appears late, "Post now" leads to the list, and the new post shows up on the second load.
     upload("asks", "ask(goToList)", [
       [item("7400000000000000001", "An older video", 3_600)],
-      [item("7400000000000000002", caption("asks")), item("7400000000000000001", "An older video", 3_600)],
+      // TikTok shows a new video to nobody else until it has checked it.
+      [{ ...item("7400000000000000002", caption("asks")), visibility: 2 }, item("7400000000000000001", "An older video", 3_600)],
     ]),
     upload("silent", ""),
     upload("stuck", "ask(() => {})"),
@@ -167,6 +169,8 @@ test("TikTok counts as published only with the new post in its own list", async 
 
   assert.equal(published.result.status, "published", published.result.message);
   assert.equal(published.result.remoteId, "7400000000000000002");
+  assert.match(published.result.message, /only you can see it for now/);
+  assert.equal(partTwo.result.message, "Published on TikTok.");
   assert.equal(published.result.remoteUrl, "https://www.tiktok.com/@studio/video/7400000000000000002");
   assert.deepEqual(published.notes, ["discard", "post-now", "post-request"]);
 

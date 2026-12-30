@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { chromium, type BrowserContext, type Locator, type Page } from "playwright";
 
 const execFileAsync = promisify(execFile);
+import { composePostText, X_LIMIT } from "../post-text.js";
 import { isOut, maybePublic, MAYBE_PUBLIC_MESSAGE, saysMaybePublic } from "../publish-once.js";
 import {
   answerTikTokQuestion,
@@ -2221,12 +2222,6 @@ export class EdgeStudioAdapter implements PublishAdapter {
     };
   }
 
-  private buildPostCopy(job: PublishJob): string {
-    const base = job.payload.caption ?? job.payload.postText ?? job.payload.description ?? job.title;
-    const tags = job.payload.hashtags?.length ? `\n\n${job.payload.hashtags.join(" ")}` : "";
-    return `${base}${tags}`.trim();
-  }
-
   private async runTikTokUpload(
     page: Page,
     job: PublishJob,
@@ -2269,7 +2264,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
     await captionBox.waitFor({ state: "visible", timeout: 35_000 });
     await captionBox.click();
     await page.keyboard.press("Control+A");
-    await page.keyboard.insertText(this.buildPostCopy(job));
+    await page.keyboard.insertText(composePostText(job));
     await page.keyboard.press("Escape");
 
     if (job.payload.aiDisclosure) {
@@ -2323,7 +2318,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
       };
     }
 
-    const caption = this.buildPostCopy(job);
+    const caption = composePostText(job);
     if (findRecentTikTokTwin(watch.items(), caption)) {
       return maybePublic("TikTok already lists a post with exactly this caption from the last day.", {
         screenshotFile: await this.saveShot(page, `${channel.id}-tiktok-may-be`),
@@ -2360,7 +2355,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
         remoteId: item.id,
         remoteUrl: tikTokPostUrl(job.handle, item.id),
         screenshotFile: await this.saveShot(page, `${channel.id}-tiktok-done`),
-        message: `Published on TikTok.${item.onlyMe ? " Only you can see it." : ""}${item.inReview ? " TikTok is still reviewing it." : ""}`,
+        message: `Published on TikTok.${item.onlyMe || item.inReview ? " TikTok checks new videos first, so only you can see it for now." : ""}`,
       };
     }
     // The one case that is certainly not public: the question is still open and nothing was sent.
@@ -2507,7 +2502,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
 
     const appliedExtras: string[] = [];
     const descBox = page.locator("#textbox").nth(1);
-    const rawDescCopy = job.payload.description ?? this.buildPostCopy(job);
+    const rawDescCopy = composePostText(job);
     const chapterMeta = rawDescCopy
       ? normalizeYouTubeDescriptionForChapters(rawDescCopy)
       : { text: "", chapterCount: 0, reordered: false, warnings: [] };
@@ -2906,7 +2901,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
       }
       editor = fallbackEditor;
     }
-    const postText = truncateAtWordBoundary(this.buildPostCopy(job), 280);
+    const postText = truncateAtWordBoundary(composePostText(job), X_LIMIT);
     await editor.scrollIntoViewIfNeeded().catch(() => {});
     const editorTag = await editor.evaluate(el => el.tagName).catch(() => "");
     if (editorTag === "TEXTAREA") {
@@ -3136,7 +3131,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
       .first();
     await captionBox.waitFor({ state: "visible", timeout: 20_000 });
     await captionBox.click();
-    await page.keyboard.insertText(this.buildPostCopy(job));
+    await page.keyboard.insertText(composePostText(job));
 
     if (job.payload.aiDisclosure) {
       const aiSwitch = page.locator('input[role="switch"], [role="switch"]').first();
@@ -3194,7 +3189,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
     const editor = page.locator('[contenteditable="true"], textarea').first();
     if (await editor.isVisible().catch(() => false)) {
       await editor.click();
-      const copy = this.buildPostCopy(job);
+      const copy = composePostText(job);
       await page.keyboard.insertText(copy);
       const publishBtn = page.getByRole("button", { name: /publish|share|post/i }).last();
       if (await publishBtn.isVisible().catch(() => false) && !(await publishBtn.isDisabled().catch(() => true))) {
@@ -3288,7 +3283,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
     const editor = page.locator('[contenteditable="true"]').first();
     await editor.waitFor({ state: "visible", timeout: 20_000 });
     await editor.click();
-    const copy = this.buildPostCopy(job).slice(0, 500);
+    const copy = composePostText(job).slice(0, 500);
     await page.keyboard.insertText(copy);
     const postBtn = page.getByRole("button", { name: /^post$/i }).last();
     if (await postBtn.isVisible().catch(() => false) && !(await postBtn.isDisabled().catch(() => true))) {
