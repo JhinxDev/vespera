@@ -291,7 +291,7 @@ export function ConnectAppView({
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
-      <div className="mx-auto mt-4 max-w-4xl space-y-4 px-4 sm:px-6">
+      <main className="mx-auto mt-4 max-w-4xl space-y-4 px-4 sm:px-6">
         {data.liveBrowser?.session?.active && !liveSession && (
           <div className="vsp-card flex flex-wrap items-center justify-between gap-3 border border-emerald-500/35 bg-emerald-500/8 px-4 py-3 text-xs">
             <div className="flex items-center gap-2.5">
@@ -514,7 +514,7 @@ export function ConnectAppView({
             Launch Custom Tab
           </button>
         </div>
-      </div>
+      </main>
 
       <NewChannelModal
         open={newChannelOpen}
