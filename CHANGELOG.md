@@ -4,6 +4,11 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.14.2 - 2026-12-30
+
+- **Emojis in YouTube Comments**: YouTube draws emojis as pictures, so Vespera left them out, and a comment with nothing but an emoji could not be read at all. Both show up now, and comments that are saved already stay the same ones.
+- **Empty Comment Lists**: a YouTube video whose comment list is empty no longer counts as "could not be read" in every sync.
+
 ## 1.14.1 - 2026-12-30
 
 - **Right Number at the Top**: the bar at the top counts a video as published when one of its posts went back to draft, the same as the queue does.

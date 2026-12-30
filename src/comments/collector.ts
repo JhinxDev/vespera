@@ -488,7 +488,7 @@ async function expandYouTubeReplyThreads(page: Page, maxThreads = 25, maxClicks 
   }
 }
 
-async function scrapeYouTubeCommentsFromPage(
+export async function scrapeYouTubeCommentsFromPage(
   page: Page,
   channelId: string,
   fallbackVideo?: { id: string; title: string; url?: string },
@@ -509,6 +509,8 @@ async function scrapeYouTubeCommentsFromPage(
         authorHandle: string;
         authorAvatarUrl: string;
         text: string;
+        /** What the made-up id comes from. Without emojis if there are words, so that saved comments keep their id. */
+        idText: string;
         publishedLabel: string;
         likeText: string;
         replyTextCount: string;
@@ -520,6 +522,7 @@ async function scrapeYouTubeCommentsFromPage(
           authorHandle: string;
           authorAvatarUrl: string;
           text: string;
+          idText: string;
           publishedLabel: string;
           likeText: string;
           likedByOwner: boolean;
@@ -565,6 +568,19 @@ async function scrapeYouTubeCommentsFromPage(
         return found;
       };
 
+      // YouTube draws every emoji as a picture, so the text alone leaves them out.
+      const withEmoji = (el: Element | null | undefined): string => {
+        if (!el) return "";
+        let out = "";
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+        while (walker.nextNode()) {
+          const node = walker.currentNode;
+          if (node instanceof HTMLImageElement) out += node.alt;
+          else if (node instanceof Text) out += node.data;
+        }
+        return out;
+      };
+
       const extractCommentNode = (node: Element) => {
         const authorEl = q(node, "#author-text, a#author-text, .author-text");
         const contentEl = q(node, "#content-text, yt-formatted-string#content-text, .comment-text");
@@ -572,7 +588,8 @@ async function scrapeYouTubeCommentsFromPage(
         const timeHref = (timeEl?.closest("a") ?? q(node, 'a[href*="lc="]'))?.getAttribute("href") ?? "";
         const lcMatch = /[?&]lc=([A-Za-z0-9_.-]+)/.exec(timeHref);
         const authorName = (authorEl?.textContent ?? "").replace(/\s+/g, " ").trim();
-        const text = (contentEl?.textContent ?? "").replace(/\s+/g, " ").trim();
+        const text = withEmoji(contentEl).replace(/\s+/g, " ").trim();
+        const plainText = (contentEl?.textContent ?? "").replace(/\s+/g, " ").trim();
         const avatarEl = q(node, "img#img, img.yt-img-shadow, img") as HTMLImageElement | null;
         const likeHost = q(node, "#like-button");
         const likeBtn = q(node, '#like-button ytcp-icon-button, #like-button button, #like-button [role="button"], #like-button');
@@ -607,6 +624,7 @@ async function scrapeYouTubeCommentsFromPage(
           timeHref,
           authorName,
           text,
+          idText: (plainText || text).slice(0, 1200),
           avatarSrc: avatarEl?.src ?? "",
           publishedLabel: (timeEl?.textContent ?? "").replace(/\s+/g, " ").trim(),
           likeText: (voteEl?.textContent ?? "").trim(),
@@ -646,6 +664,7 @@ async function scrapeYouTubeCommentsFromPage(
           authorHandle: string;
           authorAvatarUrl: string;
           text: string;
+          idText: string;
           publishedLabel: string;
           likeText: string;
           likedByOwner: boolean;
@@ -668,6 +687,7 @@ async function scrapeYouTubeCommentsFromPage(
             authorHandle: rData.authorName.startsWith("@") ? rData.authorName : `@${rData.authorName.replace(/^@/, "")}`,
             authorAvatarUrl: rData.avatarSrc,
             text: rData.text.slice(0, 1200),
+            idText: rData.idText,
             publishedLabel: rData.publishedLabel,
             likeText: rData.likeText,
             likedByOwner: rData.likedByOwner,
@@ -691,6 +711,7 @@ async function scrapeYouTubeCommentsFromPage(
           authorHandle: rootData.authorName.startsWith("@") ? rootData.authorName : `@${rootData.authorName.replace(/^@/, "")}`,
           authorAvatarUrl: rootData.avatarSrc,
           text: rootData.text.slice(0, 1200),
+          idText: rootData.idText,
           publishedLabel: rootData.publishedLabel,
           likeText: rootData.likeText,
           replyTextCount: (replyToggleEl?.textContent ?? "").trim(),
@@ -707,9 +728,9 @@ async function scrapeYouTubeCommentsFromPage(
   }
 
   return rawRows.map(r => {
-    const remoteCommentId = r.lcId || buildStableCommentId(channelId, r.authorName, r.text);
+    const remoteCommentId = r.lcId || buildStableCommentId(channelId, r.authorName, r.idText);
     const replies: CommentReplyItem[] = r.replies.map(rep => ({
-      id: rep.lcId || buildStableCommentId(`${channelId}:${remoteCommentId}`, rep.authorName, rep.text),
+      id: rep.lcId || buildStableCommentId(`${channelId}:${remoteCommentId}`, rep.authorName, rep.idText),
       authorName: rep.authorName,
       authorHandle: rep.authorHandle,
       authorAvatarUrl: rep.authorAvatarUrl,
@@ -750,6 +771,9 @@ async function scrapeYouTubeCommentsFromPage(
   });
 }
 
+/** A thread, or what Studio shows in place of an empty list. */
+const YOUTUBE_COMMENT_LIST = "ytcp-comment-thread, #empty-state-message, #comments-section-message";
+
 async function clearYouTubeUnengagedFilterIfNeeded(page: Page): Promise<boolean> {
   const removeBtn = page
     .locator(
@@ -759,7 +783,7 @@ async function clearYouTubeUnengagedFilterIfNeeded(page: Page): Promise<boolean>
   if (await removeBtn.isVisible().catch(() => false)) {
     await removeBtn.click({ timeout: 5000 }).catch(() => {});
     await page
-      .locator("ytcp-comment-thread, #empty-state-message")
+      .locator(YOUTUBE_COMMENT_LIST)
       .first()
       .waitFor({ state: "attached", timeout: 8_000 })
       .catch(() => {});
@@ -770,15 +794,19 @@ async function clearYouTubeUnengagedFilterIfNeeded(page: Page): Promise<boolean>
 }
 
 /** Opens a comment list of Studio. Throws when the list did not appear, so that it is not taken for empty. */
-async function openYouTubeCommentList(page: Page, url: string, settleMs: number): Promise<void> {
-  const list = "ytcp-comment-thread, #empty-state-message";
-  const load = await openPage(page, url, { timeout: 35_000, ready: `${list}, ytcp-comments-section` });
+export async function openYouTubeCommentList(page: Page, url: string, settleMs: number): Promise<void> {
+  const load = await openPage(page, url, { timeout: 35_000, ready: `${YOUTUBE_COMMENT_LIST}, ytcp-comments-section` });
   if (!load.ok) throw new Error(`YouTube Studio comments did not load (${load.reason}).`);
-  await page.locator(list).first().waitFor({ state: "attached", timeout: 8_000 }).catch(() => {});
+  await page.locator(YOUTUBE_COMMENT_LIST).first().waitFor({ state: "attached", timeout: 8_000 }).catch(() => {});
   await waitForStableCount(page, "ytcp-comment-thread", settleMs);
   await clearYouTubeUnengagedFilterIfNeeded(page);
-  if ((await page.locator(list).count().catch(() => 0)) === 0) {
+  if ((await page.locator(YOUTUBE_COMMENT_LIST).count().catch(() => 0)) === 0) {
     throw new Error("The YouTube comment list did not appear.");
+  }
+  // Studio shows its errors in the same place as "No comments found".
+  const message = await page.locator("#comments-section-message").allInnerTexts().catch(() => []);
+  if (/went wrong|error|couldn.t|could not|try again/i.test(message.join(" "))) {
+    throw new Error("YouTube could not show the comment list.");
   }
 }
 
@@ -1204,6 +1232,18 @@ export async function locateYouTubeThreadIndex(
       };
       const flat = (value: string | null | undefined) => (value ?? "").replace(/\s+/g, " ").trim();
       const name = (value: string) => flat(value).replace(/^@+/, "").toLowerCase();
+      // YouTube draws every emoji as a picture, so the text alone leaves them out.
+      const withEmoji = (el: Element | null | undefined): string => {
+        if (!el) return "";
+        let out = "";
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+        while (walker.nextNode()) {
+          const node = walker.currentNode;
+          if (node instanceof HTMLImageElement) out += node.alt;
+          else if (node instanceof Text) out += node.data;
+        }
+        return out;
+      };
       // Stand-in ids were made from author and text, because Studio showed no id for the comment.
       const madeUp = !remoteId || remoteId.startsWith("cmt_");
       const linksToId = new RegExp(`[?&]lc=${remoteId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_.-])`);
@@ -1216,8 +1256,11 @@ export async function locateYouTubeThreadIndex(
           return own('a[href*="lc="]').some(a => linksToId.test(a.getAttribute("href") ?? "")) ? [index] : [];
         }
         const shownAuthor = own("#author-text, a#author-text, .author-text")[0]?.textContent;
-        const shownText = flat(own("#content-text, yt-formatted-string#content-text, .comment-text")[0]?.textContent);
-        const sameText = shownText === text || (text.length >= 1200 && shownText.startsWith(text));
+        const shown = own("#content-text, yt-formatted-string#content-text, .comment-text")[0];
+        // Comments that were saved before emojis were read have only the words.
+        const sameText = [withEmoji(shown), shown?.textContent].map(flat).some(
+          value => value === text || (text.length >= 1200 && value.startsWith(text)),
+        );
         return name(shownAuthor ?? "") === name(author) && sameText ? [index] : [];
       });
       return hits.length === 1 ? hits[0]! : hits.length === 0 ? -1 : -2;
@@ -1660,6 +1703,18 @@ export async function locateYouTubeReplyIndex(
       };
       const flat = (value: string | null | undefined) => (value ?? "").replace(/\s+/g, " ").trim();
       const name = (value: string) => flat(value).replace(/^@+/, "").toLowerCase();
+      // YouTube draws every emoji as a picture, so the text alone leaves them out.
+      const withEmoji = (el: Element | null | undefined): string => {
+        if (!el) return "";
+        let out = "";
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+        while (walker.nextNode()) {
+          const node = walker.currentNode;
+          if (node instanceof HTMLImageElement) out += node.alt;
+          else if (node instanceof Text) out += node.data;
+        }
+        return out;
+      };
       const repliesContainer = qAll(thread, "ytcp-comment-replies-section, #replies")[0];
       const childEls = repliesContainer
         ? qAll(repliesContainer, "ytcp-comment")
@@ -1673,8 +1728,10 @@ export async function locateYouTubeReplyIndex(
           return qAll(child, 'a[href*="lc="]').some(a => linksToId.test(a.getAttribute("href") ?? "")) ? [index] : [];
         }
         const shownAuthor = name(qAll(child, "#author-text, a#author-text, .author-text")[0]?.textContent ?? "");
-        const shownText = flat(qAll(child, "#content-text, yt-formatted-string#content-text, .comment-text")[0]?.textContent);
-        const sameText = shownText === text || (text.length >= 1200 && shownText.startsWith(text));
+        const shown = qAll(child, "#content-text, yt-formatted-string#content-text, .comment-text")[0];
+        const sameText = [withEmoji(shown), shown?.textContent].map(flat).some(
+          value => value === text || (text.length >= 1200 && value.startsWith(text)),
+        );
         return authors.map(name).includes(shownAuthor) && sameText ? [index] : [];
       });
       return hits.length === 1 ? hits[0]! : hits.length === 0 ? -1 : -2;
@@ -1917,7 +1974,7 @@ export async function reactToChannelComment(
           // Authoritative post-reload readback inside the same Studio session before updating local SQLite.
           await page.reload({ waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => {});
           await page
-            .locator("ytcp-comment-thread, #empty-state-message")
+            .locator(YOUTUBE_COMMENT_LIST)
             .first()
             .waitFor({ state: "attached", timeout: 10_000 })
             .catch(() => {});
