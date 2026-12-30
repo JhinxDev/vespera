@@ -63,13 +63,17 @@ function extractTag(block: string, tag: string, decode = decodeText): string | u
 }
 
 /** Newest first, as most feeds are. A feed that lists its oldest item first is turned around. */
-function newestFirst(items: ParsedFeedItem[]): ParsedFeedItem[] {
+function newestFirst(items: ParsedFeedItem[]): { items: ParsedFeedItem[]; turnedAround: boolean } {
   const times = items.map(item => Date.parse(item.publishedAt ?? ""));
-  const oldestFirst = times.every(Number.isFinite) && times.length > 1 && times[0]! < times[times.length - 1]!;
-  return oldestFirst ? [...items].reverse() : items;
+  const turnedAround = times.every(Number.isFinite) && times.length > 1 && times[0]! < times[times.length - 1]!;
+  return { items: turnedAround ? [...items].reverse() : items, turnedAround };
 }
 
 export function parseRssOrAtomXml(xml: string): ParsedFeedItem[] {
+  return parseFeed(xml).items;
+}
+
+export function parseFeed(xml: string): { items: ParsedFeedItem[]; turnedAround: boolean } {
   const items: ParsedFeedItem[] = [];
   const rssMatches = Array.from(xml.matchAll(/<item\b[\s\S]*?<\/item>/gi));
   for (const m of rssMatches) {
@@ -111,19 +115,23 @@ export function parseRssOrAtomXml(xml: string): ParsedFeedItem[] {
 export function pickNewFeedItems(
   items: ParsedFeedItem[],
   feed: { lastGuid?: string; lastCheckedAt?: string },
+  turnedAround = false,
 ): { take: ParsedFeedItem[]; lastGuid?: string; more: boolean } {
   const newest = items[0]?.guid;
   // A feed that is new here starts with its latest three, not with its whole history.
   if (!feed.lastGuid) return { take: items.slice(0, 3).reverse(), lastGuid: newest, more: false };
   const known = items.findIndex(item => item.guid === feed.lastGuid);
   let fresh = known >= 0 ? items.slice(0, known) : items;
-  if (known < 0) {
-    // The saved item left the feed. Only what is newer than the last check counts.
+  // Up to 1.13 the first item in the feed was saved as the last one seen. In a feed that lists its oldest
+  // item first, that is the oldest one, and the whole history would count as new.
+  const savedOldest = turnedAround && known === items.length - 1;
+  if (known < 0 || savedOldest) {
+    // The saved item says nothing here. Only what is newer than the last check counts.
     const since = Date.parse(feed.lastCheckedAt ?? "");
     const dated = items.filter(item => Number.isFinite(Date.parse(item.publishedAt ?? "")));
     fresh = dated.length > 0 && Number.isFinite(since)
       ? dated.filter(item => Date.parse(item.publishedAt!) > since)
-      : items.slice(0, 3);
+      : savedOldest ? [] : items.slice(0, 3);
   }
   const waiting = [...fresh].reverse();
   const take = waiting.slice(0, MAX_NEW_ITEMS);
@@ -147,12 +155,12 @@ export async function syncRssFeed(
       return { feedId: feed.id, queued: 0, held: 0, itemsSeen: 0, error: err };
     }
     const xml = await res.text();
-    const items = parseRssOrAtomXml(xml);
+    const { items, turnedAround } = parseFeed(xml);
     let queued = 0;
     let held = 0;
     // After a long break an older database may not know that these items went out already.
     const newItemStatus = !feed.autoPublish ? "draft" : feed.holdNextItems ? "held" : "queued";
-    const picked = pickNewFeedItems(items, feed);
+    const picked = pickNewFeedItems(items, feed, turnedAround);
 
     const channel = store.getChannel(feed.channelId);
     const zone = channel?.timezone ?? "UTC";

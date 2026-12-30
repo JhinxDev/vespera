@@ -342,7 +342,7 @@ export function describeTikTokZeroViews(videos: TikTokListedVideo[], now = Date.
   const recent = open.filter(video => video.created >= now - 30 * day && video.created <= now - day);
   if (recent.length < 2 || recent.some(video => video.views! > 0)) return undefined;
   if (!open.some(video => video.created < now - 30 * day && video.views! > 0)) return undefined;
-  const since = new Date(Math.min(...recent.map(video => video.created))).toISOString().slice(0, 10);
+  const since = new Date(Math.min(...recent.map(video => video.created))).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
   return `TikTok shows 0 views on all ${recent.length} videos since ${since}. The account may be restricted.`;
 }
 

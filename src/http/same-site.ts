@@ -22,11 +22,11 @@ const READ_ONLY = new Set(["GET", "HEAD", "OPTIONS"]);
 
 const first = (value: string | string[] | undefined) => (Array.isArray(value) ? value[0] : value)?.split(",")[0]?.trim();
 
-/** The host without port. Behind a reverse proxy, the port and the scheme often differ. */
-function hostnameOf(value: string | undefined): string | undefined {
+function parseHost(value: string | undefined): { name: string; port: string } | undefined {
   if (!value || value === "null") return undefined;
   try {
-    return new URL(value.includes("://") ? value : `http://${value}`).hostname.toLowerCase() || undefined;
+    const url = new URL(value.includes("://") ? value : `http://${value}`);
+    return url.hostname ? { name: url.hostname.toLowerCase(), port: url.port } : undefined;
   } catch {
     return undefined;
   }
@@ -43,8 +43,12 @@ export function isFromOtherSite({ method, headers, hasValidToken, publicBaseUrl,
 
   const origin = headers.origin;
   if (origin === undefined) return false;
-  const from = hostnameOf(origin);
+  const from = parseHost(origin);
   // "null" is what a sandboxed frame or a local file sends.
   if (!from) return true;
-  return ![headers.host, first(headers["x-forwarded-host"]), publicBaseUrl].some(own => hostnameOf(own) === from);
+  return ![headers.host, first(headers["x-forwarded-host"]), publicBaseUrl].some(value => {
+    const own = parseHost(value);
+    // Another port on the same machine is another app. A reverse proxy often leaves the port out.
+    return own?.name === from.name && (!own.port || own.port === from.port);
+  });
 }

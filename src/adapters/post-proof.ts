@@ -243,14 +243,24 @@ function squash(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
 }
 
-/** The post that was just sent: made after the click, and its caption starts like this one. */
-export function findTikTokItem(items: TikTokListItem[], caption: string, clickedAt: number): TikTokListItem | undefined {
-  const start = squash(caption).slice(0, 28);
+/**
+ * The post that was just sent: made after the click, and its caption starts like this one. `known` are the
+ * posts that are certainly others, such as the part before this one with nearly the same caption.
+ */
+export function findTikTokItem(
+  items: TikTokListItem[],
+  caption: string,
+  clickedAt: number,
+  known: ReadonlySet<string> = new Set(),
+): TikTokListItem | undefined {
+  const whole = squash(caption);
+  const start = whole.slice(0, 28);
   if (!start) return undefined;
+  const isSame = (item: TikTokListItem) => Number(squash(item.caption) === whole);
   return items
     // A minute of slack, because TikTok's clock and this one are not the same.
-    .filter(item => item.createdAt >= clickedAt - 60_000 && squash(item.caption).startsWith(start))
-    .sort((a, b) => b.createdAt - a.createdAt)[0];
+    .filter(item => !known.has(item.id) && item.createdAt >= clickedAt - 60_000 && squash(item.caption).startsWith(start))
+    .sort((a, b) => isSame(b) - isSame(a) || b.createdAt - a.createdAt)[0];
 }
 
 /** A post with exactly this caption from the last day. Posting it again would most likely double it. */
@@ -267,6 +277,8 @@ export function tikTokPostUrl(handle: string, id: string): string | undefined {
 export interface TikTokWatch {
   /** Every post any list answer has named so far. */
   items: () => TikTokListItem[];
+  /** The post with this caption that is new since the click. */
+  findNew: (caption: string) => TikTokListItem | undefined;
   /** Call right before the click. */
   noteClick: () => void;
   clickedAt: () => number;
@@ -274,9 +286,15 @@ export interface TikTokWatch {
   postRequested: () => boolean;
 }
 
-/** Listens to the page from now on. Start it early: the list may load before the click. */
-export function watchTikTok(page: Page): TikTokWatch {
+/**
+ * Listens to the page from now on. Start it early: the list may load before the click. `savedIds` are the
+ * posts of this account that Vespera already has.
+ */
+export function watchTikTok(page: Page, savedIds: string[] = []): TikTokWatch {
   const items = new Map<string, TikTokListItem>();
+  const known = new Set(savedIds);
+  /** Lists asked for before the click. Their answer can come after it, and names only older posts. */
+  const early = new WeakSet<object>();
   let clickedAt = Number.POSITIVE_INFINITY;
   let postRequested = false;
   page.on("response", response => {
@@ -284,11 +302,15 @@ export function watchTikTok(page: Page): TikTokWatch {
     void response
       .json()
       .then(body => {
-        for (const item of parseTikTokItemList(body)) items.set(item.id, item);
+        for (const item of parseTikTokItemList(body)) {
+          items.set(item.id, item);
+          if (early.has(response.request())) known.add(item.id);
+        }
       })
       .catch(() => {});
   });
   page.on("request", request => {
+    if (!Number.isFinite(clickedAt) && TIKTOK_LIST_PATH.test(request.url())) early.add(request);
     if (!Number.isFinite(clickedAt) || ["GET", "HEAD", "OPTIONS"].includes(request.method())) return;
     let path = "";
     try {
@@ -300,6 +322,7 @@ export function watchTikTok(page: Page): TikTokWatch {
   });
   return {
     items: () => [...items.values()],
+    findNew: caption => findTikTokItem([...items.values()], caption, clickedAt, known),
     noteClick: () => {
       clickedAt = Date.now();
       postRequested = false;
@@ -320,19 +343,19 @@ export async function findInTikTokList(
   { polls, pollMs }: { polls: number; pollMs: number },
 ): Promise<TikTokListItem | undefined> {
   for (let load = 0; load <= 3; load++) {
-    const listed = findTikTokItem(watch.items(), caption, watch.clickedAt());
+    const listed = watch.findNew(caption);
     if (listed) return listed;
     if (load > 0 || !/\/tiktokstudio\/content/i.test(page.url())) {
       // A page that does not load is tried again, and ends as "not found".
       await page.goto(TIKTOK_CONTENT_URL, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
     }
     for (let poll = 0; poll < polls; poll++) {
-      const item = findTikTokItem(watch.items(), caption, watch.clickedAt());
+      const item = watch.findNew(caption);
       if (item) return item;
       await page.waitForTimeout(pollMs);
     }
   }
-  return findTikTokItem(watch.items(), caption, watch.clickedAt());
+  return watch.findNew(caption);
 }
 
 // ---------------- Instagram, Facebook, Reddit, Threads ----------------

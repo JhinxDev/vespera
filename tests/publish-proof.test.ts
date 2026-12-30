@@ -121,7 +121,7 @@ test("TikTok counts as published only with the new post in its own list", async 
   const sites = new Map<string, BrowserContext>();
   t.mock.method(chromium, "launchPersistentContext", async (profileDir: string) => sites.get(profileDir)!);
 
-  async function upload(id: string, afterPost: string, lists: Item[][] = [[]]) {
+  async function upload(id: string, afterPost: string, lists: Item[][] = [[]], savedRemoteIds?: string[]) {
     store.upsertChannel({ id, name: "Studio" });
     store.upsertConnection({ channelId: id, platform: "tiktok", handle: "@studio", adapter: "edge_studio" });
     const job = addPost(store, `${CAPTION} (${id})`, new Date(Date.now() - 60_000).toISOString(), {
@@ -135,12 +135,13 @@ test("TikTok counts as published only with the new post in its own list", async 
     const notes: string[] = [];
     await tikTokSite(context, uploadPage(afterPost), lists, notes);
     sites.set(channel.profileDir, context);
-    const result = await adapter.execute(job, channel, channel.connections[0]!, { headless: true });
+    const result = await adapter.execute(job, channel, channel.connections[0]!, { headless: true, savedRemoteIds });
     return { result, notes };
   }
 
   const caption = (id: string) => `${CAPTION} (${id})`;
-  const [published, nothing, unanswered, notListed, failed, sentButStuck] = await Promise.all([
+  const partOne = item("7400000000000000005", `${CAPTION} (part1)`, 5);
+  const [published, nothing, unanswered, notListed, failed, sentButStuck, partTwo, onlyPartOne] = await Promise.all([
     // The question appears late, "Post now" leads to the list, and the new post shows up on the second load.
     upload("asks", "ask(goToList)", [
       [item("7400000000000000001", "An older video", 3_600)],
@@ -155,7 +156,14 @@ test("TikTok counts as published only with the new post in its own list", async 
     upload("error", "document.querySelector('#after').textContent = 'Something went wrong. Please try again later.'"),
     // The request left, but the question stayed: nobody can tell whether it is public.
     upload("sent", "ask(send)"),
+    // The part before this one went out a moment ago and starts with the same words.
+    upload("part2", "ask(goToList)", [[partOne], [item("7400000000000000006", caption("part2")), partOne]], [partOne.item_id]),
+    upload("part3", "ask(goToList)", [[partOne]], [partOne.item_id]),
   ]);
+
+  assert.deepEqual([partTwo.result.status, partTwo.result.remoteId], ["published", "7400000000000000006"], partTwo.result.message);
+  assert.deepEqual(partTwo.notes, ["discard", "post-now", "post-request"]);
+  assert.deepEqual([onlyPartOne.result.status, onlyPartOne.result.remoteId], ["needs_human_action", undefined]);
 
   assert.equal(published.result.status, "published", published.result.message);
   assert.equal(published.result.remoteId, "7400000000000000002");
@@ -224,6 +232,28 @@ test("a list that fills slowly is loaded again, at most three times", async t =>
   assert.deepEqual([third.found?.id, third.loads], ["7400000000000000009", 3]);
   const never = await load([[older]]);
   assert.deepEqual([never.found, never.loads], [undefined, 4]);
+});
+
+test("a post that was in the list before the click is never the new one", async t => {
+  const page = await localPage(t, "<p>Upload</p>", "https://www.tiktok.com/tiktokstudio/upload");
+  if (!page) return;
+  let list = [item("7400000000000000001", `${CAPTION} (part 1)`, 5)];
+  await page.route("**/item_list/**", route => route.fulfill({ json: { item_list: list } }));
+  const read = () => page.evaluate(() => fetch("/creator/manage/item_list/v1/").then(res => res.json()));
+  const watch = watchTikTok(page);
+  const seen = async (count: number) => {
+    while (watch.items().length < count) await page.waitForTimeout(10);
+  };
+  // Asked for before the click, answered around it.
+  await read();
+  watch.noteClick();
+  await seen(1);
+  assert.equal(watch.findNew(`${CAPTION} (part 2)`), undefined);
+  // Of two that fit, the one with the whole caption counts.
+  list = [item("7400000000000000003", `${CAPTION} (part 3)`), item("7400000000000000002", `${CAPTION} (part 2)`, 2), ...list];
+  await read();
+  await seen(3);
+  assert.equal(watch.findNew(`${CAPTION} (part 2)`)?.id, "7400000000000000002");
 });
 
 test("TikTok list entries are matched by caption and time", () => {

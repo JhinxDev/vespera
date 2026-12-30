@@ -12,7 +12,6 @@ import {
   findInTikTokList,
   findNewXPost,
   findRecentTikTokTwin,
-  findTikTokItem,
   isNewText,
   isYouTubeStillUploading,
   judgeFacebookPost,
@@ -837,6 +836,8 @@ export function findSystemEdgeExecutable(): string {
  * Auth cookies, Local Storage, IndexedDB, and saved credentials are never touched.
  */
 export function clearProfileSessionRestore(profileDir: string): void {
+  // Out of time: the next browser may be using this profile already.
+  if (currentProfileRun()?.expired) return;
   const defaultDir = join(profileDir, "Default");
   if (!existsSync(defaultDir)) return;
 
@@ -1762,6 +1763,8 @@ export class EdgeStudioAdapter implements PublishAdapter {
     const headless = options.headless ?? (needsDisplay && canRunOnLinuxDisplay ? false : true);
     const run: PublishRun = { sent: false };
     return await withChannelProfileLock(channel.profileDir, async (): Promise<ExecutionResult> => {
+      const stopped = options.dryRun ? undefined : options.stopBeforeStart?.();
+      if (stopped) return stopped;
       let ctx: BrowserContext;
       try {
         ctx = await launchChannelEdge(channel.profileDir, headless);
@@ -1839,7 +1842,10 @@ export class EdgeStudioAdapter implements PublishAdapter {
 
         if (job.platform === "youtube") await skipYouTubeInterstitial(page);
 
-        const result = await this.runOnPlatform(page, job, channel, run, check.observedChannelId ?? expectedYouTubeId);
+        const result = await this.runOnPlatform(page, job, channel, run, {
+          youTubeChannelId: check.observedChannelId ?? expectedYouTubeId,
+          savedRemoteIds: options.savedRemoteIds,
+        });
         if (result) {
           // After the last click, a challenge or an alert on the page does not prove that nothing went out.
           return run.sent && !isOut(result) ? maybePublic(result.message, result) : result;
@@ -1877,9 +1883,9 @@ export class EdgeStudioAdapter implements PublishAdapter {
     job: PublishJob,
     channel: ChannelConfig,
     run: PublishRun,
-    youTubeChannelId?: string,
+    { youTubeChannelId, savedRemoteIds }: { youTubeChannelId?: string; savedRemoteIds?: string[] },
   ): Promise<ExecutionResult | undefined> {
-    if (job.platform === "tiktok") return await this.runTikTokUpload(page, job, channel, run);
+    if (job.platform === "tiktok") return await this.runTikTokUpload(page, job, channel, run, savedRemoteIds);
     if (job.platform === "youtube") return await this.runYouTubeUpload(page, job, channel, run, youTubeChannelId);
     if (job.platform === "x") return await this.runXPost(page, job, channel, run);
     if (job.platform === "instagram") return await this.runInstagramReel(page, job, channel, run);
@@ -2197,10 +2203,13 @@ export class EdgeStudioAdapter implements PublishAdapter {
     });
   }
 
-  private async saveShot(page: Page, prefix: string): Promise<string> {
+  /** Without a picture the result still counts: a post that is out must not end as an error here. */
+  private async saveShot(page: Page, prefix: string): Promise<string | undefined> {
     const name = `${prefix}-${Date.now()}.png`;
-    await page.screenshot({ path: join(this.evidenceDir, name) });
-    return name;
+    return await page.screenshot({ path: join(this.evidenceDir, name) }).then(
+      () => name,
+      () => undefined,
+    );
   }
 
   /** For a click that the page never answered with a sign of success. `execute` adds that it may be public. */
@@ -2223,9 +2232,10 @@ export class EdgeStudioAdapter implements PublishAdapter {
     job: PublishJob,
     channel: ChannelConfig,
     run: PublishRun,
+    savedRemoteIds?: string[],
   ): Promise<ExecutionResult> {
     // Listening from the start: the list of posts is the only proof, and TikTok may load it at any time.
-    const watch = watchTikTok(page);
+    const watch = watchTikTok(page, savedRemoteIds);
     const bodyText = (await page.locator("body").innerText().catch(() => "")).toLowerCase();
     const check = detectAuthOrChallengeSnapshot(page.url(), bodyText, "tiktok");
     if (check.status !== "signed_in") {
@@ -2326,7 +2336,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
     const verdict = await waitForPost(page, {
       read: () => readTikTokPostState(page),
       judge: withChallengeCheck("tiktok", state =>
-        findTikTokItem(watch.items(), caption, watch.clickedAt())
+        watch.findNew(caption)
           ? { kind: "posted" }
           : judgeTikTokPost(state, before, job.handle),
       ),

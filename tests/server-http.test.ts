@@ -363,6 +363,8 @@ test("isFromOtherSite", () => {
     ["proxy forwards the public host", { host: "vespera:4660", "x-forwarded-host": "vespera.test", origin: "https://vespera.test" }, false],
     ["configured public address", { host: "vespera:4660", origin: "https://vespera.test" }, false, { publicBaseUrl: "https://vespera.test" }],
     ["typed by hand", { host: "vespera.test", "sec-fetch-site": "none" }, false],
+    ["another app on the same machine", { host: "vespera.test:4660", origin: "http://vespera.test:8080", "sec-fetch-site": "same-site" }, true],
+    ["another app on port 80 of it", { host: "vespera.test:4660", origin: "http://vespera.test" }, true],
     ["another website", { host: "vespera.test", origin: "https://evil.test" }, true],
     ["browser says cross-site", { host: "vespera.test", "sec-fetch-site": "cross-site" }, true],
     ["sibling site", { host: "vespera.test", origin: "https://other.test", "sec-fetch-site": "same-site" }, true],

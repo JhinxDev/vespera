@@ -14,6 +14,7 @@ import {
 } from "../adapters/edge-studio.js";
 import { SYNC_TIME_LIMIT_MS } from "../adapters/profile-lock.js";
 import { collectInstagramApiAnalytics, collectThreadsApiAnalytics } from "../adapters/meta-api.js";
+import { applyPostPublishAutomations, dispatchWebhookEvent } from "../automations/engine.js";
 import type { VesperaStore } from "../db.js";
 import type {
   ChannelAnalyticsSnapshot,
@@ -1337,6 +1338,16 @@ export function confirmTikTokPosts(store: VesperaStore, channelId: string, video
       remoteUrl: video.url,
       message: "TikTok lists this post, so it is out.",
     });
+    // The same steps as right after an upload.
+    applyPostPublishAutomations(store, updated);
+    void dispatchWebhookEvent(store, "job.published", {
+      jobId: updated.id,
+      channelId,
+      platform: "tiktok",
+      title: updated.title,
+      remoteUrl: updated.remoteUrl,
+      message: "TikTok lists this post, so it is out.",
+    }).catch(() => {});
     console.log(`[analytics] ${channelId}/tiktok: found the post ${job.id} on TikTok, it is published`);
   }
 }

@@ -276,18 +276,26 @@ function accountName(value: string | undefined): string {
   return (value ?? "").trim().replace(/^(?:@|\/?u\/)+/i, "").toLowerCase();
 }
 
+/**
+ * Connect saves "@<channel id>" for an account whose name it does not know yet, and "@account" stands for
+ * a connection that was saved without a handle. Neither says which account it should be.
+ */
+function isMadeUpHandle(handle: string | undefined, channelId: string | undefined): boolean {
+  const name = accountName(handle);
+  return !name || name === "account" || (channelId !== undefined && name === channelId.toLowerCase());
+}
+
 /** Whether the signed-in account is the one the channel names. A channel without a handle names none. */
 export function isExpectedAccount(
   account: { names: string[]; userId?: string },
-  connection: { handle?: string; metadata?: Record<string, unknown> } | undefined,
+  connection: { handle?: string; channelId?: string; metadata?: Record<string, unknown> } | undefined,
   expectedHandle = connection?.handle,
 ): boolean {
   // A pinned YouTube channel id settles it.
   const pinned = connection?.metadata?.youtubeChannelId;
   if (typeof pinned === "string" && pinned && account.userId) return pinned === account.userId;
+  if (isMadeUpHandle(expectedHandle, connection?.channelId)) return true;
   const wanted = accountName(expectedHandle);
-  // "@account" is the placeholder of a connection that was saved without a handle.
-  if (!wanted || wanted === "account") return true;
   return account.names.some(name => accountName(name) === wanted);
 }
 
@@ -522,7 +530,9 @@ export async function handleOAuthCallback(
     expiresAt,
   });
 
-  const expectedHandle = conn?.handle ?? accountLabel ?? (platform === "reddit" ? `u/${channel.id}` : `@${channel.id}`);
+  // The first sign-in says which account it is. From then on, only that one is accepted.
+  const learnsHandle = Boolean(accountLabel) && isMadeUpHandle(conn?.handle, channel.id);
+  const expectedHandle = (learnsHandle ? accountLabel : conn?.handle) ?? accountLabel ?? (platform === "reddit" ? `u/${channel.id}` : `@${channel.id}`);
   const targetAdapter =
     platform === "youtube"
       ? "youtube_api"
@@ -543,6 +553,7 @@ export async function handleOAuthCallback(
   } else {
     store.updateConnectionFields(channel.id, conn.id, {
       enabled: true,
+      ...(learnsHandle ? { handle: accountLabel } : {}),
       ...(platform === "instagram" || platform === "threads" ? { adapter: targetAdapter } : {}),
     });
   }

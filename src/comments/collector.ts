@@ -1466,11 +1466,26 @@ async function postRedditReply(
   }
 }
 
+/** Comments that are being answered right now. A reply can wait minutes for the browser of its channel. */
+const answering = new Set<string>();
+
 export async function replyToChannelComment(
   store: VesperaStore,
   commentId: string,
   replyText: string,
 ): Promise<ChannelComment> {
+  if (answering.has(commentId)) {
+    throw Object.assign(new Error("A reply to this comment is already on its way. Nothing was sent again."), { statusCode: 409 });
+  }
+  answering.add(commentId);
+  try {
+    return await sendReply(store, commentId, replyText);
+  } finally {
+    answering.delete(commentId);
+  }
+}
+
+async function sendReply(store: VesperaStore, commentId: string, replyText: string): Promise<ChannelComment> {
   const cleanReply = replyText.trim();
   if (!cleanReply) {
     throw new Error("Reply text cannot be empty.");

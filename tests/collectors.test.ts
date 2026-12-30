@@ -14,7 +14,7 @@ import {
 } from "../src/analytics/tiktok-studio.js";
 import { maybePublic } from "../src/publish-once.js";
 import type { PublishJob } from "../src/types.js";
-import { addChannel, addPost, boot, tempDir } from "./helpers.js";
+import { addChannel, addPost, boot, collectAlerts, tempDir } from "./helpers.js";
 
 const NOW = Date.parse("2026-12-29T12:00:00Z");
 const DAY = 86_400_000;
@@ -129,7 +129,7 @@ test("new videos without any views get a factual note", () => {
     ({ caption: "c", views, privacy, createTime: new Date(NOW - daysAgo * DAY).toISOString() });
   assert.equal(
     describeTikTokZeroViews([video(3, 0), video(10, 0), video(45, 900), video(2, 50, "Only me")], NOW),
-    "TikTok shows 0 views on all 2 videos since 2026-12-19. The account may be restricted.",
+    "TikTok shows 0 views on all 2 videos since Dec 19. The account may be restricted.",
   );
   assert.equal(describeTikTokZeroViews([video(3, 0), video(10, 4), video(45, 900)], NOW), undefined);
   assert.equal(describeTikTokZeroViews([video(3, 0), video(10, 0)], NOW), undefined);
@@ -291,6 +291,7 @@ test("TikTok's list settles posts that nobody could confirm after the upload", t
     url: `https://www.tiktok.com/@studio/video/${id}`,
     createTime: new Date(Date.parse(posted) + hoursAfter * 3_600_000).toISOString(),
   });
+  const alerts = collectAlerts(t, store, "job.published");
   confirmTikTokPosts(store, "studio", [
     video("7450000000000000001", "Lanterns over the old bridge", 0.1),
     video("7450000000000000002", "The ferry that waited for one passenger", 0.1),
@@ -301,6 +302,7 @@ test("TikTok's list settles posts that nobody could confirm after the upload", t
   const now = store.getJob(found.id)!;
   assert.deepEqual([now.status, now.remoteId, now.lastError], ["published", "7450000000000000001", undefined]);
   assert.match(store.listAttempts(found.id)[0]!.message, /TikTok lists this post/);
+  assert.deepEqual(alerts.map(alert => alert.title), [found.title]);
   assert.equal(store.getJob(linked.id)?.remoteUrl, "https://www.tiktok.com/@studio/video/7450000000000000002");
   assert.equal(store.listAttempts(linked.id).length, 0);
   for (const job of [absent, blocked, old]) {

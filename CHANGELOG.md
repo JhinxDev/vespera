@@ -4,6 +4,25 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.14.0 - 2026-12-30
+
+- **Published Means It Is Really Out**: after the click on Post, TikTok sometimes asks "Continue to post?". Nobody answered, Vespera waited a few seconds and saved the post as published, although it never went out. Vespera now answers that question once, and a TikTok post counts as published only when it shows up in TikTok Studio's own list, which also gives its link. YouTube, X, Instagram, Facebook, Reddit and Threads have to show that a post went out as well. Without that proof, the post asks you to check it and nothing publishes it again.
+- **Posts That Never Appeared Are Named**: every analytics sync compares your TikTok posts with TikTok's own list. The overview names the ones that TikTok does not have, and says when all new videos of an account get no views. A post that could not be confirmed right after its upload is settled by itself once TikTok lists it.
+- **Back to Draft**: a post that is marked as published but never went out can go back to draft in the web app, with `PATCH /api/jobs/:id` or with the new MCP tool `vespera_mark_not_published`. Its history keeps a note, and publishing it again still has to be confirmed.
+- **Much Faster**: answers are compressed, and data that did not change is not sent again. The app loads a tenth of the data that it did before, each view loads when you open it, covers arrive as small pictures instead of the 4K originals, and the page no longer jumps while it loads. The app also uses its own fonts now, so it asks no other server for anything.
+- **New Overview**: it starts with what needs you, and is quiet when nothing does. Below that come the next posts by day, how the last ones did, and one list of your channels that says how far each one is planned.
+- **Clearer Views**: queue, calendar, analytics, comments, channels and automations are easier to read, work on a phone and in the light theme, and can be used with the keyboard. Every delete asks first.
+- **Comments Stay Open Until You Are Done**: reading a comment no longer takes it off `Needs Reply`. It stays there until you answer it or mark it as done. Counts cover all comments instead of the newest 80, and a reply that you are writing always belongs to the comment you see. Replies and likes go to exactly that comment, or nothing is sent.
+- **Switched-Off Accounts**: posts that wait on an account that is switched off now show as paused. They no longer count as next, overdue or planned.
+- **Bulk Actions Touch Only What You See**: `Retry` used to retry all failed posts if the selected ones were hidden by a filter.
+- **Honest Numbers**: a page that does not load keeps your old numbers instead of replacing them with zero, and no longer changes whether an account counts as signed in. One broken account no longer stops the sync for the others. Forecasts that rest on too little data are gone and say why.
+- **Other Websites Stay Out**: Vespera has no sign-in, so a page that you open in the same browser could send it commands. Vespera now refuses requests that come from another website. Scripts, the CLI and agents are not affected. Posts accept only video, picture and caption files, and addresses for browsers and webhooks have to start with `http://` or `https://`.
+- **Rules for New Posts**: YouTube, TikTok and Instagram posts need a video before they can be queued. The calendar day and the publishing time always belong together, and a date that does not exist is refused. A scheduled YouTube upload stops before the last click if its date or time could not be set.
+- **Background Work That Cannot Get Stuck**: uploads, checks and syncs end after a time limit, and Automations shows what went wrong. Feeds no longer skip entries, repeating posts keep their local time when the clocks change, and follow-up comments say that you have to post them yourself.
+- **Live Browser**: it no longer opens a profile that an upload or a check is using, and connecting another account than the channel expects is refused.
+- **Container and Deploy**: finished browser processes are cleaned up, browser caches stay small, and the deploy script waits for a running upload, stops if a post is due within five minutes, and copies the database first.
+- **Dependency Updates**: `vite` 8.4.6, `@vitejs/plugin-react` 6.4.0, `tsx` 4.23.18 and `lucide-react` 1.96.0. New: `sharp` for the small covers, and the fonts Inter and Plus Jakarta Sans.
+
 ## 1.13.1 - 2026-12-25
 
 - **No Second Try After the Click on Post**: if something goes wrong after Vespera has clicked Post, Publish or Share, nobody can tell from outside whether the post is public. Vespera used to try again after 5, 15 and 30 minutes, which could publish it up to four times. Now the post gets the status `needs_human_action` and says that it may be public already, and nothing publishes it again until you have checked. This covers TikTok, YouTube, X, Instagram, Facebook, Reddit and Threads in the browser, the Instagram, Threads and Reddit APIs, and webhooks. Errors before the click are still tried again.

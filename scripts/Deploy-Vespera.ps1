@@ -11,7 +11,9 @@ param(
   [switch]$SkipTests,
   [switch]$AllowDirty,
   [switch]$SkipPushCheck,
-  [switch]$Rollback
+  [switch]$Rollback,
+  # With -Rollback: do not wait for an upload that hangs, or for a post that is due.
+  [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
@@ -132,12 +134,14 @@ if [ -z "`$latest_backup" ]; then
   echo "No rollback compose backup found in $StackDir/releases" >&2
   exit 1
 fi
-wait_for_quiet
+$(if ($Force) { "" } else { "wait_for_quiet" })
 cp "`$latest_backup" "$StackDir/compose.yaml"
-docker compose -f "$StackDir/compose.yaml" up -d --remove-orphans
+wanted=`$(awk '/image:/ {print `$2; exit}' "`$latest_backup")
+# Whether it worked is decided by the health check, and only the container of that release counts.
+docker compose -f "$StackDir/compose.yaml" up -d --remove-orphans || true
 ok=0
 for _ in `$(seq 1 30); do
-  if curl -fsS "http://${BindIp}:${Port}/api/health" >/dev/null 2>&1; then
+  if [ "`$(docker inspect -f '{{.Config.Image}}' vespera 2>/dev/null)" = "`$wanted" ] && curl -fsS "http://${BindIp}:${Port}/api/health" >/dev/null 2>&1; then
     ok=1
     break
   fi
@@ -264,11 +268,13 @@ backup_database() {
     return 0
   fi
   docker exec vespera node -e '
-    const { mkdirSync, readdirSync, renameSync, rmSync, statSync } = require("node:fs");
+    const { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } = require("node:fs");
     const { DatabaseSync } = require("node:sqlite");
     const folder = "/data/backups";
     const target = folder + "/" + process.argv[1];
     mkdirSync(folder, { recursive: true });
+    // A second try of the same release keeps the copy from before the first one.
+    if (existsSync(target)) process.exit(0);
     rmSync(target + ".tmp", { force: true });
     const db = new DatabaseSync("/data/vespera.sqlite");
     db.exec("PRAGMA busy_timeout = 10000");
@@ -300,15 +306,18 @@ backup_database
 # The copy took a moment, and an upload can have started meanwhile.
 wait_for_quiet
 backup_file="$StackDir/releases/compose.before-$sha.yaml"
-if [ -f "$StackDir/compose.yaml" ]; then
+# Deployed again, a release must not become its own way back.
+if [ -f "$StackDir/compose.yaml" ] && ! grep -q "image: $imageTag`$" "$StackDir/compose.yaml"; then
   cp "$StackDir/compose.yaml" "`$backup_file"
 fi
 echo "$composeB64" | base64 -d > "$StackDir/compose.yaml"
-docker compose -f "$StackDir/compose.yaml" up -d --remove-orphans
+# If this fails, the check below brings the release before back. The old container may still answer then,
+# so only the container of this release counts.
+docker compose -f "$StackDir/compose.yaml" up -d --remove-orphans || true
 
 ok=0
 for _ in `$(seq 1 30); do
-  if curl -fsS "http://${BindIp}:${Port}/api/health" >/dev/null 2>&1; then
+  if [ "`$(docker inspect -f '{{.Config.Image}}' vespera 2>/dev/null)" = "$imageTag" ] && curl -fsS "http://${BindIp}:${Port}/api/health" >/dev/null 2>&1; then
     ok=1
     break
   fi

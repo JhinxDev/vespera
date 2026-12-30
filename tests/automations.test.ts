@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildVideoIntelligence } from "../src/analytics/intelligence.js";
-import { applyPostPublishAutomations, parseRssOrAtomXml, pickNewFeedItems, syncRssFeed } from "../src/automations/engine.js";
+import { applyPostPublishAutomations, parseFeed, parseRssOrAtomXml, pickNewFeedItems, syncRssFeed } from "../src/automations/engine.js";
 import { nextRepeatSlot } from "../src/automations/slots.js";
 import { addChannel, addPost, at, boot, START, tempDir, useClock } from "./helpers.js";
 
@@ -28,6 +28,20 @@ test("all new feed items are taken, oldest first, and the rest waits for the nex
   assert.deepEqual([rest.lastGuid, rest.more], ["g14", false]);
   // A new feed does not post its whole history.
   assert.deepEqual(pickNewFeedItems(items, {}).take.map(i => i.guid), ["g12", "g13", "g14"]);
+});
+
+test("a feed that lists its oldest item first does not post its history after an update", () => {
+  const day = (n: number) => new Date(Date.UTC(2026, 4, n)).toUTCString();
+  const xml = (count: number) => `<rss>${Array.from({ length: count }, (_, i) =>
+    `<item><guid>g${i + 1}</guid><title>T${i + 1}</title><pubDate>${day(i + 1)}</pubDate></item>`).join("")}</rss>`;
+  const { items, turnedAround } = parseFeed(xml(20));
+  assert.deepEqual([items[0]?.guid, turnedAround], ["g20", true]);
+  // Version 1.13 saved the first item in the file as the last one seen. Here that is the oldest.
+  const old = { lastGuid: "g1", lastCheckedAt: new Date(Date.UTC(2026, 4, 18, 12)).toISOString() };
+  const picked = pickNewFeedItems(items, old, turnedAround);
+  assert.deepEqual([picked.take.map(i => i.guid), picked.lastGuid], [["g19", "g20"], "g20"]);
+  const next = parseFeed(xml(22));
+  assert.deepEqual(pickNewFeedItems(next.items, { ...old, lastGuid: "g20" }, true).take.map(i => i.guid), ["g21", "g22"]);
 });
 
 test("several new feed items each get a day of their own", async t => {

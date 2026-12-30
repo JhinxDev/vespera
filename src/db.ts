@@ -98,6 +98,9 @@ const CLEARABLE = ["category", "videoLanguage", "subreddit", "thumbnailPath", "c
 
 function mergePayload(current: PublishJobPayload, patch: PublishJobPayload): PublishJobPayload {
   const merged = { ...current, ...patch };
+  // Publishing needs a list. Scripts sometimes send "#one #two".
+  const tags: unknown = merged.hashtags;
+  if (typeof tags === "string") merged.hashtags = tags.split(/[\s,]+/).filter(Boolean);
   for (const key of CLEARABLE) {
     if (patch[key] === "" || patch[key] === null) delete merged[key];
   }

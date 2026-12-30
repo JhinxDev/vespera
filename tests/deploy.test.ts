@@ -120,6 +120,11 @@ test("the deploy copies the database first and keeps two copies", { skip }, t =>
   const copy = new DatabaseSync(join(folder, "vespera-before-abc123.sqlite"));
   assert.deepEqual(copy.prepare("SELECT title FROM jobs").all().map(row => row.title), ["kept"]);
   copy.close();
+
+  // Deployed once more: the copy from before the first try stays.
+  writeFileSync(join(folder, "vespera-before-abc123.sqlite"), "from before");
+  assert.equal(run(t, backupIn(dir), [health()], dir).code, 0);
+  assert.equal(readFileSync(join(folder, "vespera-before-abc123.sqlite"), "utf8"), "from before");
 });
 
 test("deploy and rollback both wait before they switch, and keep two compose backups", () => {
@@ -128,7 +133,13 @@ test("deploy and rollback both wait before they switch, and keep two compose bac
   const deploy = part("deployScript");
   assert.match(deploy, /docker build[\s\S]*\nwait_for_quiet\nbackup_database\n[\s\S]*wait_for_quiet\n[\s\S]*up -d/);
   assert.match(deploy, /compose\.before-\*\.yaml 2>\/dev\/null \| tail -n \+3 \| xargs -r rm -f/);
-  assert.match(part("rollbackScript"), /\$guardScript[\s\S]*\nwait_for_quiet\ncp [\s\S]*up -d/);
+  assert.match(part("rollbackScript"), /\$guardScript[\s\S]*\n\$\(if \(\$Force\) \{ "" \} else \{ "wait_for_quiet" \}\)\ncp [\s\S]*up -d/);
+  // A container that does not start must still reach the health check, which brings the old one back.
+  // And an old container that still answers is no success.
+  for (const name of ["deployScript", "rollbackScript"]) {
+    assert.doesNotMatch(part(name), /up -d --remove-orphans$/m);
+    assert.match(part(name), /if \[ "`\$\(docker inspect -f '\{\{\.Config\.Image\}\}' vespera 2>\/dev\/null\)" = "[^"]+" \] && curl/);
+  }
 });
 
 test("the container has an init process that collects what Chrome leaves behind", () => {

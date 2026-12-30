@@ -183,6 +183,16 @@ test("an empty value clears category, language and subreddit", async t => {
   assert.equal(payload.caption, "keep");
 });
 
+test("hashtags sent as text are saved as a list", async t => {
+  const { store, call } = await serve(t, tempDir(t));
+  addChannel(store);
+  const job = addPost(store, "tags", at(0), { status: "draft" });
+  assert.equal((await call("PATCH", `/api/jobs/${job.id}`, { payload: { hashtags: "#one #two, #three" } })).status, 200);
+  assert.deepEqual(store.getJob(job.id)!.payload.hashtags, ["#one", "#two", "#three"]);
+  assert.equal((await call("PATCH", `/api/jobs/${job.id}`, { payload: { hashtags: ["#four"] } })).status, 200);
+  assert.deepEqual(store.getJob(job.id)!.payload.hashtags, ["#four"]);
+});
+
 test("a post that never went out goes back to draft, and out again only with publishAgain", async t => {
   const { store, adapter, scheduler, call } = await serve(t, tempDir(t));
   addChannel(store);

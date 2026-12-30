@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { chromium } from "playwright";
 import {
   assertWebAddress,
   buildLinuxBrowserConnectArgs,
@@ -18,7 +19,7 @@ import { trimProfileCaches } from "../src/adapters/profile-cache.js";
 import { holdChannelProfileLock, isChannelProfileLocked, withChannelProfileLock } from "../src/adapters/profile-lock.js";
 import { startVirtualDisplay } from "../src/adapters/virtual-display.js";
 import { LiveBrowserManager } from "../src/live-browser.js";
-import { buildOAuthStartUrl, handleOAuthCallback, verifyOAuthSession } from "../src/oauth.js";
+import { buildOAuthStartUrl, handleOAuthCallback, isExpectedAccount, verifyOAuthSession } from "../src/oauth.js";
 import { boot, tempDir } from "./helpers.js";
 
 const answers = (status: number, body = "") => (async () => new Response(body, { status })) as typeof fetch;
@@ -195,7 +196,7 @@ test("each virtual screen has its own number, and a server that never answers is
 function youTubeChannel(t: TestContext) {
   const { store } = boot(t, tempDir(t));
   store.upsertChannel({ id: "studio", name: "Studio" });
-  store.upsertConnection({ channelId: "studio", platform: "youtube", handle: "@studio", adapter: "youtube_api" });
+  store.upsertConnection({ channelId: "studio", platform: "youtube", handle: "@studiofilms", adapter: "youtube_api" });
   return store;
 }
 
@@ -205,13 +206,13 @@ test("only a refused token signs an OAuth account out, and another account is na
   const store = youTubeChannel(t);
   store.saveOAuthToken({ channelId: "studio", platform: "youtube", accessToken: "test-token", expiresAt: "2999-01-01T00:00:00.000Z" });
   const check = async (answer: () => Response) =>
-    (await verifyOAuthSession(store, "studio", "youtube", "@studio", (async () => answer()) as typeof fetch)).status;
+    (await verifyOAuthSession(store, "studio", "youtube", "@studiofilms", (async () => answer()) as typeof fetch)).status;
 
   assert.equal(await check(() => { throw new TypeError("fetch failed"); }), "unknown");
   assert.equal(await check(() => json({ error: "backend" }, 503)), "unknown");
   assert.equal(await check(() => json({ error: "rate" }, 429)), "unknown");
   assert.equal(await check(() => json({}, 401)), "logged_out");
-  assert.equal(await check(() => account("@studio")), "signed_in");
+  assert.equal(await check(() => account("@studiofilms")), "signed_in");
   assert.equal(await check(() => account("@someoneelse")), "wrong_account");
 });
 
@@ -238,9 +239,29 @@ test("connecting the wrong account saves no token", async t => {
   assert.equal(store.getOAuthToken("studio", "youtube"), undefined);
   assert.equal(connection().sessionStatus, "wrong_account");
 
-  await connect("@studio");
+  await connect("@studiofilms");
   assert.ok(store.getOAuthToken("studio", "youtube"));
   assert.equal(connection().sessionStatus, "signed_in");
+
+  // Connect made these names up, so the first sign-in says which account it is, and then only that one counts.
+  for (const madeUp of ["@studio", "u/studio", "@account"]) {
+    store.updateConnectionFields("studio", "youtube", { handle: madeUp });
+    await connect("@realname");
+    assert.deepEqual([connection().handle, connection().sessionStatus], ["@realname", "signed_in"], madeUp);
+    await assert.rejects(connect("@someoneelse"), { statusCode: 409 });
+  }
+});
+
+test("a post goes out on a connection that an older version saved with a made-up name", () => {
+  const signedIn = { names: ["@realname"], userId: "7" };
+  const connection = (handle: string) => ({ channelId: "history", handle });
+  for (const handle of ["@history", "u/history", "@History", "@account", ""]) {
+    assert.equal(isExpectedAccount(signedIn, connection(handle)), true, handle);
+  }
+  assert.equal(isExpectedAccount(signedIn, connection("@realname")), true);
+  assert.equal(isExpectedAccount(signedIn, connection("@othername")), false);
+  // A pinned YouTube channel counts whatever the name says.
+  assert.equal(isExpectedAccount(signedIn, { ...connection("@history"), metadata: { youtubeChannelId: "8" } }), false);
 });
 
 test("a number that Instagram leaves out keeps what was saved", async t => {
@@ -267,4 +288,44 @@ test("a number that Instagram leaves out keeps what was saved", async t => {
   const [video] = store.listVideoMetrics({ channelId: "studio", platform: "instagram" });
   assert.deepEqual([video.views, video.likes, video.comments], [900, 40, 3]);
   assert.deepEqual([snapshot.totalViews, snapshot.totalLikes], [900, 40]);
+});
+
+test("cancelling a post or switching its account off counts while it waits for the browser", async t => {
+  const { store, worker } = boot(t, tempDir(t));
+  store.upsertChannel({ id: "studio", name: "Studio" });
+  store.upsertConnection({ channelId: "studio", platform: "tiktok", handle: "@studio", adapter: "edge_studio" });
+  const launches = t.mock.method(chromium, "launchPersistentContext", async () => {
+    throw new Error("no browser in tests");
+  });
+  const profile = store.getChannel("studio")!.profileDir;
+  const conn = () => store.getChannel("studio")!.connections[0]!;
+  const videoPath = join(tempDir(t), "clip.mp4");
+  writeFileSync(videoPath, "video");
+  const runWhileWaiting = async (title: string, change: (id: string) => void) => {
+    const job = store.enqueueJob({
+      idempotencyKey: title, channelId: "studio", title, platform: "tiktok", adapter: "edge_studio", videoPath,
+      targetDate: new Date().toISOString().slice(0, 10), publishAt: new Date(Date.now() - 60_000).toISOString(),
+    }).job;
+    const free = holdChannelProfileLock(profile)!;
+    const run = worker.runSingleJob(job);
+    while (store.getJob(job.id)?.status !== "running") await new Promise(resolve => setTimeout(resolve, 5));
+    await new Promise(resolve => setTimeout(resolve, 5));
+    change(job.id);
+    free();
+    const result = await run;
+    return { result, now: store.getJob(job.id)! };
+  };
+
+  const cancelled = await runWhileWaiting("cancelled", id => store.updateJob(id, { status: "cancelled" }));
+  assert.equal(cancelled.now.status, "cancelled");
+  const off = await runWhileWaiting("off", () => store.updateConnectionFields("studio", conn().id, { enabled: false }));
+  assert.deepEqual([off.now.status, off.now.uploadingSince], ["queued", undefined]);
+  store.updateConnectionFields("studio", conn().id, { enabled: true });
+  const moved = await runWhileWaiting("moved", id => store.updateJob(id, { payload: { title: "new title" } }));
+  assert.deepEqual([moved.now.status, moved.now.payload.title], ["queued", "new title"]);
+  assert.equal(launches.mock.callCount(), 0);
+
+  // Without a change it starts.
+  await runWhileWaiting("unchanged", () => {});
+  assert.equal(launches.mock.callCount(), 1);
 });

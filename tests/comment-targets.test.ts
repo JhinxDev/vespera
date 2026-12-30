@@ -75,7 +75,10 @@ test("a reply Reddit refuses is not recorded as sent", async t => {
   assert.ok(calls[0]?.endsWith("/api/v1/me"), "the token is checked before anything is sent");
 
   answer = { json: { errors: [] } };
-  assert.equal((await replyToChannelComment(store, comment.id, "Thank you")).repliedByOwner, true);
+  // A second click while the first reply is still on its way.
+  const reply = replyToChannelComment(store, comment.id, "Thank you");
+  await assert.rejects(replyToChannelComment(store, comment.id, "Thank you"), { statusCode: 409 });
+  assert.equal((await reply).repliedByOwner, true);
 });
 
 let browser: Browser | undefined;

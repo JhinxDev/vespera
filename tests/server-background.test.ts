@@ -229,3 +229,34 @@ test("the direct queries agree with reading every post", t => {
   for (const channel of store.listChannels()) assert.deepEqual(store.getChannel(channel.id), channel);
   assert.equal(store.getChannel("nobody"), undefined);
 });
+
+test("no sync starts shortly before a post is due, but it is never put off for long", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: START });
+  const { store, scheduler } = boot(t, tempDir(t));
+  addChannel(store);
+  addPost(store, "soon", at(200));
+  let runs = 0;
+  scheduler.setIdleMaintenance(async () => void runs++);
+  const tickAt = async (minutes: number) => {
+    t.mock.timers.setTime(START + minutes * 60_000);
+    await scheduler.tick();
+    await pause(5);
+  };
+  store.setSetting("auto_scheduler_enabled", "true");
+  await tickAt(150);
+  assert.equal(runs, 1);
+  await tickAt(175);
+  assert.equal(runs, 1);
+  // Nothing goes out by itself while Auto-Post is off.
+  store.setSetting("auto_scheduler_enabled", "false");
+  await tickAt(176);
+  assert.equal(runs, 2);
+  // Posts all day long: after three hours it runs all the same.
+  store.setSetting("auto_scheduler_enabled", "true");
+  for (const minutes of [380, 390]) addPost(store, `later ${minutes}`, at(minutes));
+  store.updateJob(store.listJobs().find(job => job.title === "soon")!.id, { status: "cancelled" });
+  await tickAt(355);
+  assert.equal(runs, 2);
+  await tickAt(357);
+  assert.equal(runs, 3);
+});

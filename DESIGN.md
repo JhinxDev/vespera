@@ -1,10 +1,10 @@
 # Vespera Design System (`DESIGN.md`)
 
-Updated: 2026-12-25
+Updated: 2026-12-30
 
 ## 1. Visual Direction & Brand Identity
 
-**Vespera** uses a matte **Obsidian Studio** dark design system built for readable, high-clarity daily creator publishing operations. It pairs crisp `12px`/`9px` architectural cards, `1px` inner-lit hairline borders, indigo-violet active highlights (`#6366F1` / `#818CF8`), emerald performance metrics (`#10B981`), authentic multi-color social vector icons, bunched multi-platform episode grouping, and crisp `9:16` portrait video thumbnails in a fluid full-width (`w-full`) workspace frame.
+**Vespera** uses a matte **Obsidian Studio** dark design system built for readable, high-clarity daily creator publishing operations. It pairs crisp `12px`/`9px` architectural cards, `1px` inner-lit hairline borders, violet active highlights (`#6D55E0` fills, `#A99CF9` text), emerald performance metrics (`#10B981`), authentic multi-color social vector icons, bunched multi-platform episode grouping, and crisp `9:16` portrait video thumbnails in a fluid full-width (`w-full`) workspace frame.
 
 ### Brand Mark & Typography Lockup
 - **Logo Mark (V4 Architectural 3-Slice V):** Rounded dark surface square (`#1B202C` -> `#10131B`) housing three tapered diagonal slices forming a layered geometric **V**: primary cobalt-blue descending left slice (`#60A5FA` -> `#2563EB`), recessed inner slate slice (`#7B9ACC` -> `#4A6593`), crisp white ascending center slice (`#FFFFFF` -> `#E2E8F0`), and outer silver-blue slice (`#A8C1E8` -> `#647EB0`). Canonical assets: `web/public/vespera-icon.svg` and `docs/vespera-logo.svg`.
@@ -22,9 +22,9 @@ Updated: 2026-12-25
 - Focus / active border: `rgba(255, 255, 255, 0.15)` (`--border-strong`)
 - Primary text: `#F4F6FB` (`--text-primary`)
 - Secondary text: `#9AA2B4` (`--text-secondary`)
-- Muted metadata text: `#677085` (`--text-muted`)
-- Brand accent: `#6366F1` (`--accent-primary`, Studio Indigo)
-- Accent hover: `#818CF8` (`--accent-hover`)
+- Muted metadata text: `#838CA0` (`--text-muted`)
+- Fill of filled buttons: `#6D55E0` (`--accent-primary`), hover `#7660E6` (`--accent-hover`)
+- Text, links and icons in the accent colour: `#A99CF9` (`--accent-text`)
 
 ### Light Mode (`:root[data-theme="light"]`)
 - Canvas background: `#F4F6FA`
@@ -35,10 +35,23 @@ Updated: 2026-12-25
 - Focus / active border: `rgba(15, 23, 42, 0.16)`
 - Primary text: `#0F172A`
 - Secondary text: `#475569`
-- Muted text: `#64748B`
-- Brand accent: `#4F46E5`
+- Muted text: `#586478`
+- Brand accent: `#5B45C9` for fills and text, hover `#4C38B0`
 
-### Semantic Status Palette
+### Text in a Status Colour
+
+Use the tokens, never a fixed Tailwind shade such as `text-amber-300`. Fixed shades are unreadable in the light theme.
+
+| Token | Dark | Light |
+|---|---|---|
+| `--text-success` | `#6EE7B7` | `#036B4D` |
+| `--text-warning` | `#FCD34D` | `#92400E` |
+| `--text-danger` | `#FDA4AF` | `#BE123C` |
+| `--text-info` | `#7DD3FC` | `#0369A1` |
+
+All text reaches 4.5:1 on every surface that it stands on.
+
+### Status Palette for Dots, Bars and Tints
 - Published / Verified Signed In: `#10B981`
 - Scheduled: `#38BDF8`
 - Queued / Draft / Waiting: `#F59E0B`
@@ -53,7 +66,24 @@ Updated: 2026-12-25
 - **Literal Code Blocks Only (`<pre><code>`):** `ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`.
 - **Readable Sizing:** Primary episode/card titles and body text `14px`-`15px`; dates, handles, counts, pills, and captions `12px`-`13px`.
 
-## 4. Bento Architecture & Views
+Both fonts come from the server itself (`@fontsource-variable`), with fallbacks of the same width, so text does not move when they arrive.
+
+## 4. Shared Blocks
+
+Use these before writing a new one. All of them are in `web/src/components/`.
+
+| Block | Use |
+|---|---|
+| `Dialog` | Every modal and drawer. A native `<dialog>` that keeps the focus inside, closes with `Escape` and gives the focus back. `data-autofocus` picks the first focus. |
+| `Field` | A label, its input, a hint and an error that belong together for screen readers. |
+| `DeleteButton` | Every delete. It asks first, inline, and says what is lost. |
+| `StatusChip` | The status of a post, including `paused` for posts whose account is switched off. |
+| `Thumb` | A cover at the size that is needed (`96`, `192` or `480` pixels wide), with a fixed place, so nothing moves. |
+| `EmptyState`, `Skeleton` | Nothing there yet, and still loading. |
+
+Write dates, counts and durations with `web/src/format.ts`, and times in a channel's time zone with `web/src/zonedTime.ts`.
+
+## 5. Bento Architecture & Views
 
 - **Grouped Navigation Rail (`228px` expanded, `68px` collapsed, slide-in drawer below `md`):**
   - `MAIN MENU`: Overview, Calendar, Queue, Analytics, Comments
@@ -84,7 +114,7 @@ Updated: 2026-12-25
 - **Comments Inbox (`/comments`) & Automations (`/automations`):**
   - Scoped `Needs Reply`, `Unread`, `Replied`, `Handled`, `All`, and `Dismissed` filter bar with counts, inline search, smart default to `All` when no unanswered comments remain, full indented threaded replies with per-reply `Like`, YouTube `Heart`, and `@mention` `Reply` actions, 1-click `Mark Handled` and `Restore`, inline live reply composer with optional angle hint and 3 editable AI Reply Suggestion draft cards; and an `AI Reply Assistant` settings card alongside `Comments Auto-Sync` under `Watchdog & Sync`.
 
-## 5. Motion, Accessibility & Verification Checklist
+## 6. Motion, Accessibility & Verification Checklist
 
 - Smooth `150ms cubic-bezier(0.16, 1, 0.3, 1)` transitions with full `@media (prefers-reduced-motion: reduce)` disable rule.
 - Keyboard `Escape` dismisses drawer, command search, and modals; explicit `aria-label` on all icon buttons.

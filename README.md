@@ -137,7 +137,19 @@ In Docker, run a command inside the container, for example `docker compose exec 
 - **Session State Sync:** `POST /api/channels/:id/session-state` (requires Bearer API token)
 - **OAuth2:** `GET /api/oauth/config`, `GET /api/oauth/:platform/start?channelId=<id>`
 - **Webhooks & API Keys:** Outbound HMAC-SHA256 headers (`X-Vespera-Event`, `X-Vespera-Signature`) and scoped `vsp_live_*` Bearer keys
-- **MCP Server:** Exposes `vespera_*` status, job creation, dry-run/execution, posts on hold, analytics sync, and video intelligence tools over stdio (`npm run mcp`)
+- **Comments:** `GET /api/comments?state=needs_reply&channelId=<id>&limit=50&offset=0` also returns the `total`. `POST /api/comments/:id/handle` marks one as done
+- **MCP Server:** Exposes `vespera_*` status, job creation, dry-run/execution, posts on hold, analytics sync, and video intelligence tools over Streamable HTTP (`POST /mcp`) and stdio (`npm run mcp`)
+
+Vespera has no sign-in. It refuses requests that change something if they come from another website, but everybody who can reach its address can use it. Keep it in your own network, see [SECURITY.md](SECURITY.md).
+
+## When a Post Counts as Published
+
+The click on Post is no proof. Vespera sets a post to `published` only if the platform shows that it is out: TikTok has to list it in TikTok Studio, and the other platforms have to show their own message or link for it. Everything else ends as "may be public", see below.
+
+Every analytics sync also compares the TikTok posts of the last 60 days with TikTok's list:
+
+- **TikTok lists a post that Vespera could not confirm:** it becomes `published` by itself, with its link.
+- **TikTok does not list a post that Vespera has as published:** the overview names it. If you do not find it on TikTok either, set it back to draft there, with `PATCH /api/jobs/:id` (`{ "status": "draft", "expectedStatus": "published", "note": "..." }`) or with `vespera_mark_not_published`. Vespera never does that by itself, and it does not publish the post again.
 
 ## Uploads That Break Off
 

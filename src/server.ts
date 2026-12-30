@@ -211,6 +211,8 @@ function summarizeErrors(errors: unknown): string | undefined {
 
 /** A background run that takes longer than this is stuck, and must not stop all later runs. */
 const MAINTENANCE_LIMIT_MS = 45 * 60_000;
+/** No sync starts this shortly before a post is due. */
+const QUIET_BEFORE_POST_MS = 30 * 60_000;
 
 export interface SchedulerStatus {
   enabled: boolean;
@@ -256,6 +258,7 @@ export function createSchedulerManager(
   let maintenance: { startedAt: number } | undefined;
   let idleMaintenanceFn = hooks?.onIdleMaintenance;
   const bootedAt = Date.now();
+  let lastMaintenanceAt = bootedAt;
 
   const isEnabled = () => store.getSetting("auto_scheduler_enabled") === "true";
 
@@ -281,7 +284,12 @@ export function createSchedulerManager(
       if (Date.now() - maintenance.startedAt < MAINTENANCE_LIMIT_MS) return;
       console.error("[scheduler] background maintenance has not finished after 45 minutes, starting a new run");
     }
+    // A sync can keep the browser of a channel for up to 25 minutes, and a post that is due would wait
+    // that long. With posts all day long it still runs every three hours.
+    const untilNextPost = Date.parse(isEnabled() ? store.nextPublishAt() ?? "" : "") - Date.now();
+    if (untilNextPost < QUIET_BEFORE_POST_MS && Date.now() - lastMaintenanceAt < 3 * 3_600_000) return;
     const run = { startedAt: Date.now() };
+    lastMaintenanceAt = run.startedAt;
     maintenance = run;
     // A run that was given up on can still end later. It must not clear the flag of a newer one.
     void idleMaintenanceFn(() => maintenance === run)
