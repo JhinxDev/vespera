@@ -1883,7 +1883,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
     job: PublishJob,
     channel: ChannelConfig,
     run: PublishRun,
-    { youTubeChannelId, savedRemoteIds }: { youTubeChannelId?: string; savedRemoteIds?: string[] },
+    { youTubeChannelId, savedRemoteIds }: { youTubeChannelId?: string; savedRemoteIds?: () => string[] },
   ): Promise<ExecutionResult | undefined> {
     if (job.platform === "tiktok") return await this.runTikTokUpload(page, job, channel, run, savedRemoteIds);
     if (job.platform === "youtube") return await this.runYouTubeUpload(page, job, channel, run, youTubeChannelId);
@@ -2232,7 +2232,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
     job: PublishJob,
     channel: ChannelConfig,
     run: PublishRun,
-    savedRemoteIds?: string[],
+    savedRemoteIds?: () => string[],
   ): Promise<ExecutionResult> {
     // Listening from the start: the list of posts is the only proof, and TikTok may load it at any time.
     const watch = watchTikTok(page, savedRemoteIds);

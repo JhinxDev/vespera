@@ -44,6 +44,19 @@ test("a feed that lists its oldest item first does not post its history after an
   assert.deepEqual(pickNewFeedItems(next.items, { ...old, lastGuid: "g20" }, true).take.map(i => i.guid), ["g21", "g22"]);
 });
 
+test("a repeat of a post that is settled late still gets a slot in the future", async t => {
+  const { store } = boot(t, tempDir(t));
+  addChannel(store);
+  const job = addPost(store, "daily", new Date(Date.now() - 50 * 3_600_000).toISOString(), {
+    status: "published",
+    payload: { title: "daily", repeatIntervalDays: 1 },
+  });
+  applyPostPublishAutomations(store, job);
+  const next = store.listJobs().find(item => item.id !== job.id)!;
+  assert.ok(Date.parse(next.publishAt) > Date.now(), next.publishAt);
+  assert.equal(next.status, "queued");
+});
+
 test("several new feed items each get a day of their own", async t => {
   useClock(t);
   const { store } = boot(t, tempDir(t));

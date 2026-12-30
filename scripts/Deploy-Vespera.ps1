@@ -137,10 +137,14 @@ fi
 $(if ($Force) { "" } else { "wait_for_quiet" })
 cp "`$latest_backup" "$StackDir/compose.yaml"
 wanted=`$(awk '/image:/ {print `$2; exit}' "`$latest_backup")
-# Whether it worked is decided by the health check, and only the container of that release counts.
-docker compose -f "$StackDir/compose.yaml" up -d --remove-orphans || true
+# Only an answer from the container of that release counts.
+started=1
+docker compose -f "$StackDir/compose.yaml" up -d --remove-orphans || started=0
 ok=0
 for _ in `$(seq 1 30); do
+  if [ "`$started" -eq 0 ]; then
+    break
+  fi
   if [ "`$(docker inspect -f '{{.Config.Image}}' vespera 2>/dev/null)" = "`$wanted" ] && curl -fsS "http://${BindIp}:${Port}/api/health" >/dev/null 2>&1; then
     ok=1
     break
@@ -271,10 +275,10 @@ backup_database() {
     const { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } = require("node:fs");
     const { DatabaseSync } = require("node:sqlite");
     const folder = "/data/backups";
-    const target = folder + "/" + process.argv[1];
     mkdirSync(folder, { recursive: true });
-    // A second try of the same release keeps the copy from before the first one.
-    if (existsSync(target)) process.exit(0);
+    // Another try of the same release adds a copy. The one from before the first try stays.
+    const first = folder + "/" + process.argv[1];
+    const target = existsSync(first) ? first.replace(/[.]sqlite$/, "-" + Date.now() + ".sqlite") : first;
     rmSync(target + ".tmp", { force: true });
     const db = new DatabaseSync("/data/vespera.sqlite");
     db.exec("PRAGMA busy_timeout = 10000");
@@ -284,8 +288,9 @@ backup_database() {
     readdirSync(folder)
       .filter(name => /^vespera-before-.*[.]sqlite$/.test(name))
       .map(name => folder + "/" + name)
+      .filter(file => file !== first)
       .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)
-      .slice(2)
+      .slice(target === first ? 1 : 2)
       .forEach(old => rmSync(old));
   ' "vespera-before-$RELEASE.sqlite" </dev/null || {
     echo "The database could not be copied. Nothing was changed." >&2
@@ -313,10 +318,14 @@ fi
 echo "$composeB64" | base64 -d > "$StackDir/compose.yaml"
 # If this fails, the check below brings the release before back. The old container may still answer then,
 # so only the container of this release counts.
-docker compose -f "$StackDir/compose.yaml" up -d --remove-orphans || true
+started=1
+docker compose -f "$StackDir/compose.yaml" up -d --remove-orphans || started=0
 
 ok=0
 for _ in `$(seq 1 30); do
+  if [ "`$started" -eq 0 ]; then
+    break
+  fi
   if [ "`$(docker inspect -f '{{.Config.Image}}' vespera 2>/dev/null)" = "$imageTag" ] && curl -fsS "http://${BindIp}:${Port}/api/health" >/dev/null 2>&1; then
     ok=1
     break

@@ -563,7 +563,9 @@ export function applyPostPublishAutomations(store: VesperaStore, job: PublishJob
     // skipped, otherwise releasing one post would set off a row of late repeats.
     const wasMissed = Date.parse(job.publishAt) <= Date.parse(store.getLastBreak()?.endedAt ?? "");
     const zone = store.getChannel(job.channelId)?.timezone ?? "UTC";
-    const slot = nextRepeatSlot(job.publishAt, zone, repeatDays, wasMissed ? Date.now() : undefined);
+    let slot = nextRepeatSlot(job.publishAt, zone, repeatDays, wasMissed ? Date.now() : undefined);
+    // The proof that a post is out can come after its next slot. A slot in the past would end the row.
+    if (slot && Date.parse(slot.publishAt) < Date.now()) slot = nextRepeatSlot(job.publishAt, zone, repeatDays, Date.now());
     if (slot) {
       store.enqueueJob({
         idempotencyKey: `${job.idempotencyKey}:repeat:${count + 1}`,

@@ -29,7 +29,7 @@ import {
   syncChannelComments,
 } from "./comments/collector.js";
 import type { RuntimeConfig } from "./config.js";
-import type { CommentFilters, VesperaStore } from "./db.js";
+import { hashtagList, type CommentFilters, type VesperaStore } from "./db.js";
 import {
   changeHeldPosts,
   getHeldPosts,
@@ -231,8 +231,11 @@ export interface SchedulerStatus {
   lastBreak?: OfflineBreak;
 }
 
-/** `isCurrent` turns false once the scheduler has given up on a run. It should stop then. */
-export type IdleMaintenance = (isCurrent: () => boolean) => Promise<void>;
+/**
+ * `isCurrent` turns false once the scheduler has given up on a run. It should stop then. `mayGoOn` turns false
+ * shortly before a post, and the next step waits for the next run.
+ */
+export type IdleMaintenance = (isCurrent: () => boolean, mayGoOn: () => boolean) => Promise<void>;
 
 export interface SchedulerManager {
   status: () => SchedulerStatus;
@@ -286,13 +289,14 @@ export function createSchedulerManager(
     }
     // A sync can keep the browser of a channel for up to 25 minutes, and a post that is due would wait
     // that long. With posts all day long it still runs every three hours.
-    const untilNextPost = Date.parse(isEnabled() ? store.nextPublishAt() ?? "" : "") - Date.now();
-    if (untilNextPost < QUIET_BEFORE_POST_MS && Date.now() - lastMaintenanceAt < 3 * 3_600_000) return;
+    const isQuiet = () => Date.parse(isEnabled() ? store.nextPublishAt() ?? "" : "") - Date.now() < QUIET_BEFORE_POST_MS;
+    const isLate = Date.now() - lastMaintenanceAt >= 3 * 3_600_000;
+    if (isQuiet() && !isLate) return;
     const run = { startedAt: Date.now() };
     lastMaintenanceAt = run.startedAt;
     maintenance = run;
     // A run that was given up on can still end later. It must not clear the flag of a newer one.
-    void idleMaintenanceFn(() => maintenance === run)
+    void idleMaintenanceFn(() => maintenance === run, () => isLate || !isQuiet())
       .catch(err => console.error(`[scheduler] maintenance error: ${err instanceof Error ? err.message : String(err)}`))
       .finally(() => {
         if (maintenance === run) maintenance = undefined;
@@ -519,7 +523,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
     nowMs - (lastAt ? Date.parse(lastAt) : 0) >= everyMs;
   const hasEnabledAccounts = () => store.listChannels().some(c => c.connections.some(x => x.enabled));
 
-  async function runIdleMaintenance(isCurrent: () => boolean = () => true): Promise<void> {
+  async function runIdleMaintenance(isCurrent: () => boolean = () => true, mayGoOn: () => boolean = () => true): Promise<void> {
     if (busy && !busy.isCurrent()) {
       store.setMaintenanceError(busy.step, "Did not finish within 45 minutes.");
       busy = undefined;
@@ -531,7 +535,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
     const attempt = () => new Date().toISOString();
 
     // 1. RSS auto-poll
-    await maintain("rss", isCurrent, (settings, nowMs) => {
+    if (mayGoOn()) await maintain("rss", isCurrent, (settings, nowMs) => {
       const feeds = store.listRssFeeds().filter(f => f.enabled);
       const due = isDue(settings.rssAutoSyncLastAt, settings.rssAutoSyncMinutes * 60_000, nowMs);
       if (!settings.rssAutoSyncEnabled || feeds.length === 0 || !due) return undefined;
@@ -551,7 +555,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
     });
 
     // 2. Session health watchdog (skips during local unit test runs with 0 connections)
-    await maintain("watchdog", isCurrent, (settings, nowMs) => {
+    if (mayGoOn()) await maintain("watchdog", isCurrent, (settings, nowMs) => {
       const due = isDue(settings.sessionWatchdogLastAt, settings.sessionWatchdogHours * 3_600_000, nowMs);
       if (!settings.sessionWatchdogEnabled || !due || !hasEnabledAccounts()) return undefined;
       store.updateAutomationSettings({ sessionWatchdogLastAt: attempt() });
@@ -563,7 +567,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
     });
 
     // 3. Scheduled analytics auto-sync
-    await maintain("analytics", isCurrent, (settings, nowMs) => {
+    if (mayGoOn()) await maintain("analytics", isCurrent, (settings, nowMs) => {
       const due = isDue(settings.analyticsAutoSyncLastAt, settings.analyticsAutoSyncHours * 3_600_000, nowMs);
       if (!settings.analyticsAutoSyncEnabled || !due || !hasEnabledAccounts()) return undefined;
       store.updateAutomationSettings({ analyticsAutoSyncLastAt: attempt() });
@@ -571,7 +575,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
     });
 
     // 4. Scheduled comments inbox auto-sync
-    await maintain("comments", isCurrent, (settings, nowMs) => {
+    if (mayGoOn()) await maintain("comments", isCurrent, (settings, nowMs) => {
       const due = isDue(settings.commentsAutoSyncLastAt, settings.commentsAutoSyncMinutes * 60_000, nowMs);
       if (!settings.commentsAutoSyncEnabled || !due || !hasEnabledAccounts()) return undefined;
       store.updateAutomationSettings({ commentsAutoSyncLastAt: attempt() });
@@ -1415,11 +1419,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           const override = platformOverrides?.[platform];
           const resolvedTitle = override?.title?.trim() || String(body.title ?? "Untitled Post");
           const resolvedCopy = override?.copy?.trim();
-          const resolvedHashtags = Array.isArray(override?.hashtags)
-            ? override.hashtags.map(String)
-            : Array.isArray(body.hashtags)
-              ? body.hashtags.map(String)
-              : undefined;
+          const resolvedHashtags = hashtagList(override?.hashtags) ?? hashtagList(body.hashtags);
           const resJob = store.enqueueJob({
             idempotencyKey: body.idempotencyKey ? `${body.idempotencyKey}:${platform}` : undefined,
             channelId,

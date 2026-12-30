@@ -40,7 +40,7 @@
     "deploy": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/Deploy-Vespera.ps1",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit",
     "test": "node --import tsx --test tests/*.test.ts",
-    "qa:ui": "node scripts/e2e-interactive-qa.mjs",
+    "qa:ui": "node scripts/qa-ui.mjs",
     "start": "node dist/server/cli.js serve",
     "connect": "node --import tsx src/cli.ts connect",
     "check": "node --import tsx src/cli.ts check",

@@ -236,7 +236,11 @@ test("no sync starts shortly before a post is due, but it is never put off for l
   addChannel(store);
   addPost(store, "soon", at(200));
   let runs = 0;
-  scheduler.setIdleMaintenance(async () => void runs++);
+  let mayGoOn = () => true;
+  scheduler.setIdleMaintenance(async (_isCurrent, go) => {
+    runs++;
+    mayGoOn = go;
+  });
   const tickAt = async (minutes: number) => {
     t.mock.timers.setTime(START + minutes * 60_000);
     await scheduler.tick();
@@ -244,9 +248,11 @@ test("no sync starts shortly before a post is due, but it is never put off for l
   };
   store.setSetting("auto_scheduler_enabled", "true");
   await tickAt(150);
-  assert.equal(runs, 1);
+  assert.deepEqual([runs, mayGoOn()], [1, true]);
   await tickAt(175);
   assert.equal(runs, 1);
+  // A run that is still going starts no further step now.
+  assert.equal(mayGoOn(), false);
   // Nothing goes out by itself while Auto-Post is off.
   store.setSetting("auto_scheduler_enabled", "false");
   await tickAt(176);

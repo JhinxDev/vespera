@@ -166,12 +166,14 @@ export class PublishWorker {
       }
     }
 
+    let stopped: ExecutionResult | undefined;
     const adapterOptions: AdapterExecutionOptions = {
       ...options,
-      stopBeforeStart: () => this.whyNotWanted(job.id, connection.id, startedAt),
-      savedRemoteIds: this.store
-        .listJobs({ channelId: channel.id, platform: job.platform })
-        .flatMap(other => (other.id !== job.id && other.remoteId ? [other.remoteId] : [])),
+      stopBeforeStart: () => (stopped = this.whyNotWanted(job.id, connection.id, startedAt)),
+      savedRemoteIds: () =>
+        this.store
+          .listJobs({ channelId: channel.id, platform: job.platform })
+          .flatMap(other => (other.id !== job.id && other.remoteId ? [other.remoteId] : [])),
     };
     let result: ExecutionResult;
     try {
@@ -223,8 +225,10 @@ export class PublishWorker {
       return result;
     }
 
-    // Truthful session sync based on actual execution outcome.
-    if (result.status === "needs_login") {
+    // Truthful session sync based on actual execution outcome. A post that never started says nothing about it.
+    if (stopped) {
+      // Nothing to save.
+    } else if (result.status === "needs_login") {
       this.store.saveSessionCheck({
         channelId: channel.id,
         platform: job.platform,
@@ -299,7 +303,7 @@ export class PublishWorker {
     // Someone cancelled or deleted this post during the upload. Unless it is public now, that counts:
     // an automatic retry or the next sign-in would publish it after all. 'queued' does not count. It can
     // come along when someone saves the post, and another upload right away could publish it twice.
-    const wentOut = isOut(result);
+    const wentOut = !stopped && isOut(result);
     const latest = this.store.getJob(job.id);
     const statusAfter = latest?.status;
     if (!wentOut && statusAfter !== "running" && statusAfter !== "queued") {

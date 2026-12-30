@@ -121,10 +121,11 @@ test("the deploy copies the database first and keeps two copies", { skip }, t =>
   assert.deepEqual(copy.prepare("SELECT title FROM jobs").all().map(row => row.title), ["kept"]);
   copy.close();
 
-  // Deployed once more: the copy from before the first try stays.
+  // Deployed once more: the copy from before the first try stays, and there is a new one.
   writeFileSync(join(folder, "vespera-before-abc123.sqlite"), "from before");
   assert.equal(run(t, backupIn(dir), [health()], dir).code, 0);
   assert.equal(readFileSync(join(folder, "vespera-before-abc123.sqlite"), "utf8"), "from before");
+  assert.equal(readdirSync(folder).filter(name => /^vespera-before-abc123-\d+\.sqlite$/.test(name)).length, 1);
 });
 
 test("deploy and rollback both wait before they switch, and keep two compose backups", () => {
@@ -137,7 +138,7 @@ test("deploy and rollback both wait before they switch, and keep two compose bac
   // A container that does not start must still reach the health check, which brings the old one back.
   // And an old container that still answers is no success.
   for (const name of ["deployScript", "rollbackScript"]) {
-    assert.doesNotMatch(part(name), /up -d --remove-orphans$/m);
+    assert.match(part(name), /up -d --remove-orphans \|\| started=0\n+ok=0/);
     assert.match(part(name), /if \[ "`\$\(docker inspect -f '\{\{\.Config\.Image\}\}' vespera 2>\/dev\/null\)" = "[^"]+" \] && curl/);
   }
 });

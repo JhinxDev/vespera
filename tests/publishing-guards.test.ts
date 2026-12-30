@@ -250,6 +250,18 @@ test("connecting the wrong account saves no token", async t => {
     assert.deepEqual([connection().handle, connection().sessionStatus], ["@realname", "signed_in"], madeUp);
     await assert.rejects(connect("@someoneelse"), { statusCode: 409 });
   }
+
+  // An account can really be called like its channel. From the first sign-in on, it is the only one that counts.
+  store.updateConnectionFields("studio", "youtube", { handle: "@studio" });
+  await connect("@studio");
+  await assert.rejects(connect("@someoneelse"), { statusCode: 409 });
+  assert.equal(connection().handle, "@studio");
+
+  // The name can belong to a second connection of the channel already. It stays there, and the sign-in is saved.
+  store.upsertConnection({ channelId: "studio", platform: "youtube", handle: "@zweite", adapter: "youtube_api" });
+  store.updateConnectionFields("studio", connection().id, { handle: "@account" });
+  await connect("@zweite");
+  assert.deepEqual(store.getChannel("studio")!.connections.map(c => c.handle).sort(), ["@account", "@zweite"]);
 });
 
 test("a post goes out on a connection that an older version saved with a made-up name", () => {
@@ -324,6 +336,13 @@ test("cancelling a post or switching its account off counts while it waits for t
   const moved = await runWhileWaiting("moved", id => store.updateJob(id, { payload: { title: "new title" } }));
   assert.deepEqual([moved.now.status, moved.now.payload.title], ["queued", "new title"]);
   assert.equal(launches.mock.callCount(), 0);
+
+  const byHand = await runWhileWaiting("by hand", id =>
+    store.updateJob(id, { status: "published", remoteUrl: "https://example.invalid/by-hand", payload: { title: "by hand, edited" } }));
+  assert.deepEqual(
+    [byHand.now.status, byHand.now.remoteUrl, byHand.now.payload.title],
+    ["published", "https://example.invalid/by-hand", "by hand, edited"],
+  );
 
   // Without a change it starts.
   await runWhileWaiting("unchanged", () => {});

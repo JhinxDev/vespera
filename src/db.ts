@@ -96,11 +96,15 @@ export interface CommentFilters {
 /** Fields where an empty value means that someone cleared them. */
 const CLEARABLE = ["category", "videoLanguage", "subreddit", "thumbnailPath", "captionsPath"] as const;
 
+/** Publishing needs a list. Scripts sometimes send "#one #two". */
+export function hashtagList(tags: unknown): string[] | undefined {
+  if (Array.isArray(tags)) return tags.map(String);
+  return typeof tags === "string" ? tags.split(/[\s,]+/).filter(Boolean) : undefined;
+}
+
 function mergePayload(current: PublishJobPayload, patch: PublishJobPayload): PublishJobPayload {
   const merged = { ...current, ...patch };
-  // Publishing needs a list. Scripts sometimes send "#one #two".
-  const tags: unknown = merged.hashtags;
-  if (typeof tags === "string") merged.hashtags = tags.split(/[\s,]+/).filter(Boolean);
+  if (typeof merged.hashtags === "string") merged.hashtags = hashtagList(merged.hashtags);
   for (const key of CLEARABLE) {
     if (patch[key] === "" || patch[key] === null) delete merged[key];
   }

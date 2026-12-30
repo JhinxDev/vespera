@@ -135,7 +135,7 @@ test("TikTok counts as published only with the new post in its own list", async 
     const notes: string[] = [];
     await tikTokSite(context, uploadPage(afterPost), lists, notes);
     sites.set(channel.profileDir, context);
-    const result = await adapter.execute(job, channel, channel.connections[0]!, { headless: true, savedRemoteIds });
+    const result = await adapter.execute(job, channel, channel.connections[0]!, { headless: true, savedRemoteIds: () => savedRemoteIds ?? [] });
     return { result, notes };
   }
 
@@ -249,6 +249,15 @@ test("a post that was in the list before the click is never the new one", async 
   watch.noteClick();
   await seen(1);
   assert.equal(watch.findNew(`${CAPTION} (part 2)`), undefined);
+  // Someone started part 1 by hand a moment before. It was saved only while this one was waiting.
+  const saved: string[] = [];
+  const other = watchTikTok(page, () => saved);
+  saved.push("7400000000000000001");
+  other.noteClick();
+  await read();
+  await seen(1);
+  while (other.items().length < 1) await page.waitForTimeout(10);
+  assert.equal(other.findNew(`${CAPTION} (part 2)`), undefined);
   // Of two that fit, the one with the whole caption counts.
   list = [item("7400000000000000003", `${CAPTION} (part 3)`), item("7400000000000000002", `${CAPTION} (part 2)`, 2), ...list];
   await read();

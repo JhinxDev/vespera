@@ -294,7 +294,10 @@ export function isExpectedAccount(
   // A pinned YouTube channel id settles it.
   const pinned = connection?.metadata?.youtubeChannelId;
   if (typeof pinned === "string" && pinned && account.userId) return pinned === account.userId;
-  if (isMadeUpHandle(expectedHandle, connection?.channelId)) return true;
+  // Some accounts really are called like their channel. A sign-in has confirmed the name then.
+  const confirmed = connection?.metadata?.confirmedHandle;
+  const isConfirmed = typeof confirmed === "string" && accountName(confirmed) === accountName(expectedHandle);
+  if (!isConfirmed && isMadeUpHandle(expectedHandle, connection?.channelId)) return true;
   const wanted = accountName(expectedHandle);
   return account.names.some(name => accountName(name) === wanted);
 }
@@ -531,7 +534,10 @@ export async function handleOAuthCallback(
   });
 
   // The first sign-in says which account it is. From then on, only that one is accepted.
-  const learnsHandle = Boolean(accountLabel) && isMadeUpHandle(conn?.handle, channel.id);
+  const isTaken = channel.connections.some(
+    other => other !== conn && other.platform === platform && accountName(other.handle) === accountName(accountLabel),
+  );
+  const learnsHandle = Boolean(accountLabel) && !isTaken && isMadeUpHandle(conn?.handle, channel.id);
   const expectedHandle = (learnsHandle ? accountLabel : conn?.handle) ?? accountLabel ?? (platform === "reddit" ? `u/${channel.id}` : `@${channel.id}`);
   const targetAdapter =
     platform === "youtube"
@@ -564,6 +570,7 @@ export async function handleOAuthCallback(
     store.setConnectionMetadata(channel.id, "threads", { threadsUserId: metaUserId });
   }
 
+  if (accountLabel && !isTaken) store.setConnectionMetadata(channel.id, platform, { confirmedHandle: accountLabel });
   store.setConnectionAuthMethod(channel.id, platform, "oauth");
 
   store.saveSessionCheck({

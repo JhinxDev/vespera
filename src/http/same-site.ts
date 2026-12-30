@@ -48,7 +48,9 @@ export function isFromOtherSite({ method, headers, hasValidToken, publicBaseUrl,
   if (!from) return true;
   return ![headers.host, first(headers["x-forwarded-host"]), publicBaseUrl].some(value => {
     const own = parseHost(value);
-    // Another port on the same machine is another app. A reverse proxy often leaves the port out.
-    return own?.name === from.name && (!own.port || own.port === from.port);
+    // Another port on the same machine is another app. A reverse proxy often leaves the port out, or names the
+    // usual one, which the browser leaves out.
+    const port = own && !["80", "443"].includes(own.port) ? own.port : "";
+    return own?.name === from.name && (!port || port === from.port);
   });
 }

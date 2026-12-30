@@ -191,6 +191,8 @@ test("hashtags sent as text are saved as a list", async t => {
   assert.deepEqual(store.getJob(job.id)!.payload.hashtags, ["#one", "#two", "#three"]);
   assert.equal((await call("PATCH", `/api/jobs/${job.id}`, { payload: { hashtags: ["#four"] } })).status, 200);
   assert.deepEqual(store.getJob(job.id)!.payload.hashtags, ["#four"]);
+  assert.equal((await call("POST", "/api/jobs", { channelId: "studio", platforms: ["x"], title: "new", hashtags: "#five #six" })).status, 201);
+  assert.deepEqual(store.listJobs().find(item => item.title === "new")!.payload.hashtags, ["#five", "#six"]);
 });
 
 test("a post that never went out goes back to draft, and out again only with publishAgain", async t => {

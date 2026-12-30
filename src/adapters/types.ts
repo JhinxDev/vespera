@@ -8,8 +8,8 @@ export interface AdapterExecutionOptions {
    * go out any more, and it is the result then.
    */
   stopBeforeStart?: () => ExecutionResult | undefined;
-  /** Ids of posts on this account that are out already. */
-  savedRemoteIds?: string[];
+  /** Ids of posts on this account that are out already. Asked right before the click, because another can go out while this one waits. */
+  savedRemoteIds?: () => string[];
 }
 
 export interface PublishAdapter {

@@ -287,12 +287,12 @@ export interface TikTokWatch {
 }
 
 /**
- * Listens to the page from now on. Start it early: the list may load before the click. `savedIds` are the
+ * Listens to the page from now on. Start it early: the list may load before the click. `savedIds` gives the
  * posts of this account that Vespera already has.
  */
-export function watchTikTok(page: Page, savedIds: string[] = []): TikTokWatch {
+export function watchTikTok(page: Page, savedIds: () => string[] = () => []): TikTokWatch {
   const items = new Map<string, TikTokListItem>();
-  const known = new Set(savedIds);
+  const known = new Set<string>();
   /** Lists asked for before the click. Their answer can come after it, and names only older posts. */
   const early = new WeakSet<object>();
   let clickedAt = Number.POSITIVE_INFINITY;
@@ -324,6 +324,7 @@ export function watchTikTok(page: Page, savedIds: string[] = []): TikTokWatch {
     items: () => [...items.values()],
     findNew: caption => findTikTokItem([...items.values()], caption, clickedAt, known),
     noteClick: () => {
+      for (const id of savedIds()) known.add(id);
       clickedAt = Date.now();
       postRequested = false;
     },
