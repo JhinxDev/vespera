@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { VesperaStore } from "./db.js";
+import { composePostText } from "./post-text.js";
 import { isUnclearHttpAnswer, maybePublic } from "./publish-once.js";
 import type { ChannelConfig, ExecutionResult, PublishJob, SessionCheckResult } from "./types.js";
 import { VESPERA_VERSION } from "./version.js";
@@ -780,13 +781,7 @@ export async function submitRedditPostViaOAuth(
     return { status: "needs_login", message: "Reddit OAuth token missing." };
   }
 
-  const bodyCopy = [
-    job.payload.postText ?? job.payload.caption ?? job.payload.description ?? "",
-    job.payload.hashtags?.length ? job.payload.hashtags.join(" ") : "",
-  ]
-    .filter(Boolean)
-    .join("\n\n")
-    .trim();
+  const bodyCopy = composePostText(job);
 
   const res = await fetch("https://oauth.reddit.com/api/submit", {
     method: "POST",

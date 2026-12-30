@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { postBody } from "../post-text.js";
 import { isUnclearHttpAnswer, maybePublic } from "../publish-once.js";
 import type { AdapterExecutionOptions, PublishAdapter } from "./types.js";
 import type { ChannelConfig, ChannelConnection, ExecutionResult, PublishJob } from "../types.js";
@@ -40,7 +41,7 @@ export class WebhookAdapter implements PublishAdapter {
       handle: connection.handle,
       jobId: job.id,
       title: job.payload.title ?? job.title,
-      caption: job.payload.caption ?? job.payload.postText ?? job.payload.description ?? job.title,
+      caption: postBody(job),
       hashtags: job.payload.hashtags ?? [],
       subreddit: job.payload.subreddit,
       targetDate: job.targetDate,

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { signWebhookPayload } from "../adapters/webhook.js";
 import type { VesperaStore } from "../db.js";
 import { describeHeldPosts } from "../held-posts.js";
+import { postBody, textField, X_LIMIT } from "../post-text.js";
 import type { PublishJob, RssFeedRecord } from "../types.js";
 import { nextFreeSlot, nextRepeatSlot, slotMinute } from "./slots.js";
 
@@ -459,20 +460,12 @@ export function applyChannelSignature(store: VesperaStore, job: PublishJob): Pub
 
   const marker = autoSig.body.trim();
   if (!marker) return job;
-  const baseDesc = job.payload.description ?? job.payload.caption ?? job.title;
-  if (baseDesc.includes(marker)) return job;
-
-  return {
-    ...job,
-    payload: {
-      ...job.payload,
-      description: job.payload.description ? `${job.payload.description}\n\n${marker}` : `${baseDesc}\n\n${marker}`,
-      caption: job.payload.caption ? `${job.payload.caption}\n\n${marker}` : undefined,
-      postText: job.payload.postText
-        ? `${job.payload.postText}\n\n${marker}`.slice(0, 280)
-        : undefined,
-    },
-  };
+  const body = postBody(job).trim();
+  if (body.includes(marker)) return job;
+  const text = body ? `${body}\n\n${marker}` : marker;
+  // Half a signature is worse than none, above all when it ends in a link.
+  if (job.platform === "x" && text.length > X_LIMIT) return job;
+  return { ...job, payload: { ...job.payload, [textField(job.platform)]: text } };
 }
 
 /** Platforms that have comments under a post. */

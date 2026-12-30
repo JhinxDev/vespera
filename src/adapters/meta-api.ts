@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import type { VesperaStore } from "../db.js";
+import { composePostText } from "../post-text.js";
 import { maybePublic } from "../publish-once.js";
 import { buildPublicMediaUrl } from "../media-signing.js";
 import {
@@ -55,15 +56,6 @@ export interface MetaCommentDraft {
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function composeCaptionText(job: PublishJob): string {
-  const base = (job.payload.caption ?? job.payload.postText ?? job.payload.description ?? job.title ?? "").trim();
-  const tags = Array.isArray(job.payload.hashtags)
-    ? job.payload.hashtags.map(t => t.trim()).filter(Boolean).join(" ")
-    : "";
-  if (!tags) return base;
-  return base ? `${base}\n\n${tags}` : tags;
 }
 
 function truncateText(text: string, maxLen: number): string {
@@ -233,7 +225,7 @@ export class MetaApiAdapter {
     }
 
     const videoUrl = buildPublicMediaUrl(baseCheck.url, job.videoPath, this.opts.mediaSigningSecret, 2700);
-    const caption = truncateText(composeCaptionText(job), 2200);
+    const caption = truncateText(composePostText(job), 2200);
     const form = new URLSearchParams({
       media_type: "REELS",
       video_url: videoUrl,
@@ -396,7 +388,7 @@ export class MetaApiAdapter {
 
     const hasVideo = Boolean(job.videoPath && existsSync(job.videoPath));
     const hasImage = !hasVideo && Boolean(job.coverPath && existsSync(job.coverPath));
-    const text = truncateText(composeCaptionText(job), 500);
+    const text = truncateText(composePostText(job), 500);
 
     if (hasVideo || hasImage) {
       const baseCheck = assertHttpsBaseUrl(this.opts.resolvePublicBaseUrl());

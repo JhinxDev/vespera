@@ -4,6 +4,13 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.14.3 - 2026-12-30
+
+- **The Text You See Is the Text That Goes Out**: posts on X always used the general caption and left out the text for X that the app shows and saves. Edits to a post for X had no effect. X now gets its own text, and a Reddit post that goes out through the Reddit app gets the text you edited.
+- **Every Hashtag Once**: hashtags that are in the text already are no longer added a second time below it. YouTube descriptions now get the hashtags from the hashtag field too.
+- **Signatures Stay Whole**: a signature goes below exactly the text that is published, and only when it is not in there already. On X it is left out when it does not fit, instead of ending in half a link.
+- **New TikTok Videos**: TikTok checks a new video before others can see it. Vespera now says that, instead of only "Only you can see it".
+
 ## 1.14.2 - 2026-12-30
 
 - **Emojis in YouTube Comments**: YouTube draws emojis as pictures, so Vespera left them out, and a comment with nothing but an emoji could not be read at all. Both show up now, and comments that are saved already stay the same ones.
