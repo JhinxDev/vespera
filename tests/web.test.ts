@@ -196,6 +196,16 @@ describe("web app", { concurrency: true }, () => {
     assert.deepEqual(["one", "two"].map(title => statusOf(store, title)), ["queued", "cancelled"]);
   });
 
+  webTest("the top bar and the queue count the same published videos", async (t, browser) => {
+    const { page } = await openQueue(t, browser, store => {
+      for (const [platform, status] of [["discord", "published"], ["telegram", "draft"]] as const) {
+        addPost(store, "half out", soon, { platform, status });
+      }
+    });
+    await page.getByText("0 queued · 1 published").waitFor();
+    await page.getByRole("button", { name: /^Published 1/ }).waitFor();
+  });
+
   webTest("only a post that can go out has a button to publish it", async (t, browser) => {
     const { store, adapter, worker, page, drawer, openPost } = await openQueue(t, browser, store => {
       for (const status of ["queued", "draft", "failed", "held", "scheduled", "published"] as const) {

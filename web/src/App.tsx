@@ -13,7 +13,7 @@ import type { NavBadges } from "./components/NavList";
 import { NotificationCenter } from "./components/NotificationCenter";
 import { OverviewView } from "./components/OverviewView";
 import type { QueueStatusFilter } from "./components/QueueView";
-import { failedPosts } from "./components/queue/rows";
+import { failedPosts, matchesFilter } from "./components/queue/rows";
 import { Sidebar } from "./components/Sidebar";
 import { ToastStack } from "./components/ToastStack";
 import { TopBar } from "./components/TopBar";
@@ -56,6 +56,7 @@ const prefetchView = (view: NavView) => LAZY_VIEWS[view]?.prefetch();
 // The page in the address bar is loaded at once, side by side with its data.
 if (window.location.pathname.replace(/\/+$/, "") !== "/connect") prefetchView(parseRoute().view);
 
+const NO_IDS: ReadonlySet<string> = new Set();
 const AUTO_POST_BUTTON_ID = "auto-post-button";
 
 /**
@@ -421,7 +422,7 @@ export function App() {
     for (const g of groupedAllVideos) {
       if (g.jobs.every(j => j.status === "cancelled")) continue;
       if (g.hasQueued) queued += 1;
-      else if (g.status === "published") published += 1;
+      else if (matchesFilter(g, "published", NO_IDS)) published += 1;
     }
     const channels = data.summary.channels;
     return {

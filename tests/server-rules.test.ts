@@ -415,6 +415,34 @@ test("removing a switched-off account does not publish its overdue posts through
   assert.deepEqual(store.listJobs().map(job => job.status), ["held"]);
 });
 
+test("removing an account holds its posts that wait for a sign-in", async t => {
+  const { store, adapter, scheduler, call } = await serve(t, tempDir(t));
+  store.setSetting("last_alive_at", new Date().toISOString());
+  store.setSetting("auto_scheduler_enabled", "true");
+  store.upsertChannel({ id: "studio", name: "Studio" });
+  const [a] = ["a", "b"].map(handle =>
+    store.upsertConnection({ channelId: "studio", platform: "discord", handle, adapter: "webhook", enabled: true }),
+  );
+  const past = new Date(Date.now() - 86_400_000).toISOString();
+  addPost(store, "signed out", past, { status: "needs_login" });
+  const broken = addPost(store, "broken session", past, { status: "failed" });
+  store.updateJob(broken.id, { lastError: "The page says that you are logged out." });
+  addPost(store, "other error", past, { status: "failed" });
+  addPost(store, "later", "2099-01-01T10:00:00Z", { status: "needs_login" });
+
+  await call("DELETE", `/api/channels/studio/connections/${encodeURIComponent(a.id)}`);
+  store.requeueNeedsLoginJobs("studio", "discord");
+  store.requeueSessionBrokenFailedJobs("studio", "discord");
+  await scheduler.tick();
+  assert.deepEqual(adapter.sent, []);
+  assert.deepEqual(Object.fromEntries(store.listJobs().map(job => [job.title, job.status])), {
+    "signed out": "held",
+    "broken session": "held",
+    "other error": "failed",
+    later: "queued",
+  });
+});
+
 test("a bulk retry or move leaves a post alone that is not what the page showed", async t => {
   const { store, call } = await serve(t, tempDir(t));
   addChannel(store);

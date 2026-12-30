@@ -720,7 +720,8 @@ function PostEditor({
           )}
         </div>
 
-        <div className="space-y-3">
+        {/* The new video goes out with the saved text, so nobody types more while it uploads. */}
+        <fieldset disabled={busy === "replace"} className="min-w-0 space-y-3">
           <Field label="Title / Hook">
             {control => (
               <input {...control} type="text" value={form.title} onChange={e => edit({ title: e.target.value })} className={textInput} />
@@ -900,7 +901,7 @@ function PostEditor({
             <input type="checkbox" checked={form.aiDisclosure} onChange={e => edit({ aiDisclosure: e.target.checked })} />
             Mark Altered / AI-Generated Content disclosure where supported
           </label>
-        </div>
+        </fieldset>
 
         <YouTubeActions
           job={job}

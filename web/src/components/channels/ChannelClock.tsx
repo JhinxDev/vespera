@@ -36,7 +36,8 @@ export function ChannelClock({ channel, onNotify, onRefresh }: Props) {
   }
 
   return (
-    <form onSubmit={save} className="flex flex-wrap items-end gap-2">
+    <form onSubmit={save}>
+      <fieldset disabled={saving} className="flex min-w-0 flex-wrap items-end gap-2">
       <Field label="Usual time" className="min-w-28">
         {control => (
           <input {...control} type="time" required className="vsp-input vsp-field tabular-nums" value={time} onChange={e => setChosen({ ...chosen, defaultPostTime: e.target.value })} />
@@ -48,6 +49,7 @@ export function ChannelClock({ channel, onNotify, onRefresh }: Props) {
       <button type="submit" className="vsp-button" disabled={!changed || !time || saving}>
         Save time
       </button>
+      </fieldset>
     </form>
   );
 }
