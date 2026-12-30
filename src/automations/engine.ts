@@ -1,7 +1,13 @@
+import { createHash } from "node:crypto";
 import { signWebhookPayload } from "../adapters/webhook.js";
 import type { VesperaStore } from "../db.js";
 import { describeHeldPosts } from "../held-posts.js";
 import type { PublishJob, RssFeedRecord } from "../types.js";
+import { nextFreeSlot, nextRepeatSlot, slotMinute } from "./slots.js";
+
+const WEBHOOK_TIMEOUT_MS = 10_000;
+/** More new feed items than this wait for the next check. */
+const MAX_NEW_ITEMS = 10;
 
 export interface ParsedFeedItem {
   guid: string;
@@ -11,7 +17,11 @@ export interface ParsedFeedItem {
   publishedAt?: string;
 }
 
-function decodeXmlEntities(raw: string): string {
+/**
+ * How ids were read in earlier versions. The saved "last item" and the keys of queued posts are made
+ * from them, so they must not change.
+ */
+function decodeId(raw: string): string {
   return raw
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
     .replace(/&amp;/g, "&")
@@ -24,10 +34,39 @@ function decodeXmlEntities(raw: string): string {
     .trim();
 }
 
-function extractTag(block: string, tag: string): string | undefined {
+const ENTITIES: Record<string, string> = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", hellip: "\u2026", mdash: "\u2014", ndash: "\u2013",
+  lsquo: "\u2018", rsquo: "\u2019", sbquo: "\u201a", ldquo: "\u201c", rdquo: "\u201d", bdquo: "\u201e", laquo: "\u00ab",
+  raquo: "\u00bb", copy: "\u00a9", reg: "\u00ae", trade: "\u2122", deg: "\u00b0", middot: "\u00b7", bull: "\u2022",
+  euro: "\u20ac", pound: "\u00a3", cent: "\u00a2", times: "\u00d7", frac12: "\u00bd", eacute: "\u00e9", egrave: "\u00e8",
+  agrave: "\u00e0", ccedil: "\u00e7", uuml: "\u00fc", ouml: "\u00f6", auml: "\u00e4", ntilde: "\u00f1", szlig: "\u00df",
+};
+
+function decodeEntities(value: string): string {
+  return value.replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]*);/gi, (whole, name: string) => {
+    if (name[0] !== "#") return ENTITIES[name] ?? ENTITIES[name.toLowerCase()] ?? whole;
+    const code = /^#x/i.test(name) ? Number.parseInt(name.slice(2), 16) : Number(name.slice(1));
+    return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : whole;
+  });
+}
+
+/** Text as a reader should see it. Feeds often encode twice: once for the HTML, once more for the XML. */
+function decodeText(raw: string): string {
+  const html = decodeEntities(raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1"));
+  return decodeEntities(html.replace(/<\/?[a-zA-Z!][^>]*>/g, " ")).replace(/\s+/g, " ").trim();
+}
+
+function extractTag(block: string, tag: string, decode = decodeText): string | undefined {
   const regex = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i");
   const m = regex.exec(block);
-  return m ? decodeXmlEntities(m[1]) : undefined;
+  return m ? decode(m[1]) : undefined;
+}
+
+/** Newest first, as most feeds are. A feed that lists its oldest item first is turned around. */
+function newestFirst(items: ParsedFeedItem[]): ParsedFeedItem[] {
+  const times = items.map(item => Date.parse(item.publishedAt ?? ""));
+  const oldestFirst = times.every(Number.isFinite) && times.length > 1 && times[0]! < times[times.length - 1]!;
+  return oldestFirst ? [...items].reverse() : items;
 }
 
 export function parseRssOrAtomXml(xml: string): ParsedFeedItem[] {
@@ -37,25 +76,59 @@ export function parseRssOrAtomXml(xml: string): ParsedFeedItem[] {
     const block = m[0];
     const title = extractTag(block, "title") ?? "Untitled RSS Item";
     const link = extractTag(block, "link");
-    const guid = extractTag(block, "guid") ?? link ?? title;
+    const guid = extractTag(block, "guid", decodeId)
+      ?? extractTag(block, "link", decodeId)
+      ?? extractTag(block, "title", decodeId)
+      ?? "Untitled RSS Item";
     const summary = extractTag(block, "description") ?? extractTag(block, "content:encoded");
     const publishedAt = extractTag(block, "pubDate");
     items.push({ guid, title, link, summary, publishedAt });
   }
-  if (items.length > 0) return items;
+  if (items.length > 0) return newestFirst(items);
 
   const atomMatches = Array.from(xml.matchAll(/<entry\b[\s\S]*?<\/entry>/gi));
   for (const m of atomMatches) {
     const block = m[0];
     const title = extractTag(block, "title") ?? "Untitled Entry";
     const linkAttr = /<link[^>]+href=["']([^"']+)["']/i.exec(block)?.[1];
-    const link = linkAttr ?? extractTag(block, "link");
-    const guid = extractTag(block, "id") ?? link ?? title;
+    const link = linkAttr ? decodeEntities(linkAttr) : extractTag(block, "link");
+    const guid = extractTag(block, "id", decodeId)
+      ?? linkAttr
+      ?? extractTag(block, "link", decodeId)
+      ?? extractTag(block, "title", decodeId)
+      ?? "Untitled Entry";
     const summary = extractTag(block, "summary") ?? extractTag(block, "content");
-    const publishedAt = extractTag(block, "updated") ?? extractTag(block, "published");
+    const publishedAt = extractTag(block, "published") ?? extractTag(block, "updated");
     items.push({ guid, title, link, summary, publishedAt });
   }
-  return items;
+  return newestFirst(items);
+}
+
+/**
+ * Which items are new, oldest first, and the id the next check continues from. `items` is newest first.
+ * The saved id only moves as far as items were handled, so none are lost when there are many.
+ */
+export function pickNewFeedItems(
+  items: ParsedFeedItem[],
+  feed: { lastGuid?: string; lastCheckedAt?: string },
+): { take: ParsedFeedItem[]; lastGuid?: string; more: boolean } {
+  const newest = items[0]?.guid;
+  // A feed that is new here starts with its latest three, not with its whole history.
+  if (!feed.lastGuid) return { take: items.slice(0, 3).reverse(), lastGuid: newest, more: false };
+  const known = items.findIndex(item => item.guid === feed.lastGuid);
+  let fresh = known >= 0 ? items.slice(0, known) : items;
+  if (known < 0) {
+    // The saved item left the feed. Only what is newer than the last check counts.
+    const since = Date.parse(feed.lastCheckedAt ?? "");
+    const dated = items.filter(item => Number.isFinite(Date.parse(item.publishedAt ?? "")));
+    fresh = dated.length > 0 && Number.isFinite(since)
+      ? dated.filter(item => Date.parse(item.publishedAt!) > since)
+      : items.slice(0, 3);
+  }
+  const waiting = [...fresh].reverse();
+  const take = waiting.slice(0, MAX_NEW_ITEMS);
+  const more = waiting.length > take.length;
+  return { take, lastGuid: more ? take[take.length - 1]!.guid : newest ?? feed.lastGuid, more };
 }
 
 export async function syncRssFeed(
@@ -64,7 +137,10 @@ export async function syncRssFeed(
 ): Promise<{ feedId: string; queued: number; held: number; itemsSeen: number; error?: string }> {
   const now = new Date().toISOString();
   try {
-    const res = await fetch(feed.feedUrl, { headers: { "User-Agent": "Vespera/1.0" } });
+    const res = await fetch(feed.feedUrl, {
+      headers: { "User-Agent": "Vespera/1.0" },
+      signal: AbortSignal.timeout(20_000),
+    });
     if (!res.ok) {
       const err = `RSS fetch failed: HTTP ${res.status}`;
       store.updateRssFeedSync(feed.id, { lastCheckedAt: now, lastError: err });
@@ -74,23 +150,37 @@ export async function syncRssFeed(
     const items = parseRssOrAtomXml(xml);
     let queued = 0;
     let held = 0;
-    const targetDate = now.slice(0, 10);
     // After a long break an older database may not know that these items went out already.
     const newItemStatus = !feed.autoPublish ? "draft" : feed.holdNextItems ? "held" : "queued";
+    const picked = pickNewFeedItems(items, feed);
 
-    for (const item of items.slice(0, 3)) {
-      if (item.guid === feed.lastGuid) break;
-      for (const platform of feed.platforms) {
-        const key = `rss:${feed.id}:${item.guid}:${platform}`;
-        const copy = [item.title, item.summary?.slice(0, 180), item.link].filter(Boolean).join("\n\n");
+    const channel = store.getChannel(feed.channelId);
+    const zone = channel?.timezone ?? "UTC";
+    const switchedOff = new Set(channel?.connections.filter(c => !c.enabled).map(c => c.platform));
+    const taken = new Set(
+      store
+        .listJobs({ channelId: feed.channelId })
+        .filter(job => job.status !== "cancelled" && !switchedOff.has(job.platform))
+        .flatMap(job => slotMinute(job.publishAt, zone) ?? []),
+    );
+
+    for (const item of picked.take) {
+      const keyOf = (platform: string) => `rss:${feed.id}:${item.guid}:${platform}`;
+      const platforms = feed.platforms.filter(platform => !store.getJobByIdempotencyKey(keyOf(platform)));
+      if (platforms.length === 0) continue;
+      // Each item gets a slot of its own, so that several new ones do not go out at once.
+      const slot = nextFreeSlot(feed.defaultTime, zone, taken);
+      taken.add(slotMinute(slot.publishAt, zone)!);
+      const copy = [item.title, item.summary?.slice(0, 180), item.link].filter(Boolean).join("\n\n");
+      for (const platform of platforms) {
         const created = store.enqueueJob({
-          idempotencyKey: key,
+          idempotencyKey: keyOf(platform),
           channelId: feed.channelId,
-          videoId: `rss-${Buffer.from(item.guid).toString("hex").slice(0, 12)}`,
+          videoId: `rss-${createHash("sha256").update(item.guid).digest("hex").slice(0, 12)}`,
           title: item.title.slice(0, 100),
           platform,
-          targetDate,
-          publishAt: `${targetDate}T${feed.defaultTime}:00`,
+          targetDate: slot.targetDate,
+          publishAt: slot.publishAt,
           publishNowIfPastSlot: false,
           status: newItemStatus,
           payload: {
@@ -108,10 +198,11 @@ export async function syncRssFeed(
 
     store.updateRssFeedSync(feed.id, {
       lastCheckedAt: now,
-      lastGuid: items[0]?.guid ?? feed.lastGuid,
+      lastGuid: picked.lastGuid ?? feed.lastGuid,
       lastError: null,
       // An answer without items, such as a maintenance page, says nothing about what is out already.
-      holdNextItems: items.length > 0 ? false : undefined,
+      // Items still waiting for the next check are held like the ones handled now.
+      holdNextItems: items.length > 0 && !picked.more ? false : undefined,
     });
     if (held > 0) {
       store.requestHeldAlert();
@@ -219,6 +310,7 @@ export async function dispatchWebhookEvent(
           "X-Vespera-Signature": sig,
         },
         body,
+        signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
       });
       const text = (await res.text().catch(() => "")).slice(0, 240);
       store.recordWebhookDelivery({
@@ -316,6 +408,7 @@ export async function sendTestWebhook(
         "X-Vespera-Signature": sig,
       },
       body,
+      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
     });
     const text = (await res.text().catch(() => "")).slice(0, 240);
     store.recordWebhookDelivery({
@@ -374,19 +467,42 @@ export function applyChannelSignature(store: VesperaStore, job: PublishJob): Pub
   };
 }
 
-export function applyPostPublishAutomations(store: VesperaStore, job: PublishJob): void {
-  if (job.status !== "published" && job.status !== "scheduled") return;
+/** Platforms that have comments under a post. */
+const COMMENT_PLATFORMS = new Set(["youtube", "tiktok", "reddit", "instagram", "threads"]);
+const NOT_POSTED = "The follow-up comment is not posted automatically. Post it yourself.";
 
-  // Schedule delayed first comment if requested directly on the job payload.
-  if (job.payload.followUpComment && (job.payload.delayCommentMinutes ?? 0) > 0) {
-    const dueMs = Date.now() + (job.payload.delayCommentMinutes ?? 5) * 60_000;
+export function applyPostPublishAutomations(store: VesperaStore, job: PublishJob): { notes: string[] } {
+  const notes = new Set<string>();
+  if (job.status !== "published" && job.status !== "scheduled") return { notes: [] };
+
+  // The Instagram API posts the first comment of a post itself, together with the post.
+  const postedByInstagram = job.platform === "instagram"
+    && (job.adapter === "instagram_graph_api" || Boolean(store.getOAuthToken(job.channelId, "instagram")));
+  /** Kept on record with its time. Nothing sends it. */
+  const note = (commentText: string, delayMinutes: number) => {
+    if (!COMMENT_PLATFORMS.has(job.platform)) {
+      notes.add(`${job.platform} has no comments, so the follow-up comment is not posted.`);
+      return;
+    }
+    notes.add(NOT_POSTED);
     store.enqueueFollowUpComment({
       jobId: job.id,
       channelId: job.channelId,
       platform: job.platform,
-      commentText: job.payload.followUpComment,
-      dueAt: new Date(dueMs).toISOString(),
+      commentText,
+      dueAt: new Date(Date.now() + delayMinutes * 60_000).toISOString(),
     });
+  };
+
+  if (job.payload.followUpComment) {
+    const delay = job.payload.delayCommentMinutes ?? 0;
+    if (postedByInstagram) {
+      if (delay > 0) notes.add("Instagram posts the first comment together with the post, without the delay.");
+    } else if (delay > 0) {
+      note(job.payload.followUpComment, delay);
+    } else {
+      notes.add(NOT_POSTED);
+    }
   }
 
   // Evaluate enabled on_publish automation plugs matching this channel (or global scope).
@@ -413,14 +529,8 @@ export function applyPostPublishAutomations(store: VesperaStore, job: PublishJob
           typeof plug.config?.delayMinutes === "number" && Number.isFinite(plug.config.delayMinutes)
             ? Math.max(0, plug.config.delayMinutes)
             : 5;
-        store.enqueueFollowUpComment({
-          jobId: job.id,
-          channelId: job.channelId,
-          platform: job.platform,
-          commentText: comment,
-          dueAt: new Date(Date.now() + delayMinutes * 60_000).toISOString(),
-        });
-        store.incrementPlugRun(plug.id);
+        // Not counted as a run, because nothing is posted.
+        note(comment, delayMinutes);
       }
     } else if (plug.actionType === "webhook_notify") {
       store.incrementPlugRun(plug.id);
@@ -441,15 +551,12 @@ export function applyPostPublishAutomations(store: VesperaStore, job: PublishJob
   const count = job.payload.repeatCount ?? 0;
   const maxRepeats = job.payload.repeatMax ?? 0;
   if (repeatDays > 0 && (maxRepeats === 0 || count < maxRepeats)) {
-    const dueMs = Date.parse(job.publishAt);
-    const repeatMs = repeatDays * 86_400_000;
     // A post that waited on hold continues with its next slot from now on. The slots it missed are
     // skipped, otherwise releasing one post would set off a row of late repeats.
-    const wasMissed = dueMs <= Date.parse(store.getLastBreak()?.endedAt ?? "");
-    const steps = wasMissed ? Math.max(1, Math.floor((Date.now() - dueMs) / repeatMs) + 1) : 1;
-    const nextDate = new Date(dueMs + steps * repeatMs);
-    if (Number.isFinite(nextDate.getTime())) {
-      const targetDate = nextDate.toISOString().slice(0, 10);
+    const wasMissed = Date.parse(job.publishAt) <= Date.parse(store.getLastBreak()?.endedAt ?? "");
+    const zone = store.getChannel(job.channelId)?.timezone ?? "UTC";
+    const slot = nextRepeatSlot(job.publishAt, zone, repeatDays, wasMissed ? Date.now() : undefined);
+    if (slot) {
       store.enqueueJob({
         idempotencyKey: `${job.idempotencyKey}:repeat:${count + 1}`,
         channelId: job.channelId,
@@ -460,8 +567,8 @@ export function applyPostPublishAutomations(store: VesperaStore, job: PublishJob
         platform: job.platform,
         handle: job.handle,
         adapter: job.adapter,
-        targetDate,
-        publishAt: nextDate.toISOString(),
+        targetDate: slot.targetDate,
+        publishAt: slot.publishAt,
         publishNowIfPastSlot: false,
         videoPath: job.videoPath,
         videoSha256: job.videoSha256,
@@ -475,4 +582,7 @@ export function applyPostPublishAutomations(store: VesperaStore, job: PublishJob
       });
     }
   }
+
+  for (const message of notes) console.warn(`[automations] ${job.channelId}/${job.platform}: ${message}`);
+  return { notes: Array.from(notes) };
 }

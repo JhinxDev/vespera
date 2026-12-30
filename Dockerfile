@@ -7,6 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     procps \
+    tini \
     tzdata \
     xvfb \
     openbox \
@@ -50,4 +51,7 @@ EXPOSE 4660
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD curl -fsS http://127.0.0.1:4660/api/health || exit 1
 
+# Chrome leaves processes behind when it exits. Node as process 1 never collects them, tini does.
+# It also passes SIGTERM on to Node, so the shutdown stays the same.
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["node", "dist/server/cli.js", "serve"]

@@ -15,6 +15,7 @@ import {
   STOPPED_HERE_MESSAGE,
 } from "./publish-once.js";
 import type {
+  AccountCheck,
   AdapterKind,
   AiProviderKind,
   AiReplySettings,
@@ -32,6 +33,7 @@ import type {
   ChannelLearning,
   ChannelPlaybook,
   ChannelsFileDocument,
+  CommentChannelCounts,
   CommentInboxSummary,
   CommentReplyItem,
   ExistingReceipt,
@@ -41,6 +43,7 @@ import type {
   LearningCategory,
   LearningConfidence,
   LearningStatus,
+  MaintenanceStep,
   OfflineBreak,
   PlatformDefinition,
   PostingSet,
@@ -56,9 +59,50 @@ import type {
   WebhookSubscription,
 } from "./types.js";
 
+const MAINTENANCE_ERROR_KEYS: Record<MaintenanceStep, string> = {
+  rss: "rss_auto_sync_last_error",
+  watchdog: "session_watchdog_last_error",
+  analytics: "analytics_auto_sync_last_error",
+  comments: "comments_auto_sync_last_error",
+};
+
 const TERMINAL_DONE_STATUSES = new Set<JobStatus>(["scheduled", "published"]);
 
 const BUSY_TIMEOUT_MS = 5000;
+
+/** For a job `j`: whether its account, the first connection of its platform, is switched on. */
+const ACCOUNT_IS_ON = `COALESCE((
+  SELECT c.enabled FROM channel_connections c
+  WHERE c.channel_id = j.channel_id AND c.platform = j.platform
+  ORDER BY c.platform, c.handle LIMIT 1
+), 0) <> 0`;
+
+/** Until the channel has answered or someone marks it as done. Reading a comment changes nothing here. */
+const NEEDS_REPLY = "replied_by_owner = 0 AND is_handled = 0";
+
+export interface CommentFilters {
+  channelId?: string;
+  platform?: string;
+  state?: "needs_reply" | "unread" | "replied" | "handled" | "dismissed" | "all";
+  unreadOnly?: boolean;
+  needsReplyOnly?: boolean;
+  handledOnly?: boolean;
+  dismissedOnly?: boolean;
+  includeDismissed?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+/** Fields where an empty value means that someone cleared them. */
+const CLEARABLE = ["category", "videoLanguage", "subreddit", "thumbnailPath", "captionsPath"] as const;
+
+function mergePayload(current: PublishJobPayload, patch: PublishJobPayload): PublishJobPayload {
+  const merged = { ...current, ...patch };
+  for (const key of CLEARABLE) {
+    if (patch[key] === "" || patch[key] === null) delete merged[key];
+  }
+  return merged;
+}
 
 export function computeFileSha256(filePath: string): Promise<string> {
   return new Promise((resolveHash, rejectHash) => {
@@ -494,6 +538,9 @@ export class VesperaStore {
       CREATE INDEX IF NOT EXISTS idx_metrics_channel_views ON analytics_video_metrics(channel_id, views DESC);
       CREATE INDEX IF NOT EXISTS idx_channel_learnings_channel ON channel_learnings(channel_id, status, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_channel_benchmarks_channel ON channel_benchmarks(channel_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_attempts_started ON attempts(started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_snapshots_latest ON analytics_channel_snapshots(channel_id, platform, captured_at);
+      CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
 
       CREATE TABLE IF NOT EXISTS channel_comments (
         id TEXT PRIMARY KEY,
@@ -801,7 +848,11 @@ export class VesperaStore {
       connByChannel.set(mapped.channelId, list);
     }
 
-    return channelRows.map(row => ({
+    return channelRows.map(row => this.mapChannel(row, connByChannel.get(String(row.id)) ?? []));
+  }
+
+  private mapChannel(row: Record<string, unknown>, connections: ChannelConnection[]): ChannelConfig {
+    return {
       id: String(row.id),
       name: String(row.name),
       groupId: row.group_id ? String(row.group_id) : undefined,
@@ -809,14 +860,19 @@ export class VesperaStore {
       defaultPostTime: String(row.default_post_time),
       cadenceMode: String(row.cadence_mode ?? "scheduled") === "ad_hoc" ? "ad_hoc" : "scheduled",
       profileDir: String(row.profile_dir),
-      connections: connByChannel.get(String(row.id)) ?? [],
+      connections,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
-    }));
+    };
   }
 
   getChannel(id: string): ChannelConfig | undefined {
-    return this.listChannels().find(c => c.id === id);
+    const row = this.db.prepare("SELECT * FROM channels WHERE id = ?").get(String(id)) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    const connRows = this.db
+      .prepare("SELECT * FROM channel_connections WHERE channel_id = ? ORDER BY platform ASC, handle ASC")
+      .all(String(id)) as Record<string, unknown>[];
+    return this.mapChannel(row, connRows.map(conn => this.mapConnection(conn)));
   }
 
   getConnection(channelId: string, platformOrConnId: string): ChannelConnection | undefined {
@@ -1112,6 +1168,13 @@ export class VesperaStore {
 
   saveSessionCheck(result: SessionCheckResult): void {
     const now = new Date().toISOString();
+    if (result.status === "unknown") {
+      // The page did not load, which says nothing about the sign-in. What the last real check found stays.
+      this.db
+        .prepare("UPDATE channel_connections SET session_note = ?, updated_at = ? WHERE channel_id = ? AND platform = ?")
+        .run(result.note ?? null, now, result.channelId, result.platform);
+      return;
+    }
     this.db.prepare(`
       UPDATE channel_connections SET
         session_status = ?,
@@ -1394,6 +1457,8 @@ export class VesperaStore {
       nextRetryAt: string | null;
       attemptsCount: number;
       confirmedAt: string;
+      /** Kept in the history of the post, next to the change. */
+      note: string;
     }>,
   ): PublishJob | undefined {
     const job = this.getJob(id);
@@ -1407,7 +1472,9 @@ export class VesperaStore {
       targetDate: patch.targetDate ?? job.targetDate,
       publishAt: patch.publishAt ?? job.publishAt,
       publishNowIfPastSlot: patch.publishNowIfPastSlot ?? job.publishNowIfPastSlot,
-      payload: patch.payload ? { ...job.payload, ...patch.payload } : job.payload,
+      payload: patch.payload ? mergePayload(job.payload, patch.payload) : job.payload,
+      // A draft was not run. The history keeps the time.
+      executedAt: isOut(job) && status === "draft" ? undefined : job.executedAt,
       remoteId: patch.remoteId === undefined ? job.remoteId : patch.remoteId ?? undefined,
       remoteUrl: patch.remoteUrl === undefined ? job.remoteUrl : patch.remoteUrl ?? undefined,
       lastError:
@@ -1420,6 +1487,19 @@ export class VesperaStore {
       updatedAt: new Date().toISOString(),
     };
     this.saveJob(updated);
+    const note = patch.note?.trim();
+    // Without this, nobody can see later that someone took back that a post is out.
+    if ((isOut(job) && !isOut(updated)) || note) {
+      const moved = status === job.status ? "" : `Changed from '${job.status}' to '${status}' by hand.`;
+      this.recordAttempt({
+        jobId: job.id,
+        adapter: job.adapter,
+        startedAt: updated.updatedAt,
+        finishedAt: updated.updatedAt,
+        outcome: status,
+        message: [moved, note && `Note: ${note}`].filter(Boolean).join(" "),
+      });
+    }
     return updated;
   }
 
@@ -1610,45 +1690,74 @@ export class VesperaStore {
     return { ok: true };
   }
 
+  /**
+   * Rows of the queued posts that no upload holds and whose account is switched on, with the time
+   * each may go out. Plain rows, because the status is counted often and there are many old posts.
+   */
+  private queuedRows(columns: string, filters?: { channelId?: string; platform?: string; jobId?: string }) {
+    const wanted = [
+      ["j.channel_id", filters?.channelId],
+      ["j.platform", filters?.platform],
+      ["j.id", filters?.jobId],
+    ].filter((entry): entry is [string, string] => Boolean(entry[1]));
+    return this.db
+      .prepare(`
+        SELECT ${columns} FROM jobs j
+        WHERE j.status = 'queued' AND COALESCE(j.uploading_since, '') = '' AND ${ACCOUNT_IS_ON}
+        ${wanted.map(([column]) => `AND ${column} = ?`).join(" ")}
+        ORDER BY j.target_date ASC, j.publish_at ASC, j.created_at ASC
+      `)
+      .all(...wanted.map(([, value]) => value)) as Record<string, unknown>[];
+  }
+
+  /** When a queued post may go out: at its time, and after a failed upload not before the next try. */
+  private dueAt(row: Record<string, unknown>): number {
+    const publishMs = Date.parse(String(row.publish_at));
+    const retryMs = row.next_retry_at ? Date.parse(String(row.next_retry_at)) : NaN;
+    return Number.isFinite(retryMs) ? Math.max(publishMs, retryMs) : publishMs;
+  }
+
   listRunnableJobs(
     nowIso = new Date().toISOString(),
     filters?: { channelId?: string; platform?: string; jobId?: string },
   ): PublishJob[] {
     const nowMs = Date.parse(nowIso);
     if (!Number.isFinite(nowMs)) return [];
-    const channelsById = new Map(this.listChannels().map(c => [c.id, c]));
-    return this.listJobs({
-      channelId: filters?.channelId,
-      platform: filters?.platform,
-      status: "queued",
-    }).filter(job => {
-      if (filters?.jobId && job.id !== filters.jobId) return false;
-      if (job.uploadingSince) return false;
-      const channel = channelsById.get(job.channelId);
-      const conn = channel?.connections.find(c => c.platform === job.platform);
-      if (!conn?.enabled) return false;
-      if (job.nextRetryAt) {
-        const retryMs = Date.parse(job.nextRetryAt);
-        if (Number.isFinite(retryMs) && retryMs > nowMs) return false;
-      }
-      const publishMs = Date.parse(job.publishAt);
-      if (!Number.isFinite(publishMs)) return false;
-      return nowMs >= publishMs;
-    });
+    return this.queuedRows("j.*", filters)
+      .filter(row => this.dueAt(row) <= nowMs)
+      .map(row => this.mapJob(row));
   }
 
   countDueQueuedJobs(nowIso = new Date().toISOString()): number {
-    return this.listRunnableJobs(nowIso).length;
+    const nowMs = Date.parse(nowIso);
+    if (!Number.isFinite(nowMs)) return 0;
+    return this.queuedRows("j.publish_at, j.next_retry_at").filter(row => this.dueAt(row) <= nowMs).length;
   }
 
   countOverdueQueuedJobs(nowIso = new Date().toISOString()): number {
     const nowMs = Date.parse(nowIso);
     if (!Number.isFinite(nowMs)) return 0;
     const cutoff = nowMs - 60_000;
-    return this.listRunnableJobs(nowIso).filter(job => {
-      const publishMs = Date.parse(job.publishAt);
-      return Number.isFinite(publishMs) && publishMs < cutoff;
-    }).length;
+    return this.queuedRows("j.publish_at, j.next_retry_at").filter(
+      row => this.dueAt(row) <= nowMs && Date.parse(String(row.publish_at)) < cutoff,
+    ).length;
+  }
+
+  /** The next time a post is due. A post that is overdue for long is stuck, not coming up. */
+  nextPublishAt(nowIso = new Date().toISOString()): string | undefined {
+    const earliest = Date.parse(nowIso) - 120_000;
+    const times = this.queuedRows("j.publish_at, j.next_retry_at")
+      .map(row => this.dueAt(row))
+      .filter(time => time >= earliest);
+    return times.length > 0 ? new Date(times.reduce((a, b) => Math.min(a, b))).toISOString() : undefined;
+  }
+
+  /** Posts that wait for an account that is switched off or removed. Nothing happens with them. */
+  countPausedJobs(statuses: Array<"queued" | "held"> = ["queued", "held"]): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS count FROM jobs j WHERE j.status IN (${statuses.map(() => "?").join(", ")}) AND NOT ${ACCOUNT_IS_ON}`)
+      .get(...statuses) as { count: number };
+    return Number(row.count);
   }
 
   // ---------------- Held posts ----------------
@@ -1676,13 +1785,20 @@ export class VesperaStore {
     const breakEndMs = newBreak ? nowMs : Date.parse(this.getSetting("last_break_ended_at") ?? "");
     if (!Number.isFinite(breakEndMs)) return { newBreak, jobs: [] };
 
-    const jobs = this.listJobs({ status: "queued" }).filter(job => {
-      // How its upload ends decides. On hold, a release would publish it again.
-      if (job.uploadingSince) return false;
-      const askedAfterBreak = Date.parse(job.confirmedAt ?? job.createdAt) >= breakEndMs;
-      return Date.parse(job.publishAt) <= breakEndMs && !askedAfterBreak;
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM jobs
+        WHERE status = 'queued' AND COALESCE(uploading_since, '') = ''
+        ORDER BY target_date ASC, publish_at ASC, created_at ASC
+      `)
+      .all() as Record<string, unknown>[];
+    // A post that is being uploaded is left out above. How its upload ends decides: on hold, a release
+    // would publish it again.
+    const missed = rows.filter(row => {
+      const askedAfterBreak = Date.parse(String(row.confirmed_at || row.created_at)) >= breakEndMs;
+      return Date.parse(String(row.publish_at)) <= breakEndMs && !askedAfterBreak;
     });
-    return { newBreak, jobs };
+    return { newBreak, jobs: missed.map(row => this.mapJob(row)) };
   }
 
   /**
@@ -2223,6 +2339,10 @@ export class VesperaStore {
 
   recordWebhookDelivery(delivery: Omit<WebhookDelivery, "id">): void {
     const id = randomUUID();
+    this.db.exec(`
+      DELETE FROM webhook_deliveries
+      WHERE id NOT IN (SELECT id FROM webhook_deliveries ORDER BY delivered_at DESC LIMIT 499)
+    `);
     this.db.prepare(`
       INSERT INTO webhook_deliveries (id, webhook_id, event, payload_json, response_status, response_body, delivered_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -2345,6 +2465,34 @@ export class VesperaStore {
       JSON.stringify(snap.rawJson ?? {}),
     );
     return snap;
+  }
+
+  /**
+   * The newest comparison with each platform's own list. A sync that could not read the list has none,
+   * so the one before it stays. Posts that are no longer marked as published are left out.
+   */
+  listAccountChecks(): AccountCheck[] {
+    const rows = this.db
+      .prepare(`
+        SELECT channel_id, platform, MAX(captured_at) AS captured_at, raw_json
+        FROM analytics_channel_snapshots
+        WHERE json_type(raw_json, '$.missingOnPlatform') = 'array'
+        GROUP BY channel_id, platform
+      `)
+      .all() as Record<string, unknown>[];
+    const isPublished = this.db.prepare("SELECT 1 FROM jobs WHERE id = ? AND status = 'published'");
+    return rows
+      .map(row => {
+        const raw = JSON.parse(String(row.raw_json)) as { missingOnPlatform: AccountCheck["missing"]; zeroViewsNote?: string };
+        return {
+          channelId: String(row.channel_id),
+          platform: String(row.platform),
+          checkedAt: String(row.captured_at),
+          missing: raw.missingOnPlatform.filter(post => isPublished.get(post.jobId)),
+          note: raw.zeroViewsNote,
+        };
+      })
+      .filter(check => check.missing.length > 0 || check.note);
   }
 
   listLatestChannelSnapshots(channelId?: string): ChannelAnalyticsSnapshot[] {
@@ -3000,15 +3148,19 @@ export class VesperaStore {
       sessionWatchdogHours: readPositiveInt("session_watchdog_hours", 12, 1, 168),
       sessionWatchdogLastAt: this.getSetting("session_watchdog_last_at"),
       sessionWatchdogLastSummary: this.getSetting("session_watchdog_last_summary"),
+      sessionWatchdogLastError: this.getSetting(MAINTENANCE_ERROR_KEYS.watchdog),
       analyticsAutoSyncEnabled: readBool("analytics_auto_sync_enabled", true),
       analyticsAutoSyncHours: readPositiveInt("analytics_auto_sync_hours", 24, 1, 168),
       analyticsAutoSyncLastAt: this.getSetting("analytics_auto_sync_last_at"),
+      analyticsAutoSyncLastError: this.getSetting(MAINTENANCE_ERROR_KEYS.analytics),
       rssAutoSyncEnabled: readBool("rss_auto_sync_enabled", true),
       rssAutoSyncMinutes: readPositiveInt("rss_auto_sync_minutes", 60, 5, 1440),
       rssAutoSyncLastAt: this.getSetting("rss_auto_sync_last_at"),
+      rssAutoSyncLastError: this.getSetting(MAINTENANCE_ERROR_KEYS.rss),
       commentsAutoSyncEnabled: readBool("comments_auto_sync_enabled", true),
       commentsAutoSyncMinutes: readPositiveInt("comments_auto_sync_minutes", 60, 10, 1440),
       commentsAutoSyncLastAt: this.getSetting("comments_auto_sync_last_at"),
+      commentsAutoSyncLastError: this.getSetting(MAINTENANCE_ERROR_KEYS.comments),
       holdAfterOfflineMinutes: readPositiveInt(
         "hold_after_offline_minutes",
         HOLD_AFTER_OFFLINE_MINUTES.default,
@@ -3068,6 +3220,16 @@ export class VesperaStore {
     return this.getAutomationSettings();
   }
 
+  /** What went wrong the last time a background job ran. A run that works clears it. */
+  setMaintenanceError(step: MaintenanceStep, message: string | undefined): void {
+    const key = MAINTENANCE_ERROR_KEYS[step];
+    if (!message) {
+      this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(key);
+      return;
+    }
+    this.setSetting(key, message.split("\n")[0].slice(0, 200));
+  }
+
   // ---------------- Channel Comments Inbox ----------------
 
   private mapCommentRow(r: Record<string, unknown>): ChannelComment {
@@ -3109,48 +3271,46 @@ export class VesperaStore {
     return row ? this.mapCommentRow(row) : undefined;
   }
 
-  listChannelComments(filters?: {
-    channelId?: string;
-    platform?: string;
-    unreadOnly?: boolean;
-    needsReplyOnly?: boolean;
-    handledOnly?: boolean;
-    dismissedOnly?: boolean;
-    includeDismissed?: boolean;
-    limit?: number;
-  }): ChannelComment[] {
+  private commentWhere(filters: CommentFilters): { where: string; params: string[] } {
     const clauses: string[] = [];
-    const params: Array<string | number> = [];
-    if (filters?.dismissedOnly) {
+    const params: string[] = [];
+    if (filters.dismissedOnly || filters.state === "dismissed") {
       clauses.push("is_dismissed = 1");
-    } else if (!filters?.includeDismissed) {
+    } else if (!filters.includeDismissed) {
       clauses.push("is_dismissed = 0");
     }
-    if (filters?.channelId && filters.channelId !== "all") {
+    if (filters.channelId && filters.channelId !== "all") {
       clauses.push("channel_id = ?");
       params.push(filters.channelId);
     }
-    if (filters?.platform && filters.platform !== "all") {
+    if (filters.platform && filters.platform !== "all") {
       clauses.push("platform = ?");
       params.push(filters.platform);
     }
-    if (filters?.unreadOnly) {
-      clauses.push("is_read = 0");
-    }
-    if (filters?.handledOnly) {
-      clauses.push("is_handled = 1");
-    }
-    if (filters?.needsReplyOnly) {
-      clauses.push("is_read = 0 AND replied_by_owner = 0 AND is_handled = 0");
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const limit = Math.min(250, Math.max(1, filters?.limit ?? 100));
+    if (filters.unreadOnly || filters.state === "unread") clauses.push("is_read = 0");
+    if (filters.handledOnly || filters.state === "handled") clauses.push("is_handled = 1");
+    if (filters.state === "replied") clauses.push("replied_by_owner = 1");
+    if (filters.needsReplyOnly || filters.state === "needs_reply") clauses.push(NEEDS_REPLY);
+    return { where: clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "", params };
+  }
+
+  listChannelComments(filters: CommentFilters = {}): ChannelComment[] {
+    const { where, params } = this.commentWhere(filters);
+    const limit = Math.min(250, Math.max(1, filters.limit ?? 100));
+    const offset = Math.max(0, Math.floor(filters.offset ?? 0));
     const rows = this.db
       .prepare(
-        `SELECT * FROM channel_comments ${where} ORDER BY is_read ASC, is_handled ASC, replied_by_owner ASC, first_seen_at DESC LIMIT ?`,
+        `SELECT * FROM channel_comments ${where} ORDER BY is_read ASC, is_handled ASC, replied_by_owner ASC, first_seen_at DESC, id ASC LIMIT ? OFFSET ?`,
       )
-      .all(...params, limit) as Record<string, unknown>[];
+      .all(...params, limit, offset) as Record<string, unknown>[];
     return rows.map(r => this.mapCommentRow(r));
+  }
+
+  /** How many comments match, without the limit of one page. */
+  countChannelComments(filters: CommentFilters = {}): number {
+    const { where, params } = this.commentWhere(filters);
+    const row = this.db.prepare(`SELECT COUNT(*) AS count FROM channel_comments ${where}`).get(...params) as { count: number };
+    return Number(row.count);
   }
 
   upsertChannelComment(input: {
@@ -3514,8 +3674,9 @@ export class VesperaStore {
     const selectCols = `
       COUNT(*) AS totalCount,
       SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unreadCount,
-      SUM(CASE WHEN is_read = 0 AND replied_by_owner = 0 AND is_handled = 0 THEN 1 ELSE 0 END) AS unreadNeedsReplyCount,
-      SUM(CASE WHEN is_read = 0 AND replied_by_owner = 0 AND is_handled = 0 THEN 1 ELSE 0 END) AS needsReplyCount,
+      SUM(CASE WHEN is_read = 0 AND ${NEEDS_REPLY} THEN 1 ELSE 0 END) AS unreadNeedsReplyCount,
+      SUM(CASE WHEN ${NEEDS_REPLY} THEN 1 ELSE 0 END) AS needsReplyCount,
+      SUM(CASE WHEN replied_by_owner = 1 THEN 1 ELSE 0 END) AS repliedCount,
       SUM(CASE WHEN is_handled = 1 THEN 1 ELSE 0 END) AS handledCount,
       MAX(last_synced_at) AS lastSyncedAt
     `;
@@ -3534,10 +3695,34 @@ export class VesperaStore {
       unreadCount: Number(row?.unreadCount ?? 0),
       unreadNeedsReplyCount: Number(row?.unreadNeedsReplyCount ?? 0),
       needsReplyCount: Number(row?.needsReplyCount ?? 0),
+      repliedCount: Number(row?.repliedCount ?? 0),
       handledCount: Number(row?.handledCount ?? 0),
       dismissedCount: Number(disRow?.dismissedCount ?? 0),
       lastSyncedAt: row?.lastSyncedAt ? String(row.lastSyncedAt) : this.getSetting("comments_auto_sync_last_at"),
+      byChannel: this.commentCountsByChannel(),
     };
+  }
+
+  /** Real counts for every channel. The web app only gets the newest comments of all channels together. */
+  private commentCountsByChannel(): Record<string, CommentChannelCounts> {
+    const rows = this.db
+      .prepare(`
+        SELECT channel_id,
+          SUM(CASE WHEN is_dismissed = 0 THEN 1 ELSE 0 END) AS totalCount,
+          SUM(CASE WHEN is_dismissed = 0 AND is_read = 0 THEN 1 ELSE 0 END) AS unreadCount,
+          SUM(CASE WHEN is_dismissed = 0 AND ${NEEDS_REPLY} THEN 1 ELSE 0 END) AS needsReplyCount,
+          SUM(CASE WHEN is_dismissed = 0 AND replied_by_owner = 1 THEN 1 ELSE 0 END) AS repliedCount,
+          SUM(CASE WHEN is_dismissed = 0 AND is_handled = 1 THEN 1 ELSE 0 END) AS handledCount,
+          SUM(CASE WHEN is_dismissed = 1 THEN 1 ELSE 0 END) AS dismissedCount
+        FROM channel_comments GROUP BY channel_id
+      `)
+      .all() as Array<Record<string, unknown>>;
+    return Object.fromEntries(
+      rows.map(({ channel_id, ...counts }) => [
+        String(channel_id),
+        Object.fromEntries(Object.entries(counts).map(([key, value]) => [key, Number(value)])) as unknown as CommentChannelCounts,
+      ]),
+    );
   }
 
   // ---------------- AI Reply Settings ----------------
@@ -3654,9 +3839,8 @@ export class VesperaStore {
     signedInConnections: number;
     jobsByStatus: Record<string, number>;
     totalJobs: number;
+    pausedJobs: number;
   } {
-    const channels = this.listChannels();
-    const jobs = this.listJobs();
     const counts: Record<string, number> = {
       draft: 0,
       queued: 0,
@@ -3669,16 +3853,21 @@ export class VesperaStore {
       failed: 0,
       cancelled: 0,
     };
-    for (const j of jobs) {
-      counts[j.status] = (counts[j.status] ?? 0) + 1;
-    }
-    const enabledConns = channels.flatMap(c => c.connections.filter(x => x.enabled));
+    const rows = this.db.prepare("SELECT status, COUNT(*) AS count FROM jobs GROUP BY status").all() as Array<{
+      status: string;
+      count: number;
+    }>;
+    for (const row of rows) counts[row.status] = Number(row.count);
+    const count = (sql: string) => Number((this.db.prepare(sql).get() as { count: number }).count);
     return {
-      channels: channels.length,
-      connections: enabledConns.length,
-      signedInConnections: enabledConns.filter(c => c.sessionStatus === "signed_in").length,
+      channels: count("SELECT COUNT(*) AS count FROM channels"),
+      connections: count("SELECT COUNT(*) AS count FROM channel_connections WHERE enabled <> 0"),
+      signedInConnections: count(
+        "SELECT COUNT(*) AS count FROM channel_connections WHERE enabled <> 0 AND session_status = 'signed_in'",
+      ),
       jobsByStatus: counts,
-      totalJobs: jobs.length,
+      totalJobs: rows.reduce((total, row) => total + Number(row.count), 0),
+      pausedJobs: this.countPausedJobs(),
     };
   }
 }

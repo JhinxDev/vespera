@@ -294,6 +294,7 @@ test("REST and MCP enforce confirm guards, safe upload-first replace, and rich s
             videoLanguage: "English",
             aiDisclosure: true,
             visibility: "public",
+            videoPath: join(dir, "new.mp4"),
             targetDate: "2026-12-20",
             publishAt: "2026-12-20T12:00:00",
           },

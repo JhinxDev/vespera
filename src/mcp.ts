@@ -9,8 +9,10 @@ import {
   syncChannelComments,
 } from "./comments/collector.js";
 import { changeHeldPosts, getHeldPosts, getHeldPostsHint } from "./held-posts.js";
+import { checkHasVideo, checkMediaPath, describePausedPosts, newSlot } from "./http/post-rules.js";
 import { getOAuthProviderStatus } from "./oauth.js";
 import type { VesperaStore } from "./db.js";
+import { isOut } from "./publish-once.js";
 import type {
   JobStatus,
   LearningCategory,
@@ -53,7 +55,8 @@ const TOOLS = [
   },
   {
     name: "vespera_schedule_post",
-    description: "Enqueue or schedule a cross-platform social post across one or more target platforms.",
+    description:
+      "Enqueue or schedule a cross-platform social post across one or more target platforms. Give publishAt, targetDate or both; the other one follows in the channel's time zone. YouTube, TikTok and Instagram need a videoPath.",
     inputSchema: {
       type: "object",
       properties: {
@@ -72,7 +75,22 @@ const TOOLS = [
         videoPath: { type: "string" },
         coverPath: { type: "string" },
       },
-      required: ["channelId", "platforms", "title", "targetDate", "publishAt"],
+      required: ["channelId", "platforms", "title"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "vespera_mark_not_published",
+    description:
+      "Move a post that Vespera lists as published or scheduled, but that never went out, back to draft, after you checked the platform. Nothing is published or deleted. The history keeps a note, and publishing it again needs publishAgain.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        jobId: { type: "string" },
+        expectedStatus: { type: "string", enum: ["published", "scheduled"] },
+        note: { type: "string" },
+      },
+      required: ["jobId", "expectedStatus"],
       additionalProperties: false,
     },
   },
@@ -410,12 +428,15 @@ export async function handleMcpRequest(
       checkArguments(name, args);
       let data: unknown;
       let hint: string | undefined;
+      let note: string | undefined;
       if (name === "vespera_status") {
+        const summary = store.statusSummary();
         data = {
-          summary: store.statusSummary(),
+          summary,
           platforms: store.listAllPlatforms().length,
           oauth: getOAuthProviderStatus(),
         };
+        note = describePausedPosts(summary.pausedJobs);
       } else if (name === "vespera_list_channels") {
         data = store.listChannels();
       } else if (name === "vespera_list_jobs") {
@@ -425,14 +446,27 @@ export async function handleMcpRequest(
           status: args.status ? (String(args.status) as JobStatus) : undefined,
         });
       } else if (name === "vespera_schedule_post") {
+        // Everything is checked before the first post is saved, so that a refusal saves none.
         const platforms = Array.isArray(args.platforms) ? args.platforms.map(String) : [];
+        if (!args.channelId || !args.title || platforms.length === 0) {
+          throw new Error("channelId, platforms and title are needed. Nothing was changed.");
+        }
+        if (args.targetDate === undefined && args.publishAt === undefined) {
+          throw new Error("Say when: publishAt, targetDate or both. Nothing was changed.");
+        }
+        const channel = store.getChannel(String(args.channelId));
+        if (!channel) throw new Error(`Unknown channel '${String(args.channelId)}'. Nothing was changed.`);
+        checkMediaPath("videoPath", args.videoPath, "video");
+        checkMediaPath("coverPath", args.coverPath, "image");
+        checkHasVideo(platforms, "queued", args.videoPath);
+        const { targetDate, publishAt } = newSlot(args, channel);
         const created = platforms.map(platform =>
           store.enqueueJob({
-            channelId: String(args.channelId),
+            channelId: channel.id,
             platform,
             title: String(args.title),
-            targetDate: String(args.targetDate),
-            publishAt: String(args.publishAt),
+            targetDate,
+            publishAt,
             videoPath: args.videoPath ? String(args.videoPath) : undefined,
             coverPath: args.coverPath ? String(args.coverPath) : undefined,
             payload: {
@@ -451,6 +485,14 @@ export async function handleMcpRequest(
           }).job,
         );
         data = { created };
+      } else if (name === "vespera_mark_not_published") {
+        const job = store.getJob(String(args.jobId));
+        if (!job) throw new Error(`Unknown job '${String(args.jobId)}'. Nothing was changed.`);
+        if (!isOut(job) || job.status !== args.expectedStatus) {
+          const ask = isOut(job) ? " Pass that as expectedStatus." : "";
+          throw new Error(`This post is '${job.status}' now.${ask} Nothing was changed.`);
+        }
+        data = store.updateJob(job.id, { status: "draft", note: args.note ? String(args.note).slice(0, 500) : undefined });
       } else if (name === "vespera_get_analytics") {
         const channelId = args.channelId ? String(args.channelId) : undefined;
         const platform = args.platform ? String(args.platform) : undefined;
@@ -481,7 +523,10 @@ export async function handleMcpRequest(
         });
         hint = getHeldPostsHint(store);
       } else if (name === "vespera_list_held_posts") {
-        data = getHeldPosts(store);
+        const report = getHeldPosts(store);
+        const pausedCount = store.countPausedJobs(["held"]);
+        data = { ...report, pausedCount };
+        note = describePausedPosts(pausedCount, "these posts");
       } else if (name === "vespera_release_held_posts") {
         if (args.confirm !== true) {
           throw new Error("Pass confirm: true to release posts. They are published in public when Auto-Post is on.");
@@ -611,6 +656,8 @@ export async function handleMcpRequest(
         });
       } else if (name === "vespera_replace_youtube_video") {
         if (!worker) throw new Error("PublishWorker unavailable in this MCP host.");
+        checkMediaPath("videoPath", args.videoPath, "video");
+        checkMediaPath("coverPath", args.coverPath, "image");
         const vis =
           args.visibility === "unlisted" || args.visibility === "private" || args.visibility === "public"
             ? args.visibility
@@ -631,6 +678,7 @@ export async function handleMcpRequest(
 
       const content = [{ type: "text", text: JSON.stringify(data, null, 2) }];
       if (hint) content.push({ type: "text", text: `${hint} See vespera_list_held_posts.` });
+      if (note) content.push({ type: "text", text: note });
       return reply({ content });
     } catch (error) {
       return reply({

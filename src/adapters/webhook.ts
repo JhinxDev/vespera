@@ -58,7 +58,8 @@ export class WebhookAdapter implements PublishAdapter {
       headers["X-Vespera-Signature"] = signWebhookPayload(secret, body);
     }
 
-    const res = await fetch(url, { method: "POST", headers, body });
+    // The receiver may upload the video itself before it answers. A timeout here counts as "may be public".
+    const res = await fetch(url, { method: "POST", headers, body, signal: AbortSignal.timeout(5 * 60_000) });
     const text = (await res.text().catch(() => "")).slice(0, 300);
     if (!res.ok) {
       const message = `Webhook endpoint returned HTTP ${res.status}: ${text || res.statusText}`;

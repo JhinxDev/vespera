@@ -275,6 +275,15 @@ export async function syncChannelBenchmark(store: VesperaStore, id: string): Pro
     }
   }
 
+  // A blocked or changed page must not look like a fresh reading.
+  const nothingRead = about.subscribers === undefined
+    && about.totalViews === undefined
+    && about.totalVideos === undefined
+    && parsedVideos.videos.length === 0;
+  if (nothingRead) {
+    throw new Error(`YouTube returned no channel data for ${existing.handle}. The older numbers and date are kept.`);
+  }
+
   return store.upsertChannelBenchmark({
     id: existing.id,
     channelId: existing.channelId,
