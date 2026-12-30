@@ -9,13 +9,15 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, normalizeUrlInput, statusColorClasses } from "../api";
+import { useToasts } from "../useToasts";
 import type { BootstrapPayload, ChannelConnection, LiveBrowserSession, PlatformDefinition } from "../types";
+import { heldBackText } from "./channels/accounts";
 import { LiveBrowserModal, type LiveVerifyResult } from "./LiveBrowserModal";
 import { NewChannelModal } from "./NewChannelModal";
 import { PlatformIcon } from "./PlatformIcon";
-import { ToastStack, type ToastItem, type ToastTone } from "./ToastStack";
+import { ToastStack } from "./ToastStack";
 import { VesperaLogo } from "./VesperaLogo";
 
 interface Props {
@@ -56,41 +58,20 @@ export function ConnectAppView({
   const [selectedChannelId, setSelectedChannelId] = useState(() => readWorkspaceParam(data.channels));
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [customUrl, setCustomUrl] = useState("");
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const { toasts, pushToast, dismissToast } = useToasts();
   const [newChannelOpen, setNewChannelOpen] = useState(false);
   const [editingConnId, setEditingConnId] = useState<string | null>(null);
   const [handleDraft, setHandleDraft] = useState("");
   const [liveSession, setLiveSession] = useState<LiveBrowserSession | null>(null);
 
   const pollTimersRef = useRef<number[]>([]);
-  const toastTimersRef = useRef<Map<string, number>>(new Map());
 
-  const dismissToast = useCallback((id: string) => {
-    const timer = toastTimersRef.current.get(id);
-    if (timer) {
-      window.clearTimeout(timer);
-      toastTimersRef.current.delete(id);
-    }
-    setToasts(prev => prev.filter(t => t.id !== id));
-  }, []);
-
-  const pushToast = useCallback((tone: ToastTone, text: string) => {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setToasts(prev => [...prev.slice(-3), { id, tone, text }]);
-    const duration = tone === "error" || tone === "warning" ? 10_000 : 6_000;
-    const timer = window.setTimeout(() => {
-      toastTimersRef.current.delete(id);
-      setToasts(prev => prev.filter(t => t.id !== id));
-    }, duration);
-    toastTimersRef.current.set(id, timer);
-  }, []);
-
-  useEffect(() => {
-    return () => {
+  useEffect(
+    () => () => {
       for (const id of pollTimersRef.current) window.clearTimeout(id);
-      for (const id of toastTimersRef.current.values()) window.clearTimeout(id);
-    };
-  }, []);
+    },
+    [],
+  );
 
   function selectChannel(id: string) {
     setSelectedChannelId(id);
@@ -189,7 +170,7 @@ export function ConnectAppView({
     try {
       const res = await api.post<{
         ok: boolean;
-        results: Array<{ platform: string; status: string; observedHandle?: string; note?: string }>;
+        results: Array<{ platform: string; status: string; observedHandle?: string; note?: string; switchedOff?: boolean }>;
       }>(`/api/channels/${selectedChannel.id}/check`, { platform });
       await onRefresh();
       const list = res.results ?? [];
@@ -200,7 +181,7 @@ export function ConnectAppView({
         pushToast(
           ok ? "success" : "warning",
           ok
-            ? `${label} (${selectedChannel.name}) verified: SIGNED IN${item.observedHandle ? ` as ${item.observedHandle}` : ""}.`
+            ? `${label} (${selectedChannel.name}) verified: SIGNED IN${item.observedHandle ? ` as ${item.observedHandle}` : ""}${item.switchedOff ? ", but switched off" : ""}.`
             : `${label} (${selectedChannel.name}) verified: ${item.status.replace(/_/g, " ").toUpperCase()}${item.note ? ` (${item.note})` : ""}.`,
         );
       } else {
@@ -235,10 +216,13 @@ export function ConnectAppView({
 
   async function handleToggleEnabled(conn: ChannelConnection) {
     try {
-      await api.patch(`/api/channels/${conn.channelId}/connections/${encodeURIComponent(conn.id)}`, {
-        enabled: !conn.enabled,
-      });
+      const { putOnHold = 0 } = await api.patch<{ putOnHold?: number }>(
+        `/api/channels/${conn.channelId}/connections/${encodeURIComponent(conn.id)}`,
+        { enabled: !conn.enabled },
+      );
       await onRefresh();
+      const name = platformById.get(conn.platform)?.name ?? conn.platform;
+      pushToast(putOnHold > 0 ? "warning" : "success", `${name} is ${conn.enabled ? "off" : "on"}.${heldBackText(putOnHold)}`);
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     }
@@ -277,40 +261,30 @@ export function ConnectAppView({
         <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <VesperaLogo size={32} />
-            <span className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent-primary)]">
+            <span className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-xs font-semibold text-[var(--accent-text)]">
               Connect
             </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <span
-              className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-400"
-              title={lastSyncedAt ? `Last synced ${lastSyncedAt}` : undefined}
+              className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-[var(--text-success)]"
+              title={lastSyncedAt ? `Last updated ${lastSyncedAt}` : undefined}
             >
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
               Online · {data.summary.signedInConnections}/{data.summary.connections} Ready
             </span>
-            <button
-              type="button"
-              disabled={refreshing}
-              onClick={() => void onRefresh()}
-              aria-label="Refresh workspace"
-              className={`vsp-transition inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium disabled:opacity-70 ${
-                justSynced
-                  ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-400"
-                  : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              }`}
-            >
+            <button type="button" disabled={refreshing} onClick={() => void onRefresh()} className="vsp-button">
               {justSynced && !refreshing ? (
-                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                <Check className="h-3.5 w-3.5 text-[var(--text-success)]" aria-hidden="true" />
               ) : (
-                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin text-[var(--accent-primary)]" : ""}`} />
+                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin text-[var(--accent-text)]" : ""}`} aria-hidden="true" />
               )}
               <span>{refreshing ? "Refreshing..." : justSynced ? "Synced" : "Refresh"}</span>
             </button>
             <a
               href={selectedChannel ? `/?workspace=${encodeURIComponent(selectedChannel.id)}` : "/"}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
+              className="vsp-button-primary hover:bg-[var(--accent-hover)]"
             >
               Open Full Dashboard
               <ExternalLink className="h-3.5 w-3.5" />
@@ -321,11 +295,11 @@ export function ConnectAppView({
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
-      <div className="mx-auto mt-4 max-w-4xl space-y-4 px-4 sm:px-6">
+      <main className="mx-auto mt-4 max-w-4xl space-y-4 px-4 sm:px-6">
         {data.liveBrowser?.session?.active && !liveSession && (
           <div className="vsp-card flex flex-wrap items-center justify-between gap-3 border border-emerald-500/35 bg-emerald-500/8 px-4 py-3 text-xs">
             <div className="flex items-center gap-2.5">
-              <Monitor className="h-4 w-4 text-emerald-400" />
+              <Monitor className="h-4 w-4 text-[var(--text-success)]" aria-hidden="true" />
               <span>
                 <strong>Active Live Browser:</strong>{" "}
                 {data.liveBrowser.session.channelId}
@@ -335,7 +309,7 @@ export function ConnectAppView({
             <button
               type="button"
               onClick={() => setLiveSession(data.liveBrowser?.session ?? null)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+              className="vsp-button-primary bg-emerald-700 hover:bg-emerald-600"
             >
               <Monitor className="h-3.5 w-3.5" />
               Resume Live Browser
@@ -352,7 +326,8 @@ export function ConnectAppView({
                   key={ch.id}
                   type="button"
                   onClick={() => selectChannel(ch.id)}
-                  className={`vsp-transition rounded-xl px-3.5 py-2 text-xs font-semibold ${
+                  aria-pressed={active}
+                  className={`vsp-transition vsp-tap min-h-9 rounded-xl px-3.5 py-2 text-xs font-semibold ${
                     active
                       ? "bg-[var(--accent-primary)] text-white shadow-sm"
                       : "bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -365,7 +340,7 @@ export function ConnectAppView({
             <button
               type="button"
               onClick={() => setNewChannelOpen(true)}
-              className="vsp-transition inline-flex items-center gap-1.5 rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-xs font-semibold text-[var(--accent-primary)] hover:bg-[var(--bg-hover)]"
+              className="vsp-transition vsp-tap inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-xs font-semibold text-[var(--accent-text)] hover:bg-[var(--bg-hover)]"
             >
               <FolderPlus className="h-3.5 w-3.5" />
               New Channel
@@ -376,7 +351,7 @@ export function ConnectAppView({
             type="button"
             disabled={!selectedChannel || busyKey !== null}
             onClick={() => void verifyPlatform()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            className="vsp-button"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${busyKey?.startsWith("verify:") ? "animate-spin" : ""}`} />
             {busyKey === `verify:${selectedChannel?.id}:all` ? "Checking All..." : "Check All Sessions"}
@@ -403,25 +378,26 @@ export function ConnectAppView({
                       {isEditing ? (
                         <div className="mt-1 flex items-center gap-1">
                           <input
+                            aria-label={`${def?.name ?? platformId} handle`}
                             value={handleDraft}
                             onChange={e => setHandleDraft(e.target.value)}
-                            className="vsp-input w-full rounded-lg px-2 py-0.5 text-xs tabular-nums"
+                            className="vsp-input vsp-field tabular-nums"
                           />
                           <button
                             type="button"
                             onClick={() => void handleSaveHandle(conn)}
                             aria-label="Save handle"
-                            className="rounded-md bg-[var(--accent-primary)] p-1 text-white"
+                            className="vsp-icon-button bg-[var(--accent-primary)] text-white hover:bg-[var(--accent-hover)] hover:text-white"
                           >
-                            <Check className="h-3 w-3" />
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
                           <button
                             type="button"
                             onClick={() => setEditingConnId(null)}
                             aria-label="Cancel handle edit"
-                            className="rounded-md bg-[var(--bg-elevated)] p-1 text-[var(--text-muted)]"
+                            className="vsp-icon-button bg-[var(--bg-elevated)]"
                           >
-                            <X className="h-3 w-3" />
+                            <X className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
                         </div>
                       ) : (
@@ -437,9 +413,9 @@ export function ConnectAppView({
                                 setHandleDraft(conn.handle);
                               }}
                               aria-label={`Edit ${def?.name ?? platformId} handle`}
-                              className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                              className="vsp-icon-button -my-1 min-h-7 min-w-7 text-[var(--text-muted)]"
                             >
-                              <Pencil className="h-3 w-3" />
+                              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                             </button>
                           )}
                         </div>
@@ -458,7 +434,7 @@ export function ConnectAppView({
                     || conn.adapter === "threads_api"
                     || conn.adapter === "youtube_api"
                     || conn.authMethod === "oauth") && (
-                    <span className="inline-flex w-fit items-center rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-semibold text-emerald-300">
+                    <span className="inline-flex w-fit items-center rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-semibold text-[var(--text-success)]">
                       Official API
                     </span>
                   )}
@@ -470,7 +446,7 @@ export function ConnectAppView({
                 )}
 
                 {conn?.sessionStatus === "challenge" && conn.authMethod !== "oauth" && (
-                  <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-200">
+                  <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs text-[var(--text-warning)]">
                     Watchdog paused for this session until recovered.
                   </p>
                 )}
@@ -480,16 +456,16 @@ export function ConnectAppView({
                     type="button"
                     disabled={busyKey === connectKey}
                     onClick={() => void launchConnect(platformId, undefined, !conn)}
-                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--accent-primary)] px-3 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                    className="vsp-button-primary flex-1"
                   >
-                    <Link2 className="h-3.5 w-3.5" />
+                    <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
                     {busyKey === connectKey ? "Launching..." : conn ? "Connect" : "Add & Connect"}
                   </button>
                   <button
                     type="button"
                     disabled={busyKey === verifyKey || !conn}
                     onClick={() => void verifyPlatform(platformId)}
-                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                    className="vsp-button"
                   >
                     {busyKey === verifyKey ? (
                       <>
@@ -506,13 +482,11 @@ export function ConnectAppView({
                       onClick={() => void handleToggleEnabled(conn)}
                       aria-label={conn.enabled ? `Pause ${def?.name ?? platformId}` : `Enable ${def?.name ?? platformId}`}
                       title={conn.enabled ? "Pause platform" : "Enable platform"}
-                      className={`rounded-xl border px-2 py-2 text-xs ${
-                        conn.enabled
-                          ? "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-emerald-400 hover:bg-[var(--bg-hover)]"
-                          : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+                      className={`vsp-icon-button min-h-9 min-w-9 border border-[var(--border-subtle)] ${
+                        conn.enabled ? "bg-[var(--bg-elevated)] text-[var(--text-success)]" : "bg-[var(--bg-surface)] text-[var(--text-muted)]"
                       }`}
                     >
-                      <Power className="h-3.5 w-3.5" />
+                      <Power className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                   )}
                 </div>
@@ -525,10 +499,11 @@ export function ConnectAppView({
         <div className="vsp-card p-4 flex flex-wrap items-center gap-2.5">
           <input
             type="text"
+            aria-label="Address to open in this channel's browser"
             value={customUrl}
             onChange={e => setCustomUrl(e.target.value)}
             placeholder="https://... launch any URL inside this isolated channel browser profile"
-            className="vsp-input min-w-[220px] flex-1 rounded-xl px-3.5 py-2 text-xs"
+            className="vsp-input vsp-field min-w-[220px] flex-1"
           />
           <button
             type="button"
@@ -537,13 +512,13 @@ export function ConnectAppView({
               const url = normalizeUrlInput(customUrl);
               if (url) void launchConnect(undefined, url);
             }}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs font-semibold hover:bg-[var(--bg-hover)] disabled:opacity-40"
+            className="vsp-button"
           >
-            <ExternalLink className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <ExternalLink className="h-3.5 w-3.5 text-[var(--accent-text)]" aria-hidden="true" />
             Launch Custom Tab
           </button>
         </div>
-      </div>
+      </main>
 
       <NewChannelModal
         open={newChannelOpen}
@@ -560,6 +535,7 @@ export function ConnectAppView({
         session={liveSession}
         onClosed={handleLiveBrowserClosed}
         onError={msg => pushToast("error", msg)}
+        onHide={() => setLiveSession(null)}
       />
     </div>
   );

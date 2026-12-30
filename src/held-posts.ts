@@ -6,13 +6,14 @@ import type { OfflineBreak, PublishJob } from "./types.js";
  *
  * Such a post may be public already, cancelled or moved. That is the normal case after a backup was
  * restored, because the older database still lists it as waiting. So after a long break these posts
- * wait until someone releases or cancels them.
+ * wait until someone releases or cancels them. The same goes for posts that were due while their account
+ * was switched off, once it is switched on again.
  */
 
 export const HOLD_AFTER_OFFLINE_MINUTES = { default: 30, min: 5, max: 10_080 } as const;
 
 export const HELD_POST_MESSAGE =
-  "This post is on hold, because it was overdue when Vespera came back. Check that it is not public yet, then release it.";
+  "This post is on hold, because it was overdue when Vespera or its account came back. Check that it is not public yet, then release it.";
 
 export const NO_HOLD_BY_HAND_MESSAGE = "Vespera puts posts on hold by itself. Use 'draft' to keep a post back.";
 
@@ -106,8 +107,8 @@ export function countPosts(count: number): string {
 
 export function describeHeldPosts(count: number): string {
   return count === 1
-    ? "1 post is on hold. It was overdue when Vespera came back, so it did not go out by itself."
-    : `${count} posts are on hold. They were overdue when Vespera came back, so they did not go out by themselves.`;
+    ? "1 post is on hold. It was overdue when Vespera or its account came back, so it did not go out by itself."
+    : `${count} posts are on hold. They were overdue when Vespera or their account came back, so they did not go out by themselves.`;
 }
 
 function describeNewlyHeld(count: number): string {

@@ -45,7 +45,26 @@ const PROBLEMS: Record<string, string> = {
   x: "Something went wrong. Try again.",
 };
 
-type Breakdown = "at the start" | "before the click" | "in the click" | "after the click" | "a problem on the page";
+/**
+ * What each platform shows once it has really taken a post. TikTok shows it in its list of posts, and
+ * YouTube in a dialog that this stand-in always has.
+ */
+const SIGNS: Record<string, { text?: string; url?: string }> = {
+  x: { text: "Your post was sent." },
+  instagram: { text: "Your reel has been shared." },
+  facebook: { text: "Your post has been published." },
+  reddit: { url: "https://www.reddit.com/r/demo/comments/abc123/demo/" },
+  threads: { text: "Posted" },
+};
+
+type Breakdown =
+  | "at the start"
+  | "before the click"
+  | "in the click"
+  | "after the click"
+  | "a problem on the page"
+  | "hangs before the click"
+  | "hangs after the click";
 
 /**
  * Stands in for the browser. Its page has everything an upload looks for, and it stops answering where
@@ -53,23 +72,50 @@ type Breakdown = "at the start" | "before the click" | "in the click" | "after t
  */
 function standInBrowser(t: TestContext) {
   const browser = {
+    platform: "tiktok",
     clicks: 0,
     breakdown: undefined as Breakdown | undefined,
     /** What the page says after the click, for "a problem on the page". */
     problem: "",
     /** How often the button that publishes still says that it is disabled. */
     disabledFor: 0,
+    /** Lets a page that hangs before the click go on. */
+    unstick: () => {},
   };
   let isStuck = false;
   let hasProblem = false;
+  let isSent = false;
+  let isHanging = false;
+  let typed = "";
+  let onResponse: ((response: unknown) => void) | undefined;
   const timeout = (method: string) => new Error(`${method}: Timeout 30000ms exceeded.`);
 
-  async function answer(method: string, element: string): Promise<unknown> {
+  /** TikTok loads its list of posts again, with the new one in it. */
+  function listThePost(): void {
+    onResponse?.({
+      url: () => "https://www.tiktok.com/tiktok/creator/manage/item_list/v1/",
+      json: async () => ({
+        item_list: [{ item_id: "7300000000000000001", desc: typed, create_time: String(Math.floor(Date.now() / 1000)) }],
+      }),
+    });
+  }
+
+  async function answer(method: string, element: string, args: unknown[]): Promise<unknown> {
     if (isStuck) throw timeout(method);
+    if (isHanging && method === "waitForTimeout") return new Promise(() => {});
+    if (method === "hover" && LAST_BUTTON.test(element) && browser.breakdown === "hangs before the click") {
+      return new Promise<void>(resolve => (browser.unstick = resolve));
+    }
     if (method === "isVisible") return !NOT_THERE.test(element);
     if (method === "isDisabled") return LAST_BUTTON.test(element) && browser.disabledFor-- > 0;
     if (method === "count") return 1;
-    if (method === "innerText") return hasProblem ? browser.problem : "Everything is ready for the next post of @studio.";
+    if (method === "innerText") {
+      if (hasProblem) return browser.problem;
+      const sign = isSent ? SIGNS[browser.platform]?.text : undefined;
+      return `Everything is ready for the next post of @studio.${sign ? `\n${sign}` : ""}`;
+    }
+    if (method === "insertText") typed = String(args[0]);
+    if (method === "on" && args[0] === "response") onResponse = args[1] as typeof onResponse;
     if (method === "getAttribute" || method === "evaluate") return null;
     if (method === "waitFor" && NOT_THERE.test(element)) return new Promise(() => {});
     if (!LAST_BUTTON.test(element) || (method !== "click" && method !== "hover")) return undefined;
@@ -77,8 +123,11 @@ function standInBrowser(t: TestContext) {
     if (method === "click") {
       browser.clicks += 1;
       hasProblem = browser.breakdown === "a problem on the page";
-      isStuck = browser.breakdown !== undefined && !hasProblem;
+      isStuck = browser.breakdown !== undefined && !hasProblem && browser.breakdown !== "hangs after the click";
       if (browser.breakdown === "in the click") throw timeout(method);
+      isSent = browser.breakdown === undefined;
+      isHanging = browser.breakdown === "hangs after the click";
+      if (isSent && browser.platform === "tiktok") listThePost();
     }
   }
 
@@ -88,11 +137,13 @@ function standInBrowser(t: TestContext) {
         const method = String(key);
         if (method === "then") return undefined;
         if (method === "keyboard") return find("keyboard");
-        if (method === "url") return () => `https://studio.youtube.com/channel/${YOUTUBE_ID}`;
+        if (method === "url") {
+          return () => (isSent && SIGNS[browser.platform]?.url) || `https://studio.youtube.com/channel/${YOUTUBE_ID}`;
+        }
         if (["first", "last", "nth", "filter", "or"].includes(method)) return () => find(element);
         if (method === "locator" || method === "getByText") return (what: unknown) => find(String(what));
         if (method === "getByRole") return (role: string, { name }: { name: RegExp }) => find(`${role} ${name}`);
-        return () => answer(method, element);
+        return (...args: unknown[]) => answer(method, element, args);
       },
     });
 
@@ -100,6 +151,8 @@ function standInBrowser(t: TestContext) {
     if (browser.breakdown === "at the start") throw timeout("launchPersistentContext");
     isStuck = false;
     hasProblem = false;
+    isSent = false;
+    isHanging = false;
     return { pages: () => [find("page")], addInitScript: async () => {}, close: async () => {} };
   });
   return browser;
@@ -140,6 +193,7 @@ for (const platform of BROWSER_PLATFORMS) {
     const dir = tempDir(t);
     const vespera = boot(t, dir);
     const browser = standInBrowser(t);
+    browser.platform = platform;
     const upload = async (breakdown?: Breakdown) => {
       browser.breakdown = breakdown;
       browser.clicks = 0;
@@ -172,6 +226,43 @@ for (const platform of BROWSER_PLATFORMS) {
   });
 }
 
+test("an upload that hangs ends at the time limit, and never presses the button after it", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: START });
+  const dir = tempDir(t);
+  const vespera = boot(t, dir);
+  const browser = standInBrowser(t);
+  const settle = async () => {
+    for (let turn = 0; turn < 50; turn++) await new Promise(resolve => setImmediate(resolve));
+  };
+  const hang = async (breakdown: Breakdown) => {
+    browser.breakdown = breakdown;
+    browser.clicks = 0;
+    const post = addBrowserPost(vespera, dir, "tiktok", breakdown, at(-1));
+    let hasEnded = false;
+    void vespera.worker.runSingleJob(post, { headless: true }).then(() => (hasEnded = true));
+    await settle();
+    assert.equal(hasEnded, false);
+    // The time limit, then the moment the hung work gets to end.
+    for (const minutes of [30, 1]) {
+      t.mock.timers.tick(minutes * 60_000);
+      await settle();
+    }
+    assert.ok(hasEnded);
+    return vespera.store.getJob(post.id)!;
+  };
+
+  const sent = await hang("hangs after the click");
+  assert.deepEqual([browser.clicks, sent.status, sent.nextRetryAt], [1, "needs_human_action", undefined], sent.lastError);
+  assert.ok(sent.lastError?.startsWith(`${MAYBE_PUBLIC}\n`), sent.lastError);
+
+  const unsent = await hang("hangs before the click");
+  assert.deepEqual([browser.clicks, unsent.status], [0, "queued"], unsent.lastError);
+  assert.match(unsent.lastError ?? "", /Nothing was published/);
+  browser.unstick();
+  await settle();
+  assert.equal(browser.clicks, 0);
+});
+
 test("in an hour of automatic retries, the button that publishes is pressed once", async t => {
   useClock(t);
   const dir = tempDir(t);
@@ -200,6 +291,7 @@ test("a button that is still disabled is pressed once it works, and never before
   const dir = tempDir(t);
   const vespera = boot(t, dir);
   const browser = standInBrowser(t);
+  browser.platform = "instagram";
   const upload = async (title: string, disabledFor: number) => {
     browser.disabledFor = disabledFor;
     browser.clicks = 0;

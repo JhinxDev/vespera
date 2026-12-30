@@ -275,6 +275,15 @@ export async function syncChannelBenchmark(store: VesperaStore, id: string): Pro
     }
   }
 
+  // A blocked or changed page must not look like a fresh reading.
+  const nothingRead = about.subscribers === undefined
+    && about.totalViews === undefined
+    && about.totalVideos === undefined
+    && parsedVideos.videos.length === 0;
+  if (nothingRead) {
+    throw new Error(`YouTube returned no channel data for ${existing.handle}. The older numbers and date are kept.`);
+  }
+
   return store.upsertChannelBenchmark({
     id: existing.id,
     channelId: existing.channelId,
@@ -289,4 +298,22 @@ export async function syncChannelBenchmark(store: VesperaStore, id: string): Pro
     topVideos: parsedVideos.videos.length > 0 ? parsedVideos.videos : existing.topVideos,
     lastSyncedAt: new Date().toISOString(),
   });
+}
+
+/** Reads all of them, or those of one channel. One that cannot be read keeps its last numbers and is named in `errors`. */
+export async function syncChannelBenchmarks(
+  store: VesperaStore,
+  channelId?: string,
+): Promise<{ benchmarks: ChannelBenchmark[]; errors: Array<{ id: string; handle: string; message: string }> }> {
+  const benchmarks: ChannelBenchmark[] = [];
+  const errors: Array<{ id: string; handle: string; message: string }> = [];
+  for (const item of store.listChannelBenchmarks(channelId)) {
+    try {
+      benchmarks.push(await syncChannelBenchmark(store, item.id));
+    } catch (err) {
+      benchmarks.push(item);
+      errors.push({ id: item.id, handle: item.handle, message: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return { benchmarks, errors };
 }

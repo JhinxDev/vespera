@@ -1,8 +1,12 @@
-import { FolderPlus, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { api } from "../api";
+import { usePauseAfterChange } from "../doubleClick";
 import type { PlatformDefinition } from "../types";
+import { closeQuestion, ConfirmQuestion } from "./ConfirmQuestion";
+import { Dialog } from "./Dialog";
+import { Field } from "./Field";
 import { PlatformIcon } from "./PlatformIcon";
+import { browserZone, ZoneSelect } from "./ZoneSelect";
 
 interface Props {
   open: boolean;
@@ -29,32 +33,29 @@ function defaultHandleForPlatform(platformId: string, baseSlug: string, customHa
   return cleanCustom.startsWith("@") ? cleanCustom : `@${bare}`;
 }
 
-export function NewChannelModal({ open, platforms, onClose, onCreated }: Props) {
+export function NewChannelModal(props: Props) {
+  return props.open ? <NewChannelForm {...props} /> : null;
+}
+
+function NewChannelForm({ platforms, onClose, onCreated }: Props) {
   const [name, setName] = useState("");
   const [defaultHandle, setDefaultHandle] = useState("");
   const [groupId, setGroupId] = useState("flagship");
-  const [timezone, setTimezone] = useState("America/Toronto");
+  const [timezone, setTimezone] = useState(browserZone);
   const [defaultTime, setDefaultTime] = useState("12:00");
   const [cadenceMode, setCadenceMode] = useState<"scheduled" | "ad_hoc">("scheduled");
   const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>(["youtube", "tiktok", "instagram"]);
   const [saving, setSaving] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  /** The channel that exists already when adding one of its accounts failed. The next try goes on with it. */
+  const [createdId, setCreatedId] = useState<string | null>(null);
+  const [discardAskedAt, setDiscardAskedAt] = useState<number | null>(null);
+  usePauseAfterChange(discardAskedAt === null ? "" : String(discardAskedAt));
 
   const starterDefs = useMemo(() => {
     const byId = new Map(platforms.map(p => [p.id, p]));
     return STARTER_PLATFORM_IDS.map(id => ({ id, def: byId.get(id) }));
   }, [platforms]);
-
-  if (!open) return null;
 
   const slugPreview = toSlug(name) || "new-channel";
 
@@ -62,8 +63,15 @@ export function NewChannelModal({ open, platforms, onClose, onCreated }: Props) 
     setSelectedPlatforms(prev => (prev.includes(id) ? prev.filter(p => p !== id) : [...prev, id]));
   }
 
-  async function handleSubmit(e: React.FormEvent) {
+  function requestClose() {
+    if (saving) return;
+    if (name.trim() || defaultHandle.trim()) setDiscardAskedAt(performance.now());
+    else onClose();
+  }
+
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (saving) return;
     const trimmedName = name.trim();
     const id = toSlug(trimmedName);
     if (!trimmedName || !id) {
@@ -74,14 +82,16 @@ export function NewChannelModal({ open, platforms, onClose, onCreated }: Props) 
     setSaving(true);
     setErrMsg(null);
     try {
-      await api.post("/api/channels", {
-        id,
+      const channel = {
         name: trimmedName,
         groupId: groupId.trim() || "flagship",
-        timezone: timezone.trim() || "America/Toronto",
+        timezone,
         defaultPostTime: defaultTime || "12:00",
         cadenceMode,
-      });
+      };
+      if (createdId === id) await api.patch(`/api/channels/${id}`, channel);
+      else await api.post("/api/channels", { id, ...channel });
+      setCreatedId(id);
 
       for (const pid of selectedPlatforms) {
         await api.post(`/api/channels/${id}/connections`, {
@@ -92,10 +102,6 @@ export function NewChannelModal({ open, platforms, onClose, onCreated }: Props) 
         });
       }
 
-      setName("");
-      setDefaultHandle("");
-      setCadenceMode("scheduled");
-      setSelectedPlatforms(["youtube", "tiktok", "instagram"]);
       await onCreated(id);
       onClose();
     } catch (err) {
@@ -105,102 +111,86 @@ export function NewChannelModal({ open, platforms, onClose, onCreated }: Props) 
     }
   }
 
+  const input = "vsp-input vsp-field";
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4" onClick={onClose}>
-      <form
-        onSubmit={handleSubmit}
-        onClick={e => e.stopPropagation()}
-        className="vsp-card max-h-[90vh] w-full max-w-lg space-y-4 overflow-y-auto p-5 shadow-2xl"
-      >
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
-          <div className="flex items-center gap-2">
-            <FolderPlus className="h-4 w-4 text-[var(--accent-primary)]" />
-            <h3 className="text-sm font-semibold text-[var(--text-primary)]">Create New Channel Workspace</h3>
-          </div>
-          <button type="button" onClick={onClose} aria-label="Close new channel modal" className="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        {errMsg && (
-          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-            {errMsg}
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-secondary)]">Channel / Brand Name</label>
-            <input
-              required
-              autoFocus
-              value={name}
-              onChange={e => setName(e.target.value)}
-              placeholder="Acme Studio"
-              className="vsp-input w-full rounded-xl px-3 py-2 text-xs"
-            />
-            <div className="mt-1 font-mono-num text-[10px] text-[var(--text-muted)]">
-              Workspace ID &amp; Edge profile: {slugPreview}
-            </div>
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-secondary)]">Default Social Handle</label>
-            <input
-              value={defaultHandle}
-              onChange={e => setDefaultHandle(e.target.value)}
-              placeholder={`@${slugPreview}`}
-              className="vsp-input w-full rounded-xl px-3 py-2 text-xs font-mono-num"
-            />
-            <div className="mt-1 text-[10px] text-[var(--text-muted)]">
-              You can customize handles per platform anytime.
-            </div>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-secondary)]">Group</label>
-            <input
-              value={groupId}
-              onChange={e => setGroupId(e.target.value)}
-              placeholder="flagship"
-              className="vsp-input w-full rounded-xl px-3 py-1.5 text-xs"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-secondary)]">Cadence</label>
-            <select
-              value={cadenceMode}
-              onChange={e => setCadenceMode(e.target.value as "scheduled" | "ad_hoc")}
-              className="vsp-input w-full rounded-xl px-2.5 py-1.5 text-xs"
+    <Dialog
+      title="Create New Channel Workspace"
+      onClose={requestClose}
+      width="34rem"
+      footer={
+        discardAskedAt !== null ? (
+          <div className="w-full">
+            <ConfirmQuestion
+              key={discardAskedAt}
+              title="Discard this channel?"
+              confirmLabel="Discard"
+              keepLabel="Keep editing"
+              keepFirst
+              isDanger
+              busy={false}
+              askedAt={discardAskedAt}
+              onConfirm={onClose}
+              onKeep={() => closeQuestion(() => setDiscardAskedAt(null), "new-channel-cancel", () => {})}
             >
-              <option value="scheduled">Scheduled queue</option>
-              <option value="ad_hoc">Ad-hoc / On-demand</option>
-            </select>
+              What you entered is not saved.
+            </ConfirmQuestion>
           </div>
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-secondary)]">Default Time</label>
-            <input
-              type="time"
-              value={defaultTime}
-              onChange={e => setDefaultTime(e.target.value)}
-              className="vsp-input w-full rounded-xl px-3 py-1.5 text-xs font-mono-num"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-secondary)]">Timezone</label>
-            <input
-              value={timezone}
-              onChange={e => setTimezone(e.target.value)}
-              className="vsp-input w-full rounded-xl px-3 py-1.5 text-xs"
-            />
-          </div>
+        ) : (
+          <>
+            {errMsg && (
+              <p role="alert" className="mr-auto min-w-0 flex-1 text-xs text-[var(--text-danger)]">
+                {errMsg}
+              </p>
+            )}
+            <button type="button" id="new-channel-cancel" onClick={requestClose} className="vsp-button">
+              Cancel
+            </button>
+            <button type="submit" form="new-channel-form" disabled={saving} className="vsp-button-primary">
+              {saving ? "Creating..." : "Create Channel & Setup Profile"}
+            </button>
+          </>
+        )
+      }
+    >
+      <form id="new-channel-form" onSubmit={handleSubmit} className="space-y-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field label="Channel / Brand Name" hint={`Workspace ID and Edge profile: ${slugPreview}`}>
+            {control => (
+              <input {...control} data-autofocus required value={name} onChange={e => setName(e.target.value)} placeholder="Acme Studio" className={input} />
+            )}
+          </Field>
+          <Field label="Default Social Handle" hint="You can change the handle per platform any time.">
+            {control => (
+              <input {...control} value={defaultHandle} onChange={e => setDefaultHandle(e.target.value)} placeholder={`@${slugPreview}`} className={input} />
+            )}
+          </Field>
         </div>
 
-        <div>
-          <label className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
+        <div className="grid grid-cols-2 gap-2.5">
+          <Field label="Group">
+            {control => <input {...control} value={groupId} onChange={e => setGroupId(e.target.value)} placeholder="flagship" className={input} />}
+          </Field>
+          <Field label="Cadence">
+            {control => (
+              <select {...control} value={cadenceMode} onChange={e => setCadenceMode(e.target.value as "scheduled" | "ad_hoc")} className={input}>
+                <option value="scheduled">Scheduled queue</option>
+                <option value="ad_hoc">Ad-hoc / On-demand</option>
+              </select>
+            )}
+          </Field>
+          <Field label="Default Time">
+            {control => <input {...control} type="time" value={defaultTime} onChange={e => setDefaultTime(e.target.value)} className={input} />}
+          </Field>
+          <Field label="Timezone">
+            {control => <ZoneSelect control={control} value={timezone} onChange={setTimezone} />}
+          </Field>
+        </div>
+
+        <fieldset>
+          <legend className="mb-1.5 text-xs font-medium text-[var(--text-secondary)]">
             Starter Platforms ({selectedPlatforms.length} selected)
-          </label>
+          </legend>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
             {starterDefs.map(({ id, def }) => {
               const checked = selectedPlatforms.includes(id);
@@ -208,8 +198,9 @@ export function NewChannelModal({ open, platforms, onClose, onCreated }: Props) 
                 <button
                   key={id}
                   type="button"
+                  aria-pressed={checked}
                   onClick={() => togglePlatform(id)}
-                  className={`vsp-transition flex items-center gap-2 rounded-xl border px-2.5 py-2 text-left text-xs ${
+                  className={`vsp-transition vsp-press vsp-tap flex min-h-9 items-center gap-2 rounded-lg border px-2.5 py-2 text-left text-xs ${
                     checked
                       ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--text-primary)] font-semibold"
                       : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
@@ -221,25 +212,8 @@ export function NewChannelModal({ open, platforms, onClose, onCreated }: Props) 
               );
             })}
           </div>
-        </div>
-
-        <div className="flex justify-end gap-2 border-t border-[var(--border-subtle)] pt-3">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-xl border border-[var(--border-subtle)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            disabled={saving}
-            className="rounded-xl bg-[var(--accent-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
-          >
-            {saving ? "Creating..." : "Create Channel & Setup Profile"}
-          </button>
-        </div>
+        </fieldset>
       </form>
-    </div>
+    </Dialog>
   );
 }

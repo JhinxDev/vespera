@@ -5,7 +5,13 @@ import { buildPublicMediaUrl } from "../media-signing.js";
 import {
   ensureFreshMetaToken,
   INSTAGRAM_GRAPH_BASE,
+  isExpectedAccount,
+  lookupAccount,
+  PUBLISH_TIMEOUT_MS,
   THREADS_GRAPH_BASE,
+  timeLimited,
+  wrongAccountMessage,
+  type MetaOAuthPlatform,
 } from "../oauth.js";
 import type {
   ChannelAnalyticsSnapshot,
@@ -88,6 +94,50 @@ function publishStepFailed(status: number, body: unknown, fallback: string): Exe
   return status === 401 ? { status: "needs_login", message } : maybePublic(message);
 }
 
+/**
+ * Says why nothing may be published: the token no longer works, belongs to another account than the
+ * channel names, or the platform does not answer. Undefined when the account is the right one.
+ */
+async function refuseOtherAccount(
+  platform: MetaOAuthPlatform,
+  accessToken: string,
+  connection: ChannelConnection,
+  fetchImpl: typeof fetch,
+): Promise<ExecutionResult | undefined> {
+  const name = platform === "instagram" ? "Instagram" : "Threads";
+  const account = await lookupAccount(platform, accessToken, fetchImpl);
+  if (account.state === "invalid_token") {
+    return { status: "needs_login", message: `${name} no longer accepts the saved sign-in. Connect again.` };
+  }
+  if (account.state === "unavailable") {
+    // "Timed out" lets the automatic retry take it up again.
+    return { status: "failed", message: `Timed out: ${name} did not answer (${account.detail}). Nothing was published.` };
+  }
+  if (isExpectedAccount(account, connection)) return undefined;
+  return {
+    status: "needs_human_action",
+    wrongAccount: true,
+    observedHandle: account.label,
+    message: `${wrongAccountMessage(account.label, connection.handle)} Nothing was published.`,
+  };
+}
+
+/** A number the API really sent. Anything else is unknown, not zero. */
+function metricValue(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/** The sum of the known numbers, or nothing when none is known. */
+function knownSum(values: Array<number | undefined>): number | undefined {
+  const known = values.filter((value): value is number => value !== undefined);
+  return known.length ? known.reduce((sum, value) => sum + value, 0) : undefined;
+}
+
+/** The numbers saved before, so that one the API leaves out does not turn into zero. */
+function savedMetrics(store: VesperaStore, channelId: string, platform: MetaOAuthPlatform) {
+  return new Map(store.listVideoMetrics({ channelId, platform }).map(metric => [metric.remoteId, metric]));
+}
+
 function assertHttpsBaseUrl(rawUrl: string | undefined): { ok: true; url: string } | { ok: false; message: string } {
   const clean = (rawUrl ?? "").trim().replace(/\/+$/, "");
   if (!clean) {
@@ -122,7 +172,7 @@ export class MetaApiAdapter {
     private readonly store: VesperaStore,
     private readonly opts: MetaApiAdapterOptions,
   ) {
-    this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.fetchImpl = timeLimited(opts.fetchImpl ?? fetch);
     this.pollIntervalMs = opts.pollIntervalMs ?? 3_000;
     this.pollTimeoutMs = opts.pollTimeoutMs ?? 90_000;
   }
@@ -158,6 +208,9 @@ export class MetaApiAdapter {
         message: "Instagram user ID could not be resolved from OAuth token. Re-authorize Instagram OAuth.",
       };
     }
+
+    const refused = await refuseOtherAccount("instagram", tokenInfo.accessToken, connection, this.fetchImpl);
+    if (refused) return refused;
 
     if (!job.videoPath || !existsSync(job.videoPath)) {
       return {
@@ -217,7 +270,12 @@ export class MetaApiAdapter {
       const statusUrl =
         `${INSTAGRAM_GRAPH_BASE}/${encodeURIComponent(creationId)}`
         + `?fields=status_code,status&access_token=${encodeURIComponent(tokenInfo.accessToken)}`;
-      const statusRes = await this.fetchImpl(statusUrl);
+      // A status read that gets no answer changes nothing, so it is asked again.
+      const statusRes = await this.fetchImpl(statusUrl).catch(() => undefined);
+      if (!statusRes) {
+        await sleep(this.pollIntervalMs);
+        continue;
+      }
       const statusJson = (await statusRes.json().catch(() => ({}))) as {
         status_code?: string;
         status?: string;
@@ -258,6 +316,7 @@ export class MetaApiAdapter {
         creation_id: creationId,
         access_token: tokenInfo.accessToken,
       }),
+      signal: AbortSignal.timeout(PUBLISH_TIMEOUT_MS),
     });
     const publishJson = (await publishRes.json().catch(() => ({}))) as { id?: string; error?: unknown };
     if (!publishRes.ok || !publishJson.id) {
@@ -332,6 +391,9 @@ export class MetaApiAdapter {
       };
     }
 
+    const refused = await refuseOtherAccount("threads", tokenInfo.accessToken, connection, this.fetchImpl);
+    if (refused) return refused;
+
     const hasVideo = Boolean(job.videoPath && existsSync(job.videoPath));
     const hasImage = !hasVideo && Boolean(job.coverPath && existsSync(job.coverPath));
     const text = truncateText(composeCaptionText(job), 500);
@@ -398,7 +460,11 @@ export class MetaApiAdapter {
         const statusUrl =
           `${THREADS_GRAPH_BASE}/${encodeURIComponent(creationId)}`
           + `?fields=status,error_message&access_token=${encodeURIComponent(tokenInfo.accessToken)}`;
-        const statusRes = await this.fetchImpl(statusUrl);
+        const statusRes = await this.fetchImpl(statusUrl).catch(() => undefined);
+        if (!statusRes) {
+          await sleep(this.pollIntervalMs);
+          continue;
+        }
         const statusJson = (await statusRes.json().catch(() => ({}))) as {
           status?: string;
           error_message?: string;
@@ -441,6 +507,7 @@ export class MetaApiAdapter {
           creation_id: creationId,
           access_token: tokenInfo.accessToken,
         }),
+        signal: AbortSignal.timeout(PUBLISH_TIMEOUT_MS),
       },
     );
     const publishJson = (await publishRes.json().catch(() => ({}))) as { id?: string; error?: unknown };
@@ -479,6 +546,7 @@ export async function collectInstagramApiAnalytics(
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ snapshot: ChannelAnalyticsSnapshot; videosUpserted: number }> {
   const capturedAt = new Date().toISOString();
+  fetchImpl = timeLimited(fetchImpl);
   const tokenInfo = await ensureFreshMetaToken(store, channel.id, "instagram", fetchImpl);
   if (!tokenInfo?.accessToken) {
     const snapshot = store.recordChannelSnapshot({
@@ -519,8 +587,9 @@ export async function collectInstagramApiAnalytics(
   }
   store.touchConnectionVerified(channel.id, "instagram", capturedAt);
 
-  let totalViews = 0;
-  let totalLikes = 0;
+  const saved = savedMetrics(store, channel.id, "instagram");
+  const allViews: Array<number | undefined> = [];
+  const allLikes: Array<number | undefined> = [];
   let videosUpserted = 0;
 
   const mediaRes = await fetchImpl(
@@ -541,9 +610,9 @@ export async function collectInstagramApiAnalytics(
       }>;
     };
     for (const item of mediaJson.data ?? []) {
-      let views = 0;
-      let shares = 0;
-      let saves = 0;
+      let views: number | undefined;
+      let shares: number | undefined;
+      let saves: number | undefined;
       try {
         const insRes = await fetchImpl(
           `${INSTAGRAM_GRAPH_BASE}/${encodeURIComponent(item.id)}/insights`
@@ -554,20 +623,24 @@ export async function collectInstagramApiAnalytics(
             data?: Array<{ name: string; values?: Array<{ value?: number }> }>;
           };
           for (const metric of insJson.data ?? []) {
-            const val = Number(metric.values?.[0]?.value ?? 0);
-            if (!Number.isFinite(val)) continue;
-            if (metric.name === "views" || (metric.name === "reach" && views === 0)) views = val;
+            const val = metricValue(metric.values?.[0]?.value);
+            if (val === undefined) continue;
+            if (metric.name === "views" || (metric.name === "reach" && views === undefined)) views = val;
             else if (metric.name === "shares") shares = val;
             else if (metric.name === "saved") saves = val;
           }
         }
       } catch {
-        // Some media types omit specific insight metrics; keep zero defaults safely.
+        // Some media types leave out certain insight numbers. Those stay as they were.
       }
-      const likes = Number(item.like_count ?? 0);
-      const comments = Number(item.comments_count ?? 0);
-      totalViews += views;
-      totalLikes += likes;
+      const known = saved.get(String(item.id));
+      views ??= known?.views;
+      shares ??= known?.shares;
+      saves ??= known?.saves;
+      const likes = metricValue(item.like_count) ?? known?.likes;
+      const comments = metricValue(item.comments_count) ?? known?.comments;
+      allViews.push(views);
+      allLikes.push(likes);
       const title = (item.caption ?? "").split(/\r?\n/)[0]?.trim().slice(0, 120) || `Instagram ${item.media_type ?? "Post"}`;
       store.upsertVideoMetric({
         channelId: channel.id,
@@ -576,11 +649,12 @@ export async function collectInstagramApiAnalytics(
         title,
         url: item.permalink,
         publishedAt: item.timestamp,
-        views,
-        likes,
-        comments,
-        shares,
-        saves,
+        // The table has no "unknown", so a video without any number yet starts at 0.
+        views: views ?? 0,
+        likes: likes ?? 0,
+        comments: comments ?? 0,
+        shares: shares ?? 0,
+        saves: saves ?? 0,
         capturedAt,
       });
       videosUpserted += 1;
@@ -592,9 +666,9 @@ export async function collectInstagramApiAnalytics(
     platform: "instagram",
     capturedAt,
     followers: typeof profile.followers_count === "number" ? profile.followers_count : undefined,
-    totalViews: videosUpserted > 0 ? totalViews : undefined,
-    totalLikes: videosUpserted > 0 ? totalLikes : undefined,
-    totalVideos: typeof profile.media_count === "number" ? profile.media_count : videosUpserted,
+    totalViews: knownSum(allViews),
+    totalLikes: knownSum(allLikes),
+    totalVideos: metricValue(profile.media_count) ?? (mediaRes.ok ? videosUpserted : undefined),
     note: `Synced Instagram via Graph API (${profile.username ? `@${profile.username}` : conn.handle})`,
     rawJson: { source: "instagram_graph_api", username: profile.username, videosUpserted },
   });
@@ -609,6 +683,7 @@ export async function collectThreadsApiAnalytics(
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ snapshot: ChannelAnalyticsSnapshot; videosUpserted: number }> {
   const capturedAt = new Date().toISOString();
+  fetchImpl = timeLimited(fetchImpl);
   const tokenInfo = await ensureFreshMetaToken(store, channel.id, "threads", fetchImpl);
   if (!tokenInfo?.accessToken) {
     const snapshot = store.recordChannelSnapshot({
@@ -644,8 +719,8 @@ export async function collectThreadsApiAnalytics(
   store.touchConnectionVerified(channel.id, "threads", capturedAt);
 
   let followers: number | undefined;
-  let totalViews = 0;
-  let totalLikes = 0;
+  let totalViews: number | undefined;
+  let totalLikes: number | undefined;
   try {
     const insRes = await fetchImpl(
       `${THREADS_GRAPH_BASE}/${encodeURIComponent(userId)}/threads_insights`
@@ -680,7 +755,10 @@ export async function collectThreadsApiAnalytics(
     const listJson = (await listRes.json()) as {
       data?: Array<{ id: string; text?: string; permalink?: string; timestamp?: string }>;
     };
+    const saved = savedMetrics(store, channel.id, "threads");
     for (const item of listJson.data ?? []) {
+      // This list has no numbers, so what is saved stays.
+      const known = saved.get(String(item.id));
       const title = (item.text ?? "").split(/\r?\n/)[0]?.trim().slice(0, 120) || "Threads Post";
       store.upsertVideoMetric({
         channelId: channel.id,
@@ -689,11 +767,11 @@ export async function collectThreadsApiAnalytics(
         title,
         url: item.permalink,
         publishedAt: item.timestamp,
-        views: 0,
-        likes: 0,
-        comments: 0,
-        shares: 0,
-        saves: 0,
+        views: known?.views ?? 0,
+        likes: known?.likes ?? 0,
+        comments: known?.comments ?? 0,
+        shares: known?.shares ?? 0,
+        saves: known?.saves ?? 0,
         capturedAt,
       });
       videosUpserted += 1;
@@ -705,9 +783,9 @@ export async function collectThreadsApiAnalytics(
     platform: "threads",
     capturedAt,
     followers,
-    totalViews: totalViews > 0 ? totalViews : undefined,
-    totalLikes: totalLikes > 0 ? totalLikes : undefined,
-    totalVideos: videosUpserted,
+    totalViews,
+    totalLikes,
+    totalVideos: listRes.ok ? videosUpserted : undefined,
     note: `Synced Threads via official API (${profile.username ? `@${profile.username}` : conn.handle})`,
     rawJson: { source: "threads_api", username: profile.username, videosUpserted },
   });
@@ -720,6 +798,7 @@ export async function syncInstagramApiComments(
   channel: ChannelConfig,
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ comments: MetaCommentDraft[]; error?: string }> {
+  fetchImpl = timeLimited(fetchImpl);
   const tokenInfo = await ensureFreshMetaToken(store, channel.id, "instagram", fetchImpl);
   if (!tokenInfo?.accessToken) {
     return { comments: [], error: "Instagram OAuth token missing." };
@@ -774,6 +853,20 @@ export async function syncInstagramApiComments(
   return { comments: drafts };
 }
 
+/** A reply is public too, so it only goes out from the account the channel names. */
+async function assertReplyAccount(
+  store: VesperaStore,
+  channelId: string,
+  platform: MetaOAuthPlatform,
+  accessToken: string,
+  fetchImpl: typeof fetch,
+): Promise<void> {
+  const connection = store.getChannel(channelId)?.connections.find(c => c.platform === platform);
+  if (!connection) return;
+  const refused = await refuseOtherAccount(platform, accessToken, connection, fetchImpl);
+  if (refused) throw Object.assign(new Error(refused.message.replace("Nothing was published.", "No reply was sent.")), { statusCode: 409 });
+}
+
 export async function replyInstagramApiComment(
   store: VesperaStore,
   channelId: string,
@@ -781,10 +874,12 @@ export async function replyInstagramApiComment(
   replyText: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ replyId?: string }> {
+  fetchImpl = timeLimited(fetchImpl);
   const tokenInfo = await ensureFreshMetaToken(store, channelId, "instagram", fetchImpl);
   if (!tokenInfo?.accessToken) {
     throw new Error("Instagram OAuth token is required for direct comment replies.");
   }
+  await assertReplyAccount(store, channelId, "instagram", tokenInfo.accessToken, fetchImpl);
   const res = await fetchImpl(`${INSTAGRAM_GRAPH_BASE}/${encodeURIComponent(remoteCommentId)}/replies`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -805,6 +900,7 @@ export async function syncThreadsApiComments(
   channel: ChannelConfig,
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ comments: MetaCommentDraft[]; error?: string }> {
+  fetchImpl = timeLimited(fetchImpl);
   const tokenInfo = await ensureFreshMetaToken(store, channel.id, "threads", fetchImpl);
   if (!tokenInfo?.accessToken) {
     return { comments: [], error: "Threads OAuth token missing." };
@@ -866,10 +962,12 @@ export async function replyThreadsApiComment(
   replyText: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ replyId?: string }> {
+  fetchImpl = timeLimited(fetchImpl);
   const tokenInfo = await ensureFreshMetaToken(store, channelId, "threads", fetchImpl);
   if (!tokenInfo?.accessToken || !tokenInfo.userId) {
     throw new Error("Threads OAuth token is required for direct replies.");
   }
+  await assertReplyAccount(store, channelId, "threads", tokenInfo.accessToken, fetchImpl);
 
   const createRes = await fetchImpl(
     `${THREADS_GRAPH_BASE}/${encodeURIComponent(tokenInfo.userId)}/threads`,

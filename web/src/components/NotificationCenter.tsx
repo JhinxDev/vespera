@@ -1,6 +1,7 @@
 import { AlertTriangle, Bell, Check, CheckCheck, CirclePause, MessageSquare, RefreshCw } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { api } from "../api";
+import { formatRelativeTime } from "../format";
 import type { BootstrapPayload, ChannelComment, PlatformDefinition } from "../types";
 import { PlatformIcon } from "./PlatformIcon";
 import type { NotifyFn } from "./ToastStack";
@@ -20,18 +21,6 @@ interface Props {
 
 const POPOVER_ID = "vsp-notifications-popover";
 
-function formatRelativeTime(iso?: string): string {
-  if (!iso) return "";
-  const ms = Date.now() - Date.parse(iso);
-  if (!Number.isFinite(ms) || ms < 0) return iso.slice(0, 10);
-  const mins = Math.round(ms / 60_000);
-  if (mins < 2) return "just now";
-  if (mins < 60) return `${mins}m ago`;
-  const hrs = Math.round(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
-  return `${Math.round(hrs / 24)}d ago`;
-}
-
 export function NotificationCenter({
   data,
   attentionJobsCount,
@@ -46,6 +35,8 @@ export function NotificationCenter({
 }: Props) {
   const [syncing, setSyncing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  // Rendered again on opening, so "5m ago" is right even when no new data came in.
+  const [, setOpenedAt] = useState(0);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
   const summary = data.comments?.summary ?? {
@@ -69,6 +60,7 @@ export function NotificationCenter({
 
   const alertCount = attentionJobsCount + brokenConnectionsCount;
   const badgeTotal = summary.unreadCount + alertCount + heldJobsCount;
+  const badge = badgeTotal > 99 ? "99+" : String(badgeTotal);
 
   function closePopover() {
     try {
@@ -81,14 +73,11 @@ export function NotificationCenter({
   async function handleSync() {
     setSyncing(true);
     try {
-      const res = await api.post<{ ok: boolean; synced: number; newComments: number }>("/api/comments/sync", {});
+      const { newComments, errors = [] } = await api.post<{ newComments: number; errors?: string[] }>("/api/comments/sync", {});
       await onRefresh();
-      onNotify(
-        "success",
-        res.newComments > 0
-          ? `Found ${res.newComments} new viewer comment(s).`
-          : `Synced ${res.synced} comment(s); inbox is up to date.`,
-      );
+      const found = newComments === 1 ? "1 new comment." : `${newComments} new comments.`;
+      if (errors.length > 0) onNotify("warning", `${found} Some accounts could not be checked: ${errors[0]}`);
+      else onNotify("success", newComments > 0 ? `Found ${found}` : "No new comments.");
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -132,14 +121,14 @@ export function NotificationCenter({
     <>
       <button
         type="button"
-        {...({ popovertarget: POPOVER_ID } as Record<string, string>)}
-        aria-label={`Notifications${badgeTotal > 0 ? ` (${badgeTotal} unread)` : ""}`}
-        className="vsp-notif-trigger vsp-transition relative inline-flex items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+        popoverTarget={POPOVER_ID}
+        aria-label={`Notifications${badgeTotal > 0 ? ` (${badge} unread)` : ""}`}
+        className="vsp-notif-trigger vsp-icon-button relative min-h-9 min-w-9 border border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
       >
-        <Bell className="h-3.5 w-3.5" />
+        <Bell className="h-4 w-4" aria-hidden="true" />
         {badgeTotal > 0 && (
-          <span className="absolute -right-1 -top-1 inline-flex min-w-4 items-center justify-center rounded-full bg-[var(--accent-primary)] px-1 font-mono-num text-[9px] font-bold text-white">
-            {badgeTotal > 99 ? "99+" : badgeTotal}
+          <span className="absolute -right-1.5 -top-1.5 inline-flex min-w-5 items-center justify-center rounded-full bg-[var(--accent-primary)] px-1 text-xs font-semibold tabular-nums text-white">
+            {badge}
           </span>
         )}
       </button>
@@ -147,7 +136,8 @@ export function NotificationCenter({
       <div
         ref={popoverRef}
         id={POPOVER_ID}
-        {...({ popover: "auto" } as Record<string, string>)}
+        popover="auto"
+        onToggle={() => setOpenedAt(Date.now())}
         aria-label="Notification center"
         className="vsp-notif-popover vsp-card p-0"
       >
@@ -155,7 +145,7 @@ export function NotificationCenter({
           <div className="flex items-center gap-2">
             <span className="text-sm font-semibold text-[var(--text-primary)]">Notifications</span>
             {summary.unreadCount > 0 && (
-              <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 font-mono-num text-xs font-semibold text-[var(--accent-primary)]">
+              <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 tabular-nums text-xs font-semibold text-[var(--accent-text)]">
                 {summary.unreadCount} new
               </span>
             )}
@@ -166,7 +156,7 @@ export function NotificationCenter({
                 type="button"
                 disabled={busyId === "all"}
                 onClick={() => void handleMarkAllRead()}
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="vsp-tap inline-flex min-h-7 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <CheckCheck className="h-3 w-3" />
                 Mark read
@@ -177,9 +167,9 @@ export function NotificationCenter({
               disabled={syncing}
               onClick={() => void handleSync()}
               aria-label="Sync comments"
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              className="vsp-icon-button border border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
             >
-              <RefreshCw className={`h-3 w-3 ${syncing ? "animate-spin" : ""}`} />
+              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} aria-hidden="true" />
             </button>
           </div>
         </div>
@@ -199,7 +189,7 @@ export function NotificationCenter({
                   closePopover();
                   onShowHeldPosts();
                 }}
-                className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                className="vsp-tap min-h-7 shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               >
                 Show
               </button>
@@ -208,7 +198,7 @@ export function NotificationCenter({
 
           {alertCount > 0 && (
             <div className="flex items-center justify-between gap-2 bg-rose-500/8 px-4 py-2.5 text-xs">
-              <div className="flex min-w-0 items-center gap-2 text-[var(--status-rose)]">
+              <div className="flex min-w-0 items-center gap-2 text-[var(--text-danger)]">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 <span className="truncate font-medium">
                   {brokenConnectionsCount > 0
@@ -223,7 +213,7 @@ export function NotificationCenter({
                   if (brokenConnectionsCount > 0) onNavigateChannels();
                   else onNavigateQueue();
                 }}
-                className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                className="vsp-tap min-h-7 shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               >
                 Inspect
               </button>
@@ -254,21 +244,21 @@ export function NotificationCenter({
                         {!c.isRead && <span className="mr-1.5 inline-block h-2 w-2 rounded-full bg-[var(--accent-primary)]" />}
                         {c.authorName}
                       </span>
-                      <span className="shrink-0 font-mono-num text-xs text-[var(--text-muted)]">
-                        {c.publishedLabel || formatRelativeTime(c.firstSeenAt)}
+                      <span className="shrink-0 text-xs tabular-nums text-[var(--text-muted)]">
+                        {c.publishedLabel || (c.firstSeenAt ? formatRelativeTime(c.firstSeenAt) : "")}
                       </span>
                     </div>
                     <p className="mt-1 line-clamp-2 text-[13px] text-[var(--text-secondary)]">
                       {c.text}
                     </p>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5 truncate font-mono-num text-xs text-[var(--text-muted)]">
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 truncate text-xs text-[var(--text-muted)]">
                       <span>{chName}{c.videoTitle ? ` · ${c.videoTitle}` : ""}</span>
                       {!c.repliedByOwner && !c.isHandled && (
                         <span
-                          className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${
+                          className={`rounded px-1.5 py-0.5 text-xs font-semibold ${
                             (c.replies ?? []).some(r => !r.isOwnerReply)
-                              ? "bg-sky-500/12 text-sky-400"
-                              : "bg-amber-500/12 text-amber-400"
+                              ? "bg-sky-500/12 text-[var(--text-info)]"
+                              : "bg-amber-500/12 text-[var(--text-warning)]"
                           }`}
                         >
                           {(c.replies ?? []).some(r => !r.isOwnerReply) ? "Community Reply" : "Needs Reply"}
@@ -282,9 +272,9 @@ export function NotificationCenter({
                       disabled={busyId === c.id}
                       onClick={() => void handleMarkOneRead(c.id)}
                       aria-label={`Mark comment from ${c.authorName} as read`}
-                      className="shrink-0 rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--status-green)]"
+                      className="vsp-icon-button text-[var(--text-muted)] hover:text-[var(--text-success)]"
                     >
-                      <Check className="h-3.5 w-3.5" />
+                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                   )}
                 </div>
@@ -300,9 +290,9 @@ export function NotificationCenter({
               closePopover();
               onNavigateComments();
             }}
-            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]"
+            className="vsp-tap flex min-h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]"
           >
-            <MessageSquare className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <MessageSquare className="h-3.5 w-3.5 text-[var(--accent-text)]" aria-hidden="true" />
             <span>
               Open Comments Inbox{summary.needsReplyCount > 0 ? ` (${summary.needsReplyCount} awaiting reply)` : ""}
             </span>

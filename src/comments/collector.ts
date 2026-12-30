@@ -12,6 +12,7 @@ import {
   verifyYouTubeChannelIdentity,
   withChannelProfileLock,
 } from "../adapters/edge-studio.js";
+import { SYNC_TIME_LIMIT_MS } from "../adapters/profile-lock.js";
 import {
   replyInstagramApiComment,
   replyThreadsApiComment,
@@ -19,9 +20,26 @@ import {
   syncThreadsApiComments,
 } from "../adapters/meta-api.js";
 import { parseCompactMetric, parseRedditAboutJson } from "../analytics/collector.js";
+import { blockHeavyResources, isPageUnavailable, openPage, waitForStableCount } from "../analytics/page-load.js";
 import { dispatchWebhookEvent } from "../automations/engine.js";
 import type { VesperaStore } from "../db.js";
+import { verifyOAuthSession } from "../oauth.js";
+import {
+  countShownText,
+  matchTikTokCommentRow,
+  readTikTokCommentRows,
+  TIKTOK_COMMENT_ROWS,
+  type TikTokCommentRow,
+} from "./tiktok-comments.js";
 import type { ChannelComment, ChannelConfig, ChannelConnection, CommentReplyItem } from "../types.js";
+
+const TIKTOK_COMMENTS_URL = "https://www.tiktok.com/tiktokstudio/comment";
+
+export interface CommentSyncError {
+  channelId: string;
+  platform: string;
+  message: string;
+}
 
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -309,8 +327,14 @@ async function openVerifiedYouTubeStudio(
     ? `https://studio.youtube.com/channel/${expectedChannelId}`
     : "https://studio.youtube.com/";
 
-  await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => {});
-  await page.locator("ytcp-entity-page, #create-icon, ytcp-home-page").first().waitFor({ state: "attached", timeout: 15_000 }).catch(() => {});
+  const notLoaded = (reason: string) =>
+    ({ ok: false as const, reason: `YouTube Studio did not load (${reason}). Nothing was changed.` });
+  const load = await openPage(page, startUrl, {
+    timeout: 45_000,
+    ready: "ytcp-entity-page, #create-icon, ytcp-home-page",
+    readyTimeout: 15_000,
+  });
+  if (!load.ok) return notLoaded(load.reason ?? "no page");
   await page.waitForTimeout(1400);
 
   let bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 8000);
@@ -323,6 +347,7 @@ async function openVerifiedYouTubeStudio(
       targetStudioUrl: startUrl,
     }).catch(() => {});
     bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 8000);
+    if (isPageUnavailable(page.url(), bodyText)) return notLoaded("the page stayed empty");
     auth = detectAuthOrChallengeSnapshot(page.url(), bodyText, "youtube");
   }
 
@@ -365,6 +390,8 @@ async function openVerifiedYouTubeStudio(
       expectedChannelId,
       targetStudioUrl: startUrl,
     }).catch(() => {});
+    const after = (await page.locator("body").innerText().catch(() => "")).slice(0, 8000);
+    if (isPageUnavailable(page.url(), after)) return notLoaded("the page stayed empty");
     observedChannelId = extractYouTubeChannelIdFromUrl(page.url());
     observedHandle = await page
       .locator("#entity-name, .entity-name, ytcp-navigation-drawer #channel-title")
@@ -469,7 +496,7 @@ async function scrapeYouTubeCommentsFromPage(
 ): Promise<ExtractedCommentDraft[]> {
   await expandYouTubeReplyThreads(page);
 
-  const rawRows = await page
+  const scraped = await page
     .evaluate((fb) => {
       const threads = Array.from(document.querySelectorAll("ytcp-comment-thread"));
       const out: Array<{
@@ -672,9 +699,12 @@ async function scrapeYouTubeCommentsFromPage(
           replies,
         });
       }
-      return out;
-    }, fallbackVideo ?? null)
-    .catch(() => []);
+      return { threads: threads.length, rows: out };
+    }, fallbackVideo ?? null);
+  const rawRows = scraped.rows;
+  if (scraped.threads > 0 && rawRows.length === 0) {
+    throw new Error("YouTube shows comments but none could be read.");
+  }
 
   return rawRows.map(r => {
     const remoteCommentId = r.lcId || buildStableCommentId(channelId, r.authorName, r.text);
@@ -739,6 +769,43 @@ async function clearYouTubeUnengagedFilterIfNeeded(page: Page): Promise<boolean>
   return false;
 }
 
+/** Opens a comment list of Studio. Throws when the list did not appear, so that it is not taken for empty. */
+async function openYouTubeCommentList(page: Page, url: string, settleMs: number): Promise<void> {
+  const list = "ytcp-comment-thread, #empty-state-message";
+  const load = await openPage(page, url, { timeout: 35_000, ready: `${list}, ytcp-comments-section` });
+  if (!load.ok) throw new Error(`YouTube Studio comments did not load (${load.reason}).`);
+  await page.locator(list).first().waitFor({ state: "attached", timeout: 8_000 }).catch(() => {});
+  await waitForStableCount(page, "ytcp-comment-thread", settleMs);
+  await clearYouTubeUnengagedFilterIfNeeded(page);
+  if ((await page.locator(list).count().catch(() => 0)) === 0) {
+    throw new Error("The YouTube comment list did not appear.");
+  }
+}
+
+function readCounts(raw: string | undefined): Record<string, number> {
+  try {
+    const value = JSON.parse(raw ?? "{}") as unknown;
+    return value && typeof value === "object" ? (value as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Which videos to open: those whose comment count changed since their list was last read. Once a day
+ * the busiest videos are read again as well, to catch a new reply that left the count unchanged.
+ */
+export function pickVideosForCommentSync<T extends { remoteId: string; comments: number }>(
+  videos: T[],
+  readCountsBefore: Record<string, number>,
+  fullPass: boolean,
+  limit = 6,
+): T[] {
+  const commented = videos.filter(v => v.comments > 0 && /^[A-Za-z0-9_-]{8,}$/.test(v.remoteId));
+  const changed = commented.filter(v => readCountsBefore[v.remoteId] !== v.comments).slice(0, limit);
+  return fullPass ? Array.from(new Set([...changed, ...commented.slice(0, limit)])) : changed;
+}
+
 async function syncYouTubeComments(
   page: Page,
   channel: ChannelConfig,
@@ -752,60 +819,78 @@ async function syncYouTubeComments(
 
   const ownerIdentity = { handle: conn.handle, channelName: channel.name };
   const collected = new Map<string, ExtractedCommentDraft>();
-  await page.goto(`https://studio.youtube.com/channel/${verified.channelId}/comments/inbox`, {
-    waitUntil: "domcontentloaded",
-    timeout: 35_000,
-  }).catch(() => {});
-  await page.locator("ytcp-comment-thread, #empty-state-message, ytcp-comments-section").first().waitFor({ state: "attached", timeout: 10_000 }).catch(() => {});
-  await page.waitForTimeout(1400);
-  await clearYouTubeUnengagedFilterIfNeeded(page);
-
-  for (const c of await scrapeYouTubeCommentsFromPage(page, channel.id, undefined, ownerIdentity)) {
-    collected.set(c.remoteCommentId, c);
-  }
-
-  // Also check top 6 videos with recorded comment counts and clear Studio's Unresponded filter so engaged/hearted threads stay synced.
-  const videosWithComments = store
-    .listVideoMetrics({ channelId: channel.id, platform: "youtube" })
-    .filter(v => v.comments > 0 && /^[A-Za-z0-9_-]{8,}$/.test(v.remoteId))
-    .slice(0, 6);
-
-  for (const vid of videosWithComments) {
-    await page.goto(`https://studio.youtube.com/video/${vid.remoteId}/comments/inbox`, {
-      waitUntil: "domcontentloaded",
-      timeout: 30_000,
-    }).catch(() => {});
-    await page.locator("ytcp-comment-thread, #empty-state-message").first().waitFor({ state: "attached", timeout: 8_000 }).catch(() => {});
-    await page.waitForTimeout(1000);
-    await clearYouTubeUnengagedFilterIfNeeded(page);
-    for (const c of await scrapeYouTubeCommentsFromPage(
-      page,
-      channel.id,
-      { id: vid.remoteId, title: vid.title, url: vid.url },
-      ownerIdentity,
-    )) {
-      const prev = collected.get(c.remoteCommentId);
-      if (!prev) {
+  const problems: string[] = [];
+  // The account is checked. Comment lists need no video or fonts. Pictures stay: the heart is read from one.
+  const unblock = await blockHeavyResources(page, ["Media", "Font"]);
+  try {
+    try {
+      await openYouTubeCommentList(page, `https://studio.youtube.com/channel/${verified.channelId}/comments/inbox`, 1_400);
+      for (const c of await scrapeYouTubeCommentsFromPage(page, channel.id, undefined, ownerIdentity)) {
         collected.set(c.remoteCommentId, c);
-      } else {
-        const mergedReplies = c.replies.length >= prev.replies.length ? c.replies : prev.replies;
-        collected.set(c.remoteCommentId, {
-          ...prev,
-          videoRemoteId: prev.videoRemoteId || c.videoRemoteId,
-          videoTitle: prev.videoTitle || c.videoTitle,
-          videoUrl: prev.videoUrl || c.videoUrl,
-          likedByOwner: c.likedByOwner,
-          heartedByOwner: c.heartedByOwner,
-          replies: mergedReplies,
-          replyCount: Math.max(prev.replyCount, c.replyCount, mergedReplies.length),
-          repliedByOwner: mergedReplies.some(r => r.isOwnerReply) || prev.repliedByOwner || c.repliedByOwner,
-          authoritativeReplyState: true,
-        });
+      }
+    } catch (err) {
+      problems.push(err instanceof Error ? err.message : String(err));
+    }
+
+    // Video pages also clear Studio's Unresponded filter, so answered and hearted threads stay in step.
+    const countsKey = `comments_video_counts:${channel.id}`;
+    const fullPassKey = `comments_full_pass_at:${channel.id}`;
+    const counts = readCounts(store.getSetting(countsKey));
+    const lastFullPass = Date.parse(store.getSetting(fullPassKey) ?? "");
+    const fullPass = !(Date.now() - lastFullPass < 24 * 3_600_000);
+    const videos = store.listVideoMetrics({ channelId: channel.id, platform: "youtube" });
+    let unread = 0;
+
+    for (const vid of pickVideosForCommentSync(videos, counts, fullPass)) {
+      try {
+        await openYouTubeCommentList(page, `https://studio.youtube.com/video/${vid.remoteId}/comments/inbox`, 1_000);
+        for (const c of await scrapeYouTubeCommentsFromPage(
+          page,
+          channel.id,
+          { id: vid.remoteId, title: vid.title, url: vid.url },
+          ownerIdentity,
+        )) {
+          const prev = collected.get(c.remoteCommentId);
+          if (!prev) {
+            collected.set(c.remoteCommentId, c);
+          } else {
+            const mergedReplies = c.replies.length >= prev.replies.length ? c.replies : prev.replies;
+            collected.set(c.remoteCommentId, {
+              ...prev,
+              videoRemoteId: prev.videoRemoteId || c.videoRemoteId,
+              videoTitle: prev.videoTitle || c.videoTitle,
+              videoUrl: prev.videoUrl || c.videoUrl,
+              likedByOwner: c.likedByOwner,
+              heartedByOwner: c.heartedByOwner,
+              replies: mergedReplies,
+              replyCount: Math.max(prev.replyCount, c.replyCount, mergedReplies.length),
+              repliedByOwner: mergedReplies.some(r => r.isOwnerReply) || prev.repliedByOwner || c.repliedByOwner,
+              authoritativeReplyState: true,
+            });
+          }
+        }
+        counts[vid.remoteId] = vid.comments;
+      } catch {
+        unread += 1;
       }
     }
+    store.setSetting(countsKey, JSON.stringify(counts));
+    if (unread > 0) problems.push(`Comments of ${unread} video(s) could not be read.`);
+    else if (fullPass) store.setSetting(fullPassKey, new Date().toISOString());
+  } finally {
+    await unblock();
   }
 
-  return { comments: Array.from(collected.values()) };
+  return { comments: Array.from(collected.values()), error: problems.join(" ") || undefined };
+}
+
+/** Opens TikTok's comment page and waits for the list. */
+async function openTikTokComments(page: Page, settleMs: number): Promise<string | undefined> {
+  const load = await openPage(page, TIKTOK_COMMENTS_URL, { timeout: 35_000 });
+  if (!load.ok) return `TikTok Studio comments did not load (${load.reason}).`;
+  await page.locator(TIKTOK_COMMENT_ROWS).first().waitFor({ state: "attached", timeout: 8_000 }).catch(() => {});
+  await waitForStableCount(page, TIKTOK_COMMENT_ROWS, settleMs);
+  return undefined;
 }
 
 async function syncTikTokComments(
@@ -814,11 +899,8 @@ async function syncTikTokComments(
   conn: ChannelConnection,
   store: VesperaStore,
 ): Promise<{ comments: ExtractedCommentDraft[]; error?: string }> {
-  await page.goto("https://www.tiktok.com/tiktokstudio/comment", {
-    waitUntil: "domcontentloaded",
-    timeout: 35_000,
-  }).catch(() => {});
-  await page.waitForTimeout(2400);
+  const notLoaded = await openTikTokComments(page, 2_400);
+  if (notLoaded) return { comments: [], error: notLoaded };
 
   const bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 6000);
   const auth = detectAuthOrChallengeSnapshot(page.url(), bodyText, "tiktok");
@@ -839,33 +921,10 @@ async function syncTikTokComments(
   }
   store.touchConnectionVerified(channel.id, "tiktok", new Date().toISOString());
 
-  const rows = await page
-    .evaluate(() => {
-      const items = Array.from(document.querySelectorAll('[data-e2e*="comment"], [class*="CommentItem"], [class*="comment-item"]'));
-      const out: Array<{ author: string; text: string; timeLabel: string; videoTitle: string; videoHref: string; liked: boolean }> = [];
-      for (const el of items.slice(0, 30)) {
-        const rawText = (el as HTMLElement).innerText?.trim() ?? "";
-        const lines = rawText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-        if (lines.length < 2) continue;
-        const author = lines[0];
-        const text = lines.find((l, i) => i > 0 && !/^(like|reply|\d+[smhdw]|ago)$/i.test(l)) ?? lines[1];
-        const link = el.querySelector('a[href*="/video/"]') as HTMLAnchorElement | null;
-        const likeBtn = el.querySelector('button[aria-label*="Like" i], [data-e2e*="like"]');
-        const liked = likeBtn?.getAttribute("aria-pressed") === "true";
-        if (author && text && text.length >= 2) {
-          out.push({
-            author,
-            text: text.slice(0, 1200),
-            timeLabel: lines.find(l => /(\d+[smhdw]|ago|yesterday)/i.test(l)) ?? "",
-            videoTitle: (link?.textContent ?? "").trim() || "TikTok Video",
-            videoHref: link?.href ?? "",
-            liked,
-          });
-        }
-      }
-      return out;
-    })
-    .catch(() => []);
+  const rows = (await readTikTokCommentRows(page)).filter(r => r.text.length >= 2).slice(0, 30);
+  if (rows.length === 0 && !/no comments/i.test(bodyText)) {
+    return { comments: [], error: "TikTok Studio did not show the comment list." };
+  }
 
   const comments: ExtractedCommentDraft[] = rows.map(r => {
     const vidId = /\/video\/(\d+)/.exec(r.videoHref)?.[1] ?? "";
@@ -873,22 +932,75 @@ async function syncTikTokComments(
       remoteCommentId: buildStableCommentId(vidId || "tiktok", r.author, r.text),
       videoRemoteId: vidId,
       videoTitle: r.videoTitle,
-      videoUrl: r.videoHref || "https://www.tiktok.com/tiktokstudio/comment",
-      commentUrl: r.videoHref || "https://www.tiktok.com/tiktokstudio/comment",
+      videoUrl: r.videoHref || TIKTOK_COMMENTS_URL,
+      commentUrl: r.videoHref || TIKTOK_COMMENTS_URL,
       authorName: r.author,
       authorHandle: r.author.startsWith("@") ? r.author : `@${r.author}`,
       authorAvatarUrl: "",
-      text: r.text,
+      text: r.text.slice(0, 1200),
       publishedLabel: r.timeLabel,
       likeCount: 0,
       replyCount: 0,
-      likedByOwner: r.liked,
+      likedByOwner: r.liked ?? false,
       heartedByOwner: false,
       repliedByOwner: false,
       replies: [],
     };
   });
   return { comments };
+}
+
+/** Finds exactly this comment on the open page and marks the button about to be used. */
+async function findTikTokComment(page: Page, comment: ChannelComment, action: "reply" | "like"): Promise<TikTokCommentRow> {
+  const first = matchTikTokCommentRow(await readTikTokCommentRows(page), comment, action);
+  if ("reason" in first) throw new Error(first.reason);
+  const marked = matchTikTokCommentRow(
+    await readTikTokCommentRows(page, { index: first.row.index, action }),
+    comment,
+    action,
+  );
+  if ("reason" in marked || marked.row.index !== first.row.index) {
+    throw new Error("The TikTok comment list changed while it was read. Nothing was sent.");
+  }
+  return marked.row;
+}
+
+async function openTikTokComment(page: Page, comment: ChannelComment, action: "reply" | "like"): Promise<TikTokCommentRow> {
+  const notLoaded = await openTikTokComments(page, 2_200);
+  if (notLoaded) throw new Error(`${notLoaded} Nothing was sent.`);
+  const bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 6000);
+  const auth = detectAuthOrChallengeSnapshot(page.url(), bodyText, "tiktok");
+  if (auth.status !== "signed_in") {
+    throw new Error(`TikTok Studio is not signed in (${auth.status}). Nothing was sent.`);
+  }
+  return findTikTokComment(page, comment, action);
+}
+
+/** Types the reply under the comment and only returns when TikTok shows it. */
+export async function postTikTokReply(page: Page, row: TikTokCommentRow, reply: string): Promise<void> {
+  const collapse = (value: string) => value.replace(/\s+/g, " ").trim();
+  const scope = page.locator(`[data-vsp-row="${row.index}"]`);
+  const before = await countShownText(page, reply);
+  await page.locator('[data-vsp-target="reply"]').click({ timeout: 6_000 });
+  const input = scope.locator('textarea, [contenteditable="true"]').first();
+  await input.waitFor({ state: "visible", timeout: 6_000 }).catch(() => {
+    throw new Error("TikTok did not open a reply box on this comment. Nothing was sent.");
+  });
+  await input.fill(reply);
+  const typed = await input.evaluate(el => (el instanceof HTMLTextAreaElement ? el.value : el.textContent ?? ""));
+  if (collapse(typed) !== collapse(reply)) {
+    throw new Error("The reply could not be typed into TikTok. Nothing was sent.");
+  }
+  let send = scope.getByRole("button", { name: /^(post|send)$/i });
+  if ((await send.count()) === 0) send = scope.getByRole("button", { name: /^reply$/i });
+  await send.last().click({ timeout: 6_000 });
+
+  for (let waited = 0; (await countShownText(page, reply)) <= before; waited += 500) {
+    if (waited >= 10_000) {
+      throw new Error("TikTok did not show the reply after posting. It may or may not be live. Check TikTok before sending it again.");
+    }
+    await page.waitForTimeout(500);
+  }
 }
 
 async function syncRedditComments(
@@ -901,9 +1013,13 @@ async function syncRedditComments(
     fetchJsonSafe(`https://www.reddit.com/user/${encodeURIComponent(slug)}/about.json?raw_json=1`),
     fetchJsonSafe(`https://www.reddit.com/user/${encodeURIComponent(slug)}/submitted.json?limit=15&raw_json=1`),
   ]);
+  if (!(submittedJson as { data?: unknown } | undefined)?.data) {
+    return { comments: [], error: "Reddit did not return the post list. Older comments are shown." };
+  }
   const parsed = parseRedditAboutJson(aboutJson, submittedJson);
   const commentedPosts = parsed.posts.filter(p => p.comments > 0).slice(0, 6);
   const allComments: ExtractedCommentDraft[] = [];
+  let unread = 0;
 
   for (const post of commentedPosts) {
     if (!post.url.includes("reddit.com/r/")) continue;
@@ -911,9 +1027,14 @@ async function syncRedditComments(
     const listing = await fetchJsonSafe(jsonUrl);
     if (listing) {
       allComments.push(...parseRedditPostCommentsJson(post, listing, slug));
+    } else {
+      unread += 1;
     }
   }
-  return { comments: allComments };
+  return {
+    comments: allComments,
+    error: unread > 0 ? `Comments of ${unread} Reddit post(s) could not be read.` : undefined,
+  };
 }
 
 export async function syncChannelComments(
@@ -924,6 +1045,7 @@ export async function syncChannelComments(
   newComments: number;
   channelsChecked: number;
   errors: string[];
+  channelErrors: CommentSyncError[];
 }> {
   const channels = options.channelId && options.channelId !== "all"
     ? store.listChannels().filter(c => c.id === options.channelId)
@@ -933,9 +1055,28 @@ export async function syncChannelComments(
   let newComments = 0;
   let channelsChecked = 0;
   const errors: string[] = [];
+  const channelErrors: CommentSyncError[] = [];
   const nowIso = new Date().toISOString();
+  const report = (channelId: string, platform: string, message: string) => {
+    errors.push(`${channelId}/${platform}: ${message}`);
+    channelErrors.push({ channelId, platform, message });
+  };
+  /** One account that breaks must not end the round for all the others. */
+  const failed = (channelId: string, platform: string, err: unknown) => {
+    const raw = (err instanceof Error ? err.message : String(err)).split(/\r?\n/)[0] ?? "";
+    console.warn(`[comments] ${channelId}/${platform} failed: ${raw}`);
+    report(channelId, platform, (formatFriendlyError(raw) || raw).slice(0, 240));
+  };
 
-  const recordDrafts = async (channel: ChannelConfig, platform: string, drafts: ExtractedCommentDraft[]) => {
+  // Webhooks can be slow, so they are sent after the browser and its profile are free again.
+  const notices: Array<Parameters<typeof dispatchWebhookEvent>[2]> = [];
+  const sendNotices = async () => {
+    for (const notice of notices.splice(0)) {
+      await dispatchWebhookEvent(store, "comment.received", notice).catch(() => {});
+    }
+  };
+
+  const recordDrafts = (channel: ChannelConfig, platform: string, drafts: ExtractedCommentDraft[]) => {
     const conn = channel.connections.find(c => c.platform === platform);
     for (const draft of drafts) {
       const isSelfAuthored = isAuthorMatchingChannelOwner({
@@ -955,7 +1096,7 @@ export async function syncChannelComments(
       synced += 1;
       if (created && !comment.isHandled) {
         newComments += 1;
-        await dispatchWebhookEvent(store, "comment.received", {
+        notices.push({
           channelId: channel.id,
           platform,
           commentId: comment.id,
@@ -963,9 +1104,13 @@ export async function syncChannelComments(
           title: comment.videoTitle,
           message: `${comment.authorName}: "${comment.text.slice(0, 200)}"`,
           remoteUrl: comment.commentUrl || comment.videoUrl,
-        }).catch(() => {});
+        });
       }
     }
+  };
+  const take = (channel: ChannelConfig, platform: string, res: { comments: ExtractedCommentDraft[]; error?: string }) => {
+    if (res.error) report(channel.id, platform, res.error);
+    recordDrafts(channel, platform, res.comments);
   };
 
   for (const channel of channels) {
@@ -984,77 +1129,100 @@ export async function syncChannelComments(
 
     const browserConns: ChannelConnection[] = [];
     for (const conn of enabled) {
-      if (conn.platform === "reddit") {
-        const res = await syncRedditComments(channel, conn);
-        if (res.error) errors.push(`${channel.id}/reddit: ${res.error}`);
-        await recordDrafts(channel, "reddit", res.comments);
-      } else if (conn.platform === "instagram" && store.getOAuthToken(channel.id, "instagram")) {
-        const res = await syncInstagramApiComments(store, channel);
-        if (res.error) errors.push(`${channel.id}/instagram: ${res.error}`);
-        await recordDrafts(channel, "instagram", res.comments);
-      } else if (conn.platform === "threads" && store.getOAuthToken(channel.id, "threads")) {
-        const res = await syncThreadsApiComments(store, channel);
-        if (res.error) errors.push(`${channel.id}/threads: ${res.error}`);
-        await recordDrafts(channel, "threads", res.comments);
-      } else if ((!options.platform || options.platform === "all") && conn.sessionStatus === "challenge") {
-        console.warn(`[comments] skipping challenged browser session ${channel.id}/${conn.platform} during auto-sync`);
-      } else {
-        browserConns.push(conn);
+      try {
+        if (conn.platform === "reddit") {
+          take(channel, "reddit", await syncRedditComments(channel, conn));
+        } else if (conn.platform === "instagram" && store.getOAuthToken(channel.id, "instagram")) {
+          take(channel, "instagram", await syncInstagramApiComments(store, channel));
+        } else if (conn.platform === "threads" && store.getOAuthToken(channel.id, "threads")) {
+          take(channel, "threads", await syncThreadsApiComments(store, channel));
+        } else if ((!options.platform || options.platform === "all") && conn.sessionStatus === "challenge") {
+          console.warn(`[comments] skipping challenged browser session ${channel.id}/${conn.platform} during auto-sync`);
+        } else {
+          browserConns.push(conn);
+        }
+      } catch (err) {
+        failed(channel.id, conn.platform, err);
       }
     }
 
-    if (browserConns.length === 0) continue;
-    const needsVisible = options.headless === false || browserConns.some(c => c.platform === "youtube");
-    await withChannelProfileLock(channel.profileDir, async () => {
-      const ctx = await launchChannelEdge(channel.profileDir, !needsVisible);
+    if (browserConns.length > 0) {
+      const needsVisible = options.headless === false || browserConns.some(c => c.platform === "youtube");
+      const waiting = new Set(browserConns);
       try {
-        const page = ctx.pages()[0] ?? (await ctx.newPage());
-        for (const conn of browserConns) {
-          if (conn.platform === "youtube") {
-            const res = await syncYouTubeComments(page, channel, conn, store);
-            if (res.error) errors.push(`${channel.id}/youtube: ${res.error}`);
-            await recordDrafts(channel, "youtube", res.comments);
-          } else if (conn.platform === "tiktok") {
-            const res = await syncTikTokComments(page, channel, conn, store);
-            if (res.error) errors.push(`${channel.id}/tiktok: ${res.error}`);
-            await recordDrafts(channel, "tiktok", res.comments);
+        await withChannelProfileLock(channel.profileDir, async () => {
+          const ctx = await launchChannelEdge(channel.profileDir, !needsVisible);
+          try {
+            let page = ctx.pages()[0] ?? (await ctx.newPage());
+            for (const conn of browserConns) {
+              try {
+                if (page.isClosed()) page = await ctx.newPage();
+                if (conn.platform === "youtube") {
+                  take(channel, "youtube", await syncYouTubeComments(page, channel, conn, store));
+                } else if (conn.platform === "tiktok") {
+                  take(channel, "tiktok", await syncTikTokComments(page, channel, conn, store));
+                }
+              } catch (err) {
+                failed(channel.id, conn.platform, err);
+              }
+              waiting.delete(conn);
+            }
+          } finally {
+            await ctx.close();
+            clearProfileSessionRestore(channel.profileDir);
           }
-        }
-      } finally {
-        await ctx.close();
-        clearProfileSessionRestore(channel.profileDir);
+        }, { timeoutMs: SYNC_TIME_LIMIT_MS });
+      } catch (err) {
+        // The browser for this channel did not start or close.
+        for (const conn of waiting) failed(channel.id, conn.platform, err);
       }
-    });
+    }
+    await sendNotices();
   }
 
-  if (!options.channelId || options.channelId === "all") {
+  // A round with a failure keeps the older date, so it does not read as a complete sync.
+  if ((!options.channelId || options.channelId === "all") && errors.length === 0) {
     store.updateAutomationSettings({ commentsAutoSyncLastAt: nowIso });
   }
 
-  return { synced, newComments, channelsChecked, errors };
+  return { synced, newComments, channelsChecked, errors, channelErrors };
 }
 
-async function locateYouTubeThreadIndex(page: Page, comment: ChannelComment): Promise<number> {
-  const snippet = comment.text.slice(0, 60).toLowerCase();
-  const authorLower = comment.authorName.replace(/^@/, "").toLowerCase();
+/** -1: not there. -2: several comments look like it. */
+export async function locateYouTubeThreadIndex(
+  page: Page,
+  comment: Pick<ChannelComment, "remoteCommentId" | "authorName" | "text">,
+): Promise<number> {
   return page.evaluate(
-    ({ remoteId, snippetLow, authorLow }) => {
-      const threads = Array.from(document.querySelectorAll("ytcp-comment-thread"));
-      for (let i = 0; i < threads.length; i += 1) {
-        const html = threads[i].innerHTML;
-        if (remoteId && !remoteId.startsWith("cmt_") && html.includes(`lc=${remoteId}`)) {
-          return i;
+    ({ remoteId, author, text }) => {
+      const qAll = (root: Element | ShadowRoot, sel: string): Element[] => {
+        const found = Array.from(root.querySelectorAll(sel));
+        for (const el of Array.from(root.querySelectorAll("*"))) {
+          if (el.shadowRoot) found.push(...qAll(el.shadowRoot, sel));
         }
-      }
-      for (let i = 0; i < threads.length; i += 1) {
-        const txt = (threads[i].textContent ?? "").replace(/\s+/g, " ").toLowerCase();
-        if (txt.includes(snippetLow) && (!authorLow || txt.includes(authorLow))) {
-          return i;
+        return found;
+      };
+      const flat = (value: string | null | undefined) => (value ?? "").replace(/\s+/g, " ").trim();
+      const name = (value: string) => flat(value).replace(/^@+/, "").toLowerCase();
+      // Stand-in ids were made from author and text, because Studio showed no id for the comment.
+      const madeUp = !remoteId || remoteId.startsWith("cmt_");
+      const linksToId = new RegExp(`[?&]lc=${remoteId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_.-])`);
+
+      const hits = Array.from(document.querySelectorAll("ytcp-comment-thread")).flatMap((thread, index) => {
+        const replies = qAll(thread, "ytcp-comment-replies-section, #replies")[0];
+        const root = qAll(thread, "ytcp-comment").find(el => !replies || !replies.contains(el)) ?? thread;
+        const own = (sel: string) => qAll(root, sel).filter(el => !replies || !replies.contains(el));
+        if (!madeUp) {
+          return own('a[href*="lc="]').some(a => linksToId.test(a.getAttribute("href") ?? "")) ? [index] : [];
         }
-      }
-      return -1;
+        const shownAuthor = own("#author-text, a#author-text, .author-text")[0]?.textContent;
+        const shownText = flat(own("#content-text, yt-formatted-string#content-text, .comment-text")[0]?.textContent);
+        const sameText = shownText === text || (text.length >= 1200 && shownText.startsWith(text));
+        return name(shownAuthor ?? "") === name(author) && sameText ? [index] : [];
+      });
+      return hits.length === 1 ? hits[0]! : hits.length === 0 ? -1 : -2;
     },
-    { remoteId: comment.remoteCommentId, snippetLow: snippet, authorLow: authorLower },
+    { remoteId: comment.remoteCommentId, author: comment.authorName, text: comment.text.replace(/\s+/g, " ").trim() },
   );
 }
 
@@ -1257,11 +1425,67 @@ async function ensureYouTubeRepliesExpanded(page: Page, thread: Locator): Promis
   return childLocator;
 }
 
+/** Reddit can answer "200 OK" and still refuse the comment, with the reason in the answer. */
+async function postRedditReply(
+  store: VesperaStore,
+  channelId: string,
+  handle: string,
+  thingId: string,
+  text: string,
+): Promise<void> {
+  // Renews an expired token, as posting does.
+  const session = await verifyOAuthSession(store, channelId, "reddit", handle);
+  const token = store.getOAuthToken(channelId, "reddit");
+  if (session.status !== "signed_in" || !token) {
+    throw new Error(session.note ?? "Reddit sign-in is required. Connect Reddit again.");
+  }
+  const unknown = "It may or may not be live. Check Reddit before sending it again.";
+  const resp = await fetch("https://oauth.reddit.com/api/comment", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token.accessToken}`,
+      "User-Agent": "Vespera/1.6",
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams({ api_type: "json", thing_id: `t1_${thingId}`, text }),
+    signal: AbortSignal.timeout(20_000),
+  }).catch(() => {
+    throw new Error(`Reddit did not answer the reply. ${unknown}`);
+  });
+  if (!resp.ok) {
+    throw new Error(`Reddit API reply failed (HTTP ${resp.status}).`);
+  }
+  const answer = (await resp.json().catch(() => undefined)) as { json?: { errors?: unknown[] } } | undefined;
+  if (!answer?.json) {
+    throw new Error(`Reddit answered without saying what happened to the reply. ${unknown}`);
+  }
+  const errors = answer.json.errors ?? [];
+  if (errors.length > 0) {
+    const reasons = errors.map(e => (Array.isArray(e) ? String(e[1] ?? e[0]) : String(e))).join("; ");
+    throw new Error(`Reddit did not accept the reply: ${reasons}`);
+  }
+}
+
+/** Comments that are being answered right now. A reply can wait minutes for the browser of its channel. */
+const answering = new Set<string>();
+
 export async function replyToChannelComment(
   store: VesperaStore,
   commentId: string,
   replyText: string,
 ): Promise<ChannelComment> {
+  if (answering.has(commentId)) {
+    throw Object.assign(new Error("A reply to this comment is already on its way. Nothing was sent again."), { statusCode: 409 });
+  }
+  answering.add(commentId);
+  try {
+    return await sendReply(store, commentId, replyText);
+  } finally {
+    answering.delete(commentId);
+  }
+}
+
+async function sendReply(store: VesperaStore, commentId: string, replyText: string): Promise<ChannelComment> {
   const cleanReply = replyText.trim();
   if (!cleanReply) {
     throw new Error("Reply text cannot be empty.");
@@ -1274,26 +1498,10 @@ export async function replyToChannelComment(
   if (!conn) throw new Error(`Platform '${comment.platform}' is not enabled on '${channel.id}'.`);
 
   if (comment.platform === "reddit") {
-    const token = store.getOAuthToken(channel.id, "reddit");
-    if (!token) {
+    if (!store.getOAuthToken(channel.id, "reddit")) {
       throw new Error("Reddit OAuth token is required for direct comment replies. Use Open on Platform or connect Reddit OAuth.");
     }
-    const resp = await fetch("https://oauth.reddit.com/api/comment", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token.accessToken}`,
-        "User-Agent": "Vespera/1.6",
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: new URLSearchParams({
-        api_type: "json",
-        thing_id: `t1_${comment.remoteCommentId}`,
-        text: cleanReply,
-      }),
-    });
-    if (!resp.ok) {
-      throw new Error(`Reddit API reply failed (HTTP ${resp.status}).`);
-    }
+    await postRedditReply(store, channel.id, conn.handle, comment.remoteCommentId, cleanReply);
     return store.recordCommentReply(comment.id, cleanReply, { name: channel.name, handle: conn.handle })!;
   }
 
@@ -1331,11 +1539,20 @@ export async function replyToChannelComment(
             idx = await locateYouTubeThreadIndex(page, comment);
           }
         }
+        if (idx === -2) {
+          throw new Error("Several comments in YouTube Studio look the same. Nothing was sent. Answer it on YouTube.");
+        }
         if (idx < 0) {
           throw new Error("Could not find this comment in YouTube Studio inbox (it may have been deleted or filtered).");
         }
         const thread = page.locator("ytcp-comment-thread").nth(idx);
-        const replyBtn = await resolveInnerActionLocator(thread, [
+        // The comment's own button, not one under a reply.
+        const root = thread.locator("ytcp-comment").first();
+        const ownButton = (await root.locator("#reply-button").count()) > 0;
+        if (!ownButton && (await thread.locator("#reply-button").count()) > 1) {
+          throw new Error("Could not tell which reply button belongs to this comment. Nothing was sent.");
+        }
+        const replyBtn = await resolveInnerActionLocator(ownButton ? root : thread, [
           "#reply-button button",
           'button[aria-label="Reply"]',
           "#reply-button",
@@ -1413,16 +1630,7 @@ export async function replyToChannelComment(
           tracker.detach();
         }
       } else {
-        await page.goto("https://www.tiktok.com/tiktokstudio/comment", { waitUntil: "domcontentloaded", timeout: 35_000 });
-        await page.waitForTimeout(2200);
-        const snippet = comment.text.slice(0, 40);
-        const row = page.locator('[data-e2e*="comment"], [class*="CommentItem"]', { hasText: snippet }).first();
-        await row.waitFor({ state: "visible", timeout: 8000 });
-        await row.locator('button:has-text("Reply")').first().click({ timeout: 6000 });
-        const input = row.locator('textarea, [contenteditable="true"]').first();
-        await input.fill(cleanReply);
-        await row.locator('button:has-text("Post"), button:has-text("Send"), button:has-text("Reply")').last().click({ timeout: 6000 });
-        await page.waitForTimeout(1800);
+        await postTikTokReply(page, await openTikTokComment(page, comment, "reply"), cleanReply);
       }
     } finally {
       await ctx.close();
@@ -1433,54 +1641,50 @@ export async function replyToChannelComment(
   return store.recordCommentReply(comment.id, cleanReply, { name: channel.name, handle: conn.handle })!;
 }
 
-async function locateYouTubeReplyIndex(
+/** The position of this reply inside its thread. -1: not there. -2: several look like it. */
+export async function locateYouTubeReplyIndex(
   page: Page,
   threadIndex: number,
-  reply: CommentReplyItem,
+  reply: Pick<CommentReplyItem, "id" | "authorName" | "authorHandle" | "text">,
 ): Promise<number> {
-  const snippet = reply.text.slice(0, 50).toLowerCase();
-  const authorLower = reply.authorName.replace(/^@/, "").toLowerCase();
   return page.evaluate(
-    ({ tIdx, replyId, snippetLow, authorLow }) => {
+    ({ tIdx, replyId, authors, text }) => {
       const thread = document.querySelectorAll("ytcp-comment-thread")[tIdx];
       if (!thread) return -1;
-      const qAll = (root: Element, sel: string): Element[] => {
-        const found: Element[] = [];
-        const seen = new Set<Element>();
-        const walk = (node: Element | ShadowRoot) => {
-          for (const el of Array.from(node.querySelectorAll(sel))) {
-            if (!seen.has(el)) {
-              seen.add(el);
-              found.push(el);
-            }
-          }
-          for (const ch of Array.from(node.querySelectorAll("*"))) {
-            const sr = (ch as unknown as { shadowRoot?: ShadowRoot | null }).shadowRoot;
-            if (sr) walk(sr);
-          }
-        };
-        walk(root);
+      const qAll = (root: Element | ShadowRoot, sel: string): Element[] => {
+        const found = Array.from(root.querySelectorAll(sel));
+        for (const el of Array.from(root.querySelectorAll("*"))) {
+          if (el.shadowRoot) found.push(...qAll(el.shadowRoot, sel));
+        }
         return found;
       };
+      const flat = (value: string | null | undefined) => (value ?? "").replace(/\s+/g, " ").trim();
+      const name = (value: string) => flat(value).replace(/^@+/, "").toLowerCase();
       const repliesContainer = qAll(thread, "ytcp-comment-replies-section, #replies")[0];
       const childEls = repliesContainer
         ? qAll(repliesContainer, "ytcp-comment")
         : qAll(thread, "#replies ytcp-comment, ytcp-comment-replies-section ytcp-comment");
-      for (let i = 0; i < childEls.length; i += 1) {
-        const html = childEls[i].innerHTML;
-        if (replyId && !replyId.startsWith("cmt_") && !replyId.startsWith("r_") && html.includes(`lc=${replyId}`)) {
-          return i;
+      // Ids that Vespera made up itself cannot be looked for on the page.
+      const madeUp = !replyId || /^(cmt_|r_|local_)/.test(replyId);
+      const linksToId = new RegExp(`[?&]lc=${replyId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_.-])`);
+
+      const hits = childEls.flatMap((child, index) => {
+        if (!madeUp) {
+          return qAll(child, 'a[href*="lc="]').some(a => linksToId.test(a.getAttribute("href") ?? "")) ? [index] : [];
         }
-      }
-      for (let i = 0; i < childEls.length; i += 1) {
-        const txt = (childEls[i].textContent ?? "").replace(/\s+/g, " ").toLowerCase();
-        if (txt.includes(snippetLow) && (!authorLow || txt.includes(authorLow))) {
-          return i;
-        }
-      }
-      return -1;
+        const shownAuthor = name(qAll(child, "#author-text, a#author-text, .author-text")[0]?.textContent ?? "");
+        const shownText = flat(qAll(child, "#content-text, yt-formatted-string#content-text, .comment-text")[0]?.textContent);
+        const sameText = shownText === text || (text.length >= 1200 && shownText.startsWith(text));
+        return authors.map(name).includes(shownAuthor) && sameText ? [index] : [];
+      });
+      return hits.length === 1 ? hits[0]! : hits.length === 0 ? -1 : -2;
     },
-    { tIdx: threadIndex, replyId: reply.id, snippetLow: snippet, authorLow: authorLower },
+    {
+      tIdx: threadIndex,
+      replyId: reply.id,
+      authors: [reply.authorName, reply.authorHandle].filter((value): value is string => Boolean(value)),
+      text: reply.text.replace(/\s+/g, " ").trim(),
+    },
   );
 }
 
@@ -1550,6 +1754,25 @@ async function readYouTubeReactionState(
   };
 }
 
+/** Likes or unlikes, never a blind toggle. Returns whether it had to click. */
+export async function setTikTokLike(
+  page: Page,
+  comment: ChannelComment,
+  row: TikTokCommentRow,
+  wanted: boolean,
+): Promise<boolean> {
+  if (row.liked === undefined) {
+    throw new Error("TikTok does not show whether this comment is liked, so nothing was clicked. Like it on TikTok.");
+  }
+  if (row.liked === wanted) return false;
+  await page.locator('[data-vsp-target="like"]').click({ timeout: 6_000 });
+  for (let waited = 0; (await findTikTokComment(page, comment, "like")).liked !== wanted; waited += 500) {
+    if (waited >= 5_000) throw new Error("TikTok did not confirm the like. Check the comment on TikTok.");
+    await page.waitForTimeout(500);
+  }
+  return true;
+}
+
 export async function reactToChannelComment(
   store: VesperaStore,
   commentId: string,
@@ -1581,6 +1804,9 @@ export async function reactToChannelComment(
 
   let likedByOwner = targetReply ? targetReply.likedByOwner : comment.likedByOwner;
   let heartedByOwner = targetReply ? targetReply.heartedByOwner : comment.heartedByOwner;
+  // What the button in Vespera asks for. The platform may be there already, and then nothing is clicked.
+  const wanted = !(action === "like" ? likedByOwner : heartedByOwner);
+  let clicked = true;
 
   await withChannelProfileLock(channel.profileDir, async () => {
     const ctx = await launchChannelEdge(channel.profileDir, false);
@@ -1602,6 +1828,9 @@ export async function reactToChannelComment(
             idx = await locateYouTubeThreadIndex(page, comment);
           }
         }
+        if (idx === -2) {
+          throw new Error("Several comments in YouTube Studio look the same. Nothing was clicked.");
+        }
         if (idx < 0) {
           throw new Error("Could not find this comment in YouTube Studio inbox.");
         }
@@ -1612,7 +1841,7 @@ export async function reactToChannelComment(
           const childLocator = await ensureYouTubeRepliesExpanded(page, thread);
           const replyIdx = await locateYouTubeReplyIndex(page, idx, targetReply);
           if (replyIdx < 0) {
-            throw new Error("Could not find the target reply inside this YouTube comment thread.");
+            throw new Error("Could not find the target reply inside this YouTube comment thread. Nothing was clicked.");
           }
           actionScope = childLocator.nth(replyIdx);
         }
@@ -1635,95 +1864,102 @@ export async function reactToChannelComment(
 
         await btn.waitFor({ state: "visible", timeout: 6000 });
         const prevState = await readYouTubeReactionState(actionScope, action);
-        const expectedActive = !prevState.active;
-
-        const tracker = attachYouTubeMutationTracker(page, "react");
-        const clickStartedAt = Date.now();
-        let domChanged = false;
-        let finalState = prevState;
-        try {
-          await btn.click({ timeout: 6000 });
-          const deadline = Date.now() + 10_000;
-          while (Date.now() < deadline) {
-            await tracker.assertHealthy();
-            finalState = await readYouTubeReactionState(actionScope, action);
-            if (
-              finalState.active !== prevState.active ||
-              finalState.ariaLabel !== prevState.ariaLabel ||
-              finalState.ariaPressed !== prevState.ariaPressed
-            ) {
-              domChanged = true;
-            }
-            if (tracker.state.mutationSuccessCount > 0 && domChanged) {
-              break;
-            }
-            if ((tracker.state.mutationSuccessCount > 0 || domChanged) && Date.now() + 3000 > deadline) {
-              break;
-            }
-            await page.waitForTimeout(250);
-          }
-
-          if (tracker.state.mutationSuccessCount === 0 && !domChanged) {
-            throw new Error(
-              `YouTube Studio did not confirm comment ${action} (button state did not change).`,
-            );
-          }
-
-          // Wait through YouTube Studio's async risk/reauth attestation chain and second perform_comment_action RPC.
-          await tracker.waitUntilSettled(clickStartedAt);
-          finalState = await readYouTubeReactionState(actionScope, action);
-        } finally {
-          tracker.detach();
+        if (!prevState.active && prevState.ariaLabel === null && prevState.ariaPressed === null) {
+          throw new Error(`YouTube Studio does not show whether this comment has your ${action}, so nothing was clicked.`);
         }
+        const expectedActive = wanted;
+        let resolvedActive = prevState.active;
+        clicked = prevState.active !== wanted;
+        if (clicked) {
 
-        let resolvedActive =
-          finalState.active !== prevState.active ? finalState.active : expectedActive;
+          const tracker = attachYouTubeMutationTracker(page, "react");
+          const clickStartedAt = Date.now();
+          let domChanged = false;
+          let finalState = prevState;
+          try {
+            await btn.click({ timeout: 6000 });
+            const deadline = Date.now() + 10_000;
+            while (Date.now() < deadline) {
+              await tracker.assertHealthy();
+              finalState = await readYouTubeReactionState(actionScope, action);
+              if (
+                finalState.active !== prevState.active ||
+                finalState.ariaLabel !== prevState.ariaLabel ||
+                finalState.ariaPressed !== prevState.ariaPressed
+              ) {
+                domChanged = true;
+              }
+              if (tracker.state.mutationSuccessCount > 0 && domChanged) {
+                break;
+              }
+              if ((tracker.state.mutationSuccessCount > 0 || domChanged) && Date.now() + 3000 > deadline) {
+                break;
+              }
+              await page.waitForTimeout(250);
+            }
 
-        // Authoritative post-reload readback inside the same Studio session before updating local SQLite.
-        await page.reload({ waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => {});
-        await page
-          .locator("ytcp-comment-thread, #empty-state-message")
-          .first()
-          .waitFor({ state: "attached", timeout: 10_000 })
-          .catch(() => {});
-        await page.waitForTimeout(1500);
-
-        let reloadedIdx = await locateYouTubeThreadIndex(page, comment);
-        if (reloadedIdx < 0) {
-          if (await clearYouTubeUnengagedFilterIfNeeded(page)) {
-            reloadedIdx = await locateYouTubeThreadIndex(page, comment);
-          }
-        }
-
-        let verifiedAfterReload = false;
-        if (reloadedIdx >= 0) {
-          const reloadedThread = page.locator("ytcp-comment-thread").nth(reloadedIdx);
-          let reloadedScope: Locator | null = reloadedThread.locator("ytcp-comment").first();
-          if (targetReply) {
-            const reloadedChildren = await ensureYouTubeRepliesExpanded(page, reloadedThread);
-            const reloadedReplyIdx = await locateYouTubeReplyIndex(page, reloadedIdx, targetReply);
-            reloadedScope = reloadedReplyIdx >= 0 ? reloadedChildren.nth(reloadedReplyIdx) : null;
-          }
-          if (reloadedScope) {
-            const reloadedState = await readYouTubeReactionState(reloadedScope, action);
-            verifiedAfterReload = true;
-            if (reloadedState.active !== expectedActive) {
+            if (tracker.state.mutationSuccessCount === 0 && !domChanged) {
               throw new Error(
-                `YouTube Studio did not persist the comment ${action} after reload. Please retry or open the comment directly on YouTube.`,
+                `YouTube Studio did not confirm comment ${action} (button state did not change).`,
               );
             }
-            resolvedActive = reloadedState.active;
-          }
-        }
 
-        if (!verifiedAfterReload) {
-          const strongNetworkProof =
-            tracker.state.mutationSuccessCount >= 2 ||
-            (!tracker.state.attestationSeen && tracker.state.mutationSuccessCount >= 1);
-          if (!strongNetworkProof) {
-            throw new Error(
-              `YouTube Studio did not confirm persisted comment ${action} after attestation and reload.`,
-            );
+            // Wait through YouTube Studio's async risk/reauth attestation chain and second perform_comment_action RPC.
+            await tracker.waitUntilSettled(clickStartedAt);
+            finalState = await readYouTubeReactionState(actionScope, action);
+          } finally {
+            tracker.detach();
+          }
+
+          resolvedActive =
+            finalState.active !== prevState.active ? finalState.active : expectedActive;
+
+          // Authoritative post-reload readback inside the same Studio session before updating local SQLite.
+          await page.reload({ waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => {});
+          await page
+            .locator("ytcp-comment-thread, #empty-state-message")
+            .first()
+            .waitFor({ state: "attached", timeout: 10_000 })
+            .catch(() => {});
+          await page.waitForTimeout(1500);
+
+          let reloadedIdx = await locateYouTubeThreadIndex(page, comment);
+          if (reloadedIdx < 0) {
+            if (await clearYouTubeUnengagedFilterIfNeeded(page)) {
+              reloadedIdx = await locateYouTubeThreadIndex(page, comment);
+            }
+          }
+
+          let verifiedAfterReload = false;
+          if (reloadedIdx >= 0) {
+            const reloadedThread = page.locator("ytcp-comment-thread").nth(reloadedIdx);
+            let reloadedScope: Locator | null = reloadedThread.locator("ytcp-comment").first();
+            if (targetReply) {
+              const reloadedChildren = await ensureYouTubeRepliesExpanded(page, reloadedThread);
+              const reloadedReplyIdx = await locateYouTubeReplyIndex(page, reloadedIdx, targetReply);
+              reloadedScope = reloadedReplyIdx >= 0 ? reloadedChildren.nth(reloadedReplyIdx) : null;
+            }
+            if (reloadedScope) {
+              const reloadedState = await readYouTubeReactionState(reloadedScope, action);
+              verifiedAfterReload = true;
+              if (reloadedState.active !== expectedActive) {
+                throw new Error(
+                  `YouTube Studio did not persist the comment ${action} after reload. Please retry or open the comment directly on YouTube.`,
+                );
+              }
+              resolvedActive = reloadedState.active;
+            }
+          }
+
+          if (!verifiedAfterReload) {
+            const strongNetworkProof =
+              tracker.state.mutationSuccessCount >= 2 ||
+              (!tracker.state.attestationSeen && tracker.state.mutationSuccessCount >= 1);
+            if (!strongNetworkProof) {
+              throw new Error(
+                `YouTube Studio did not confirm persisted comment ${action} after attestation and reload.`,
+              );
+            }
           }
         }
 
@@ -1733,14 +1969,9 @@ export async function reactToChannelComment(
           heartedByOwner = resolvedActive;
         }
       } else {
-        await page.goto("https://www.tiktok.com/tiktokstudio/comment", { waitUntil: "domcontentloaded", timeout: 35_000 });
-        await page.waitForTimeout(2200);
-        const snippet = comment.text.slice(0, 40);
-        const row = page.locator('[data-e2e*="comment"], [class*="CommentItem"]', { hasText: snippet }).first();
-        await row.waitFor({ state: "visible", timeout: 8000 });
-        await row.locator('button[aria-label*="Like" i], [data-e2e*="like"]').first().click({ timeout: 6000 });
-        await page.waitForTimeout(900);
-        likedByOwner = !comment.likedByOwner;
+        const row = await openTikTokComment(page, comment, "like");
+        clicked = await setTikTokLike(page, comment, row, wanted);
+        likedByOwner = wanted;
       }
     } finally {
       await ctx.close();
@@ -1749,7 +1980,7 @@ export async function reactToChannelComment(
   });
 
   if (targetReply) {
-    const likeDelta = action === "like" ? (likedByOwner ? 1 : -1) : 0;
+    const likeDelta = action === "like" && clicked ? (likedByOwner ? 1 : -1) : 0;
     return store.recordCommentReplyReaction(comment.id, targetReply.id, {
       likedByOwner,
       heartedByOwner,
@@ -1757,7 +1988,7 @@ export async function reactToChannelComment(
     })!;
   }
 
-  const likeDelta = action === "like" ? (likedByOwner ? 1 : -1) : 0;
+  const likeDelta = action === "like" && clicked ? (likedByOwner ? 1 : -1) : 0;
   return store.recordCommentReaction(comment.id, {
     likedByOwner,
     heartedByOwner,

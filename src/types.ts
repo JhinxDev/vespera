@@ -95,18 +95,25 @@ export interface AutomationSettings {
   sessionWatchdogHours: number;
   sessionWatchdogLastAt?: string;
   sessionWatchdogLastSummary?: string;
+  /** Set while the last run of that background job failed. */
+  sessionWatchdogLastError?: string;
   analyticsAutoSyncEnabled: boolean;
   analyticsAutoSyncHours: number;
   analyticsAutoSyncLastAt?: string;
+  analyticsAutoSyncLastError?: string;
   rssAutoSyncEnabled: boolean;
   rssAutoSyncMinutes: number;
   rssAutoSyncLastAt?: string;
+  rssAutoSyncLastError?: string;
   commentsAutoSyncEnabled: boolean;
   commentsAutoSyncMinutes: number;
   commentsAutoSyncLastAt?: string;
+  commentsAutoSyncLastError?: string;
   /** Posts that came due while Vespera was off for longer than this are held. */
   holdAfterOfflineMinutes: number;
 }
+
+export type MaintenanceStep = "rss" | "watchdog" | "analytics" | "comments";
 
 /** The last time Vespera was off for longer than the limit. */
 export interface OfflineBreak {
@@ -419,6 +426,17 @@ export interface ChannelPlatformAnalytics {
   syncOk: boolean;
 }
 
+/** What the platform's own list of posts says about an account. */
+export interface AccountCheck {
+  channelId: string;
+  platform: string;
+  checkedAt: string;
+  /** Posts that Vespera has as published, but that the platform does not list. */
+  missing: Array<{ jobId: string; title: string; publishAt: string }>;
+  /** Such as "TikTok shows 0 views on all 8 videos". */
+  note?: string;
+}
+
 export interface ChannelAnalyticsGroup {
   channelId: string;
   channelName: string;
@@ -438,6 +456,8 @@ export interface ChannelAnalyticsGroup {
   publishedEpisodes: number;
   attentionEpisodes?: number;
   failedJobs: number;
+  /** Waiting posts whose account is switched off. The other counts leave them out. */
+  pausedCount: number;
   nextPublishAt?: string;
   activePlatformCount: number;
   pausedPlatformCount: number;
@@ -603,6 +623,9 @@ export interface YouTubeMonetizationProgress {
   viewsPerDay: number;
   estDaysTo1000Subs?: number;
   estDaysTo10MShorts?: number;
+  /** Why there is no forecast. */
+  estDaysTo1000SubsReason?: string;
+  estDaysTo10MShortsReason?: string;
   twoStepEnabled?: boolean;
   noActiveStrikes?: boolean;
   countryNotSet?: boolean;
@@ -624,14 +647,22 @@ export interface SeriesCohortSummary {
   lastDate: string;
 }
 
-export interface CommentInboxSummary {
+export interface CommentChannelCounts {
+  totalCount: number;
   unreadCount: number;
-  unreadNeedsReplyCount: number;
+  /** No reply from the channel and not marked as done, read or not. */
   needsReplyCount: number;
+  repliedCount: number;
   handledCount: number;
   dismissedCount: number;
-  totalCount: number;
+}
+
+export interface CommentInboxSummary extends CommentChannelCounts {
+  /** Needs a reply and is new. */
+  unreadNeedsReplyCount: number;
   lastSyncedAt?: string;
+  /** By channel id, whatever channel the other counts are for. */
+  byChannel: Record<string, CommentChannelCounts>;
 }
 
 export interface VideoIntelligenceReport {

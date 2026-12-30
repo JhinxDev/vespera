@@ -8,6 +8,7 @@ import { type CliRequest, describeCommand, describeCommands, parseArgs } from ".
 import { resolveRuntimeConfig } from "./config.js";
 import { VesperaStore } from "./db.js";
 import { changeHeldPosts, describeHeldPosts, getHeldPosts, getHeldPostsHint } from "./held-posts.js";
+import { checkWebUrl, describePausedPosts } from "./http/post-rules.js";
 import { LiveBrowserManager } from "./live-browser.js";
 import { startMcpStdioServer } from "./mcp.js";
 import { getOAuthProviderStatus } from "./oauth.js";
@@ -27,8 +28,9 @@ function runHeldPostsCommand(store: VesperaStore, { command, positional: ids, fl
   try {
     if (command === "held") {
       const report = getHeldPosts(store);
+      const pausedCount = store.countPausedJobs(["held"]);
       if (asJson) {
-        console.log(JSON.stringify({ ok: true, ...report }, null, 2));
+        console.log(JSON.stringify({ ok: true, ...report, pausedCount }, null, 2));
         return;
       }
       if (report.count === 0) {
@@ -36,6 +38,7 @@ function runHeldPostsCommand(store: VesperaStore, { command, positional: ids, fl
         return;
       }
       console.log(`${describeHeldPosts(report.count)}\n`);
+      if (pausedCount > 0) console.log(`${describePausedPosts(pausedCount, "these posts")}\n`);
       for (const job of report.jobs) {
         console.log(`${job.id}  ${job.publishAt}  ${job.channelId}/${job.platform}  ${job.title}`);
       }
@@ -134,12 +137,13 @@ async function main() {
         console.warn(`[startup] Recovered ${recovered.length} stale 'running' job(s) to needs_human_action.`);
       }
       scheduler.start(60_000);
-      const { enabled, dueCount, overdueCount, heldCount } = scheduler.status();
+      const { enabled, dueCount, overdueCount, heldCount, pausedCount } = scheduler.status();
       console.log(`Vespera running at http://${config.host}:${config.port}`);
       console.log(`Data directory: ${config.dataDir}`);
       console.log(
         `Scheduler: ${enabled ? "ENABLED" : "PAUSED"} (${dueCount} due, ${overdueCount} overdue, ${heldCount} on hold)`,
       );
+      if (pausedCount > 0) console.log(describePausedPosts(pausedCount));
     });
     return;
   }
@@ -176,6 +180,7 @@ async function main() {
       }
       targetUrl = edgeAdapter.resolveConnectionUrls(firstConn).loginUrl;
     }
+    targetUrl = checkWebUrl("url", targetUrl);
     console.log(`Opening persistent profile for '${channel.id}' at ${targetUrl}. Close the Edge window when finished.`);
     const res = await edgeAdapter.openPlatformConnect(channel, targetUrl, { waitForClose: true });
     console.log(JSON.stringify({ ok: true, channelId: channel.id, ...res }, null, 2));
@@ -321,8 +326,10 @@ async function main() {
   }
 
   const probeLiveBrowser = new LiveBrowserManager();
+  const summary = store.statusSummary();
   console.log(JSON.stringify({
-    summary: store.statusSummary(),
+    summary,
+    ...(summary.pausedJobs > 0 && { note: describePausedPosts(summary.pausedJobs) }),
     oauth: getOAuthProviderStatus(),
     liveBrowserEngine: probeLiveBrowser.getEngine(),
     channels: store.listChannels().map(c => ({

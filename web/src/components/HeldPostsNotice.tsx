@@ -1,14 +1,25 @@
-import { ChevronDown, CirclePause, Film } from "lucide-react";
+import { ChevronDown, CirclePause } from "lucide-react";
 import { useId, useMemo, useState, type ReactNode } from "react";
 import { api, formatRelativeDateLabel, formatTime12h } from "../api";
 import { usePauseAfterChange } from "../doubleClick";
-import { countPosts, describeCancel, groupJobsByVideo } from "../jobGroups";
+import { countPosts, describeCancel, groupJobsByVideo, isPausedJob, listActiveAccounts } from "../jobGroups";
 import type { BootstrapPayload, OfflineBreak, PublishJob } from "../types";
 import { closeQuestion, ConfirmQuestion, primaryButton, secondaryButton } from "./ConfirmQuestion";
 import { PlatformIcon } from "./PlatformIcon";
+import { Thumb } from "./Thumb";
 import type { NotifyFn, ToastTone } from "./ToastStack";
 
 export const HELD_POSTS_ID = "held-posts";
+
+/**
+ * The posts the notice is about. Posts on a switched-off account wait for nothing, so when only those are on
+ * hold there is no notice; Overview and Queue show them as paused.
+ */
+export function heldPostsToReview(data: BootstrapPayload): PublishJob[] {
+  const held = data.jobs.filter(job => job.status === "held");
+  const active = listActiveAccounts(data.channels);
+  return held.every(job => isPausedJob(job, active)) ? [] : held;
+}
 
 function formatMoment(iso: string): string {
   return new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
@@ -16,11 +27,12 @@ function formatMoment(iso: string): string {
 
 function describeBreak(held: PublishJob[], lastBreak?: OfflineBreak): string {
   const isOne = held.length === 1;
-  // Posts from an earlier break can still be on hold, so name the times only when they fit all of them.
-  if (!lastBreak || held.some(job => (job.heldAt ?? "") < lastBreak.endedAt)) {
+  // Posts from an earlier break or from an account that was off can be on hold too. Name the times only when
+  // they fit all of them.
+  if (!lastBreak || held.some(job => job.heldAt !== lastBreak.endedAt)) {
     return isOne
-      ? "It was overdue when Vespera came back, so it did not go out by itself."
-      : "They were overdue when Vespera came back, so they did not go out by themselves.";
+      ? "It was due while Vespera or its account was off, so it did not go out by itself."
+      : "They were due while Vespera or their account was off, so they did not go out by themselves.";
   }
   const outcome = `so it held ${isOne ? "this post" : "these posts"} instead of publishing ${isOne ? "it" : "them"} late.`;
   const end = formatMoment(lastBreak.endedAt);
@@ -45,7 +57,7 @@ function describeRelease(jobs: PublishJob[], data: BootstrapPayload): string {
   const goingOut = jobs.filter(job => isDue(job) && !isAccountPaused(job, data.channels)).length;
   if (goingOut === 0) return "Nothing goes out yet: the time has not come, or the account is paused.";
   if (!data.scheduler?.enabled) {
-    return `Auto-Post is paused, so ${isOne ? "it waits" : "they wait"} in the queue until you turn it on or click Run Due.`;
+    return `Auto-Post is paused, so ${isOne ? "it waits" : "they wait"} in the queue until you turn it on or click Run due posts.`;
   }
   const when = goingOut === 1 ? "within a few minutes" : "one after another, starting within a few minutes";
   const check = `Make sure ${isOne ? "it is" : "they are"} not public yet.`;
@@ -211,7 +223,7 @@ export function HeldPostsNotice({
 }: HeldPostsNoticeProps) {
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
 
-  const held = useMemo(() => data.jobs.filter(job => job.status === "held"), [data.jobs]);
+  const held = useMemo(() => heldPostsToReview(data), [data]);
   const videos = useMemo(
     () => groupJobsByVideo(held).sort((a, b) => a.publishAt.localeCompare(b.publishAt)),
     [held],
@@ -251,32 +263,25 @@ export function HeldPostsNotice({
       aria-labelledby={`${HELD_POSTS_ID}-title`}
       className="mb-3 overflow-hidden rounded-xl border border-[var(--status-violet)]/40 bg-[var(--bg-surface)] text-[13px]"
     >
-      <div className="bg-[var(--status-violet)]/8 px-4 py-3">
-        <div className="flex items-center gap-3">
-          <CirclePause className="h-4 w-4 shrink-0 text-[var(--status-violet)]" aria-hidden="true" />
-          <h2 id={`${HELD_POSTS_ID}-title`} className="min-w-0 flex-1 text-sm font-semibold text-[var(--text-primary)]">
-            {countPosts(held.length)} on hold
-          </h2>
-          <button
-            type="button"
-            onClick={onToggle}
-            aria-expanded={open}
-            aria-controls={`${HELD_POSTS_ID}-list`}
-            className="vsp-transition -my-1 -mr-1.5 inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            {open ? "Hide" : "Show"}
-            <ChevronDown className={`vsp-transition h-4 w-4 ${open ? "rotate-180" : ""}`} aria-hidden="true" />
-          </button>
-        </div>
-        {open && (
-          <p className="mt-1.5 max-w-[80ch] leading-relaxed text-[var(--text-secondary)] sm:pl-7">
-            {describeBreak(held, data.scheduler?.lastBreak)} If you restored a backup,{" "}
-            {held.length === 1 ? "it" : "they"} may be public already, and posts planned for later may be out of date.
-          </p>
-        )}
+      <div className="flex items-center gap-3 bg-[var(--status-violet)]/8 px-4 py-2">
+        <CirclePause className="h-4 w-4 shrink-0 text-[var(--status-violet)]" aria-hidden="true" />
+        <p className="min-w-0 flex-1 text-[var(--text-secondary)]">
+          <strong id={`${HELD_POSTS_ID}-title`} className="font-semibold text-[var(--text-primary)]">
+            {countPosts(held.length)} on hold.
+          </strong>{" "}
+          {held.length === 1 ? "Its time has" : "Their time has"} passed, so you decide what happens.
+        </p>
+        <button type="button" onClick={onToggle} aria-expanded={open} aria-controls={`${HELD_POSTS_ID}-list`} className="vsp-button shrink-0">
+          {open ? "Hide" : "Review"}
+          <ChevronDown className={`vsp-transition h-4 w-4 ${open ? "rotate-180" : ""}`} aria-hidden="true" />
+        </button>
       </div>
 
       <div id={`${HELD_POSTS_ID}-list`} hidden={!open}>
+        <p className="max-w-[90ch] px-4 py-2.5 leading-relaxed text-[var(--text-secondary)]">
+          {describeBreak(held, data.scheduler?.lastBreak)} If you restored a backup,{" "}
+          {held.length === 1 ? "it" : "they"} may be public already, and posts planned for later may be out of date.
+        </p>
         <ul className="grid max-h-[22rem] grid-cols-1 gap-px overflow-y-auto border-y border-[var(--border-subtle)] bg-[var(--border-subtle)] xl:grid-cols-2">
           {videos.map(video => {
             const chosen = video.jobs.filter(job => selectedIds.has(job.id)).length;
@@ -292,21 +297,15 @@ export function HeldPostsNotice({
                       if (box) box.indeterminate = chosen > 0 && chosen < video.jobs.length;
                     }}
                     onChange={e => select(video.jobs, e.target.checked)}
-                    className="mt-0.5 h-4 w-4 accent-[var(--accent-primary)]"
+                    className="mt-0.5 h-5 w-5 accent-[var(--accent-primary)]"
                   />
-                  <span className="flex h-12 w-8 items-center justify-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-black/40">
-                    {cover ? (
-                      <img src={`/api/media/thumb/${cover.id}`} alt="" className="h-full w-full object-cover" />
-                    ) : (
-                      <Film className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
-                    )}
-                  </span>
+                  <Thumb jobId={(cover ?? video.primaryJob).id} hasImage={Boolean(cover)} width={32} height={48} />
                 </label>
                 <div className="min-w-0 flex-1">
                   <button
                     type="button"
                     onClick={() => onSelectJob(video.primaryJob)}
-                    className="line-clamp-2 text-left text-sm font-semibold text-[var(--text-primary)] hover:underline"
+                    className="vsp-tap line-clamp-2 min-h-7 text-left text-sm font-semibold text-[var(--text-primary)] hover:underline"
                   >
                     {video.title}
                   </button>
@@ -332,7 +331,7 @@ export function HeldPostsNotice({
                       return (
                         <label
                           key={job.id}
-                          className="vsp-transition inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] has-checked:border-[var(--accent-primary)] has-checked:text-[var(--text-primary)]"
+                          className="vsp-transition vsp-tap inline-flex min-h-7 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] has-checked:border-[var(--accent-primary)] has-checked:text-[var(--text-primary)]"
                         >
                           <input
                             type="checkbox"
@@ -363,7 +362,7 @@ export function HeldPostsNotice({
               place?.focus({ preventScroll: true });
             }}
           >
-            <label className="flex cursor-pointer items-center gap-2.5 text-[var(--text-primary)]">
+            <label className="vsp-tap flex min-h-7 cursor-pointer items-center gap-2.5 text-[var(--text-primary)]">
               <input
                 type="checkbox"
                 checked={selected.length === held.length}

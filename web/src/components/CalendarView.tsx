@@ -1,532 +1,158 @@
-import { CalendarDays, ChevronLeft, ChevronRight, Eye, Film, Plus } from "lucide-react";
-import { useMemo, useState } from "react";
-import { formatTime12h, statusColorClasses } from "../api";
-import {
-  buildVideoMetricIndex,
-  formatCompactMetric,
-  groupJobsByVideo,
-  jobStatusLabel,
-  resolveGroupPerformance,
-  statusDotClass,
-  type VideoGroup,
-} from "../jobGroups";
-import type { BootstrapPayload, PlatformDefinition, PublishJob } from "../types";
-import { PlatformIcon } from "./PlatformIcon";
+import { Plus } from "lucide-react";
+import { useMemo, useState, useSyncExternalStore } from "react";
+import { buildVideoMetricIndex, groupJobsByVideo, listActiveAccounts, resolveGroupPerformance } from "../jobGroups";
+import type { BootstrapPayload, PublishJob } from "../types";
+import { CalendarToolbar, type CalendarMode } from "./calendar/CalendarToolbar";
+import { addDays, dayLabel, mondayOf, monthOf, todayFor, videosByDate, weekDates, weekLabel } from "./calendar/days";
+import { DayBlock, DayVideos, type DayContext } from "./calendar/DayVideos";
+import { MonthGrid } from "./calendar/MonthGrid";
+import { Dialog } from "./Dialog";
+import { EmptyState } from "./EmptyState";
 
 interface Props {
   data: BootstrapPayload;
   activeChannelId: string;
-  onSelectChannel: (channelId: string) => void;
   onSelectJob: (job: PublishJob) => void;
   onOpenNewPost: (defaultDate?: string) => void;
 }
 
-function addDaysIso(startIso: string, days: number): string {
-  const [y, m, d] = startIso.split("-").map(Number);
-  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
-  dt.setUTCDate(dt.getUTCDate() + days);
-  return dt.toISOString().slice(0, 10);
+/** Below this width the month is a list of days. */
+const GRID_QUERY = "(min-width: 1024px)";
+
+function useMediaQuery(query: string): boolean {
+  return useSyncExternalStore(
+    listener => {
+      const media = window.matchMedia(query);
+      media.addEventListener("change", listener);
+      return () => media.removeEventListener("change", listener);
+    },
+    () => window.matchMedia(query).matches,
+  );
 }
 
-function getMondayIso(isoDate: string): string {
-  const [y, m, d] = isoDate.split("-").map(Number);
-  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
-  const dow = dt.getUTCDay(); // 0=Sun..6=Sat
-  const offset = dow === 0 ? -6 : 1 - dow;
-  dt.setUTCDate(dt.getUTCDate() + offset);
-  return dt.toISOString().slice(0, 10);
-}
+export function CalendarView({ data, activeChannelId, onSelectJob, onOpenNewPost }: Props) {
+  const [mode, setMode] = useState<CalendarMode>("week");
+  const [offset, setOffset] = useState(0);
+  const [platform, setPlatform] = useState("all");
+  const [withCancelled, setWithCancelled] = useState(false);
+  const [showEarlier, setShowEarlier] = useState(false);
+  const [openDay, setOpenDay] = useState<string | null>(null);
+  const hasRoomForGrid = useMediaQuery(GRID_QUERY);
 
-function formatDayHeading(isoDate: string): { dow: string; label: string } {
-  const [y, m, d] = isoDate.split("-").map(Number);
-  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
-  return {
-    dow: dt.toLocaleDateString("en-US", { weekday: "short", timeZone: "UTC" }),
-    label: dt.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" }),
+  const channelById = useMemo(() => new Map(data.channels.map(channel => [channel.id, channel])), [data.channels]);
+  const platformById = useMemo(() => new Map(data.platforms.map(item => [item.id, item])), [data.platforms]);
+  const jobs = useMemo(
+    () =>
+      data.jobs.filter(
+        job =>
+          (activeChannelId === "all" || job.channelId === activeChannelId) &&
+          (platform === "all" || job.platform === platform),
+      ),
+    [data.jobs, activeChannelId, platform],
+  );
+  const cancelledCount = jobs.filter(job => job.status === "cancelled").length;
+  const groups = useMemo(() => {
+    const shown = withCancelled ? jobs : jobs.filter(job => job.status !== "cancelled");
+    return groupJobsByVideo(shown, listActiveAccounts(data.channels));
+  }, [jobs, withCancelled, data.channels]);
+  const videos = useMemo(
+    () => videosByDate(groups, id => channelById.get(id)?.timezone),
+    [groups, channelById],
+  );
+  const performanceByKey = useMemo(() => {
+    const index = buildVideoMetricIndex(data.analytics.videos);
+    return new Map(groups.map(group => [group.key, resolveGroupPerformance(group, index)]));
+  }, [groups, data.analytics.videos]);
+
+  const today = todayFor(data.channels);
+  const monday = addDays(mondayOf(today), offset * 7);
+  const month = monthOf(today, offset);
+  const context: DayContext = {
+    today,
+    channelById,
+    platformById,
+    performance: performanceByKey,
+    withCancelled,
+    onOpen: onSelectJob,
+    onAdd: onOpenNewPost,
   };
-}
+  const goTo = (nextMode: CalendarMode, nextOffset: number) => {
+    setMode(nextMode);
+    setOffset(nextOffset);
+    setShowEarlier(false);
+  };
 
-function formatWeekRangeLabel(startIso: string, endIso: string): string {
-  const start = formatDayHeading(startIso);
-  const end = formatDayHeading(endIso);
-  const year = endIso.slice(0, 4);
-  return `${start.label} - ${end.label}, ${year}`;
-}
-
-const WEEKDAY_HEADERS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-
-export function CalendarView({ data, activeChannelId, onSelectChannel, onSelectJob, onOpenNewPost }: Props) {
-  const [platformFilter, setPlatformFilter] = useState<string>("all");
-  const [viewMode, setViewMode] = useState<"agenda" | "month">("agenda");
-  const [showCancelled, setShowCancelled] = useState(false);
-
-  const todayIso = new Date().toLocaleDateString("en-CA");
-  const currentMondayIso = useMemo(() => getMondayIso(todayIso), [todayIso]);
-
-  const [weekOffset, setWeekOffset] = useState(0);
-  const [monthOffset, setMonthOffset] = useState(0);
-
-  const platformById = useMemo(() => {
-    const map = new Map<string, PlatformDefinition>();
-    for (const p of data.platforms) map.set(p.id, p);
-    return map;
-  }, [data.platforms]);
-
-  const channelNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const c of data.channels) map.set(c.id, c.name);
-    return map;
-  }, [data.channels]);
-
-  const metricIndex = useMemo(
-    () => buildVideoMetricIndex(data.analytics.videos ?? []),
-    [data.analytics.videos],
-  );
-
-  const scopedBaseJobs = useMemo(() => {
-    return data.jobs.filter(job => {
-      if (activeChannelId !== "all" && job.channelId !== activeChannelId) return false;
-      if (platformFilter !== "all" && job.platform !== platformFilter) return false;
-      return true;
-    });
-  }, [data.jobs, activeChannelId, platformFilter]);
-
-  const allScopedGroups = useMemo(() => groupJobsByVideo(scopedBaseJobs), [scopedBaseJobs]);
-
-  const cancelledCount = useMemo(
-    () => allScopedGroups.filter(g => g.hasCancelled).length,
-    [allScopedGroups],
-  );
-
-  const visibleGroups = useMemo(() => {
-    const filtered = showCancelled
-      ? scopedBaseJobs
-      : scopedBaseJobs.filter(j => j.status !== "cancelled");
-    return groupJobsByVideo(filtered);
-  }, [scopedBaseJobs, showCancelled]);
-
-  const episodesByDate = useMemo(() => {
-    const map = new Map<string, VideoGroup[]>();
-    for (const grp of visibleGroups) {
-      const list = map.get(grp.targetDate) ?? [];
-      list.push(grp);
-      map.set(grp.targetDate, list);
-    }
-    for (const list of map.values()) {
-      list.sort((a, b) => a.publishAt.localeCompare(b.publishAt) || a.channelId.localeCompare(b.channelId));
-    }
-    return map;
-  }, [visibleGroups]);
-
-  const weekStart = addDaysIso(currentMondayIso, weekOffset * 7);
-  const weekDates = useMemo(() => Array.from({ length: 7 }, (_, i) => addDaysIso(weekStart, i)), [weekStart]);
-  const weekEnd = weekDates[6] ?? weekStart;
-
-  const monthMeta = useMemo(() => {
-    const [ty, tm] = todayIso.split("-").map(Number);
-    const firstOfMonth = new Date(Date.UTC(ty, (tm || 1) - 1 + monthOffset, 1));
-    const y = firstOfMonth.getUTCFullYear();
-    const m = firstOfMonth.getUTCMonth() + 1;
-    const anchor = `${y}-${String(m).padStart(2, "0")}`;
-    const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
-    const jsDow = firstOfMonth.getUTCDay();
-    const leadingBlanks = jsDow === 0 ? 6 : jsDow - 1;
-    const dates = Array.from({ length: daysInMonth }, (_, i) => `${anchor}-${String(i + 1).padStart(2, "0")}`);
-    const title = firstOfMonth.toLocaleDateString("en-US", { month: "long", year: "numeric", timeZone: "UTC" });
-    return { anchor, title, leadingBlanks, dates };
-  }, [todayIso, monthOffset]);
-
-  const isCurrentPeriod = viewMode === "agenda" ? weekOffset === 0 : monthOffset === 0;
-
-  function renderDayCard(date: string) {
-    const { dow, label } = formatDayHeading(date);
-    const dayVideos = episodesByDate.get(date) ?? [];
-    const isToday = date === todayIso;
-    const perfByKey = new Map(
-      dayVideos.map(g => [g.key, resolveGroupPerformance(g, metricIndex)]),
-    );
-    let dayTotalViews = 0;
-    let dayHasSyncedMetrics = false;
-    for (const g of dayVideos) {
-      const p = perfByKey.get(g.key);
-      if (p) {
-        dayTotalViews += p.views;
-        dayHasSyncedMetrics = true;
-      }
-    }
-
-    return (
-      <section
-        key={date}
-        id={`cal-day-${date}`}
-        className={`vsp-card overflow-hidden ${isToday ? "border-[var(--accent-primary)]/60" : ""}`}
-      >
-        <div className="flex items-center justify-between gap-2 bg-[var(--bg-elevated)]/70 px-4 py-2.5 border-b border-[var(--border-subtle)]">
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
-            <span
-              className={`rounded px-2 py-0.5 font-mono-num text-xs font-bold uppercase ${
-                isToday ? "bg-[var(--accent-primary)] text-white" : "bg-[var(--accent-soft)] text-[var(--accent-hover)]"
-              }`}
-            >
-              {dow}
-            </span>
-            <h3 className="text-sm font-semibold text-[var(--text-primary)] tabular-nums">
-              {label}{isToday ? " · Today" : ""}
-            </h3>
-            <span className="font-mono-num text-xs text-[var(--text-muted)]">
-              {dayVideos.length === 0 ? "Empty" : `${dayVideos.length} vid`}
-            </span>
-            {dayHasSyncedMetrics && (
-              <span className="inline-flex items-center gap-1 rounded bg-emerald-500/12 px-2 py-0.5 font-mono-num text-xs font-semibold text-emerald-300">
-                <Eye className="h-3.5 w-3.5" />
-                {dayTotalViews.toLocaleString()} views
-              </span>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => onOpenNewPost(date)}
-            className="vsp-press inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            Add
-          </button>
-        </div>
-
-        {dayVideos.length > 0 && (
-          <div className="divide-y divide-[var(--border-subtle)]">
-            {dayVideos.map(group => {
-              const perf = perfByKey.get(group.key);
-              const visiblePlatforms = showCancelled ? group.jobs : group.activeJobs;
-              const perfTitle = perf
-                ? perf.breakdown
-                    .map(
-                      b =>
-                        `${platformById.get(b.platform)?.name ?? b.platform}: ${b.views.toLocaleString()} views, ${b.likes} likes${b.retentionPct !== undefined ? `, ${b.retentionPct}% avg viewed` : ""}`,
-                    )
-                    .join(" · ")
-                : "";
-              return (
-                <div
-                  key={group.key}
-                  onClick={() => onSelectJob(group.primaryJob)}
-                  className="vsp-transition flex flex-col sm:flex-row cursor-pointer sm:items-center sm:justify-between gap-2 sm:gap-3 px-4 py-2.5 hover:bg-[var(--bg-hover)]"
-                >
-                  <div className="flex min-w-0 flex-1 items-center gap-3">
-                    <div className="flex h-12 w-8 shrink-0 items-center justify-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-black/50">
-                      {group.primaryJob.coverPath ? (
-                        <img
-                          src={`/api/media/thumb/${group.primaryJob.id}`}
-                          alt=""
-                          className="h-full w-full object-cover"
-                        />
-                      ) : (
-                        <Film className="h-4 w-4 text-[var(--text-muted)]" />
-                      )}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-sm font-semibold text-[var(--text-primary)]">
-                        {group.title}
-                      </div>
-                      <div className="mt-0.5 flex items-center gap-1.5 font-mono-num text-xs text-[var(--text-muted)] truncate">
-                        <span className="font-semibold text-[var(--accent-hover)]">
-                          {channelNameById.get(group.channelId) ?? group.channelId}
-                        </span>
-                        {group.episode && <span>· {group.episode}</span>}
-                        <span>· {formatTime12h(group.publishAt)}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div
-                    className="flex flex-wrap sm:flex-nowrap shrink-0 items-center justify-between sm:justify-end gap-2 pl-11 sm:pl-0"
-                    onClick={e => e.stopPropagation()}
-                  >
-                    {perf && (perf.views > 0 || group.status === "published") && (
-                      <div
-                        title={perfTitle}
-                        className="flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono-num text-xs"
-                      >
-                        <Eye className="h-3.5 w-3.5 text-emerald-400" />
-                        <span className="font-semibold text-emerald-300">
-                          {formatCompactMetric(perf.views)}
-                        </span>
-                        {perf.retentionPct !== undefined && (
-                          <span className="hidden sm:inline text-[var(--text-muted)]">· {Math.round(perf.retentionPct)}%</span>
-                        )}
-                      </div>
-                    )}
-
-                    <div className="flex items-center gap-1">
-                      {visiblePlatforms.map(job => {
-                        const pDef = platformById.get(job.platform);
-                        return (
-                          <button
-                            key={job.id}
-                            type="button"
-                            onClick={() => onSelectJob(job)}
-                            title={`${pDef?.name ?? job.platform} (${job.handle}) · ${jobStatusLabel(job.status)}`}
-                            className="relative rounded p-0.5 hover:bg-[var(--bg-elevated)]"
-                          >
-                            <PlatformIcon platformId={job.platform} platform={pDef} size="sm" />
-                            <span
-                              className={`absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-1 ring-[var(--bg-surface)] ${statusDotClass(job.status)}`}
-                            />
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => onSelectJob(group.primaryJob)}
-                      className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold uppercase ${statusColorClasses(group.status)}`}
-                    >
-                      {group.isOverdue && !group.hasHeld
-                        ? "Overdue"
-                        : group.status === "published"
-                          ? "Live"
-                          : jobStatusLabel(group.status)}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-    );
-  }
+  // On a phone the month lists only days with videos, from today on in the current month.
+  const listed = month.dates.filter(date => videos.has(date) || date === today);
+  const earlier = offset === 0 ? listed.filter(date => date < today) : [];
+  const monthDays = showEarlier ? listed : listed.filter(date => !earlier.includes(date));
 
   return (
-    <div className="space-y-3.5">
-      {/* Slim Toolbar */}
-      <div className="vsp-card flex flex-wrap items-center justify-between gap-2.5 p-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex flex-wrap items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[13px]">
-            <button
-              type="button"
-              onClick={() => onSelectChannel("all")}
-              className={`rounded-md px-3 py-1.5 font-medium ${
-                activeChannelId === "all"
-                  ? "bg-[var(--accent-primary)] text-white font-semibold"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              All
-            </button>
-            {data.channels.map(ch => (
-              <button
-                key={ch.id}
-                type="button"
-                onClick={() => onSelectChannel(ch.id)}
-                className={`rounded-md px-3 py-1.5 font-medium ${
-                  activeChannelId === ch.id
-                    ? "bg-[var(--accent-primary)] text-white font-semibold"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                {ch.name}
-              </button>
-            ))}
-          </div>
+    <div className="@container space-y-3">
+      <CalendarToolbar
+        mode={mode}
+        label={mode === "week" ? weekLabel(monday) : month.title}
+        isCurrent={offset === 0}
+        onMode={next => goTo(next, 0)}
+        onStep={step => goTo(mode, offset + step)}
+        onToday={() => goTo(mode, 0)}
+        platform={platform}
+        platforms={data.platforms.filter(item => item.featuredOrder || item.category === "custom")}
+        onPlatform={setPlatform}
+        cancelledCount={cancelledCount}
+        withCancelled={withCancelled}
+        onCancelled={() => setWithCancelled(value => !value)}
+      />
 
-          <select
-            aria-label="Filter by platform"
-            value={platformFilter}
-            onChange={e => setPlatformFilter(e.target.value)}
-            className="vsp-input rounded-lg px-3 py-1.5 text-[13px]"
-          >
-            <option value="all">All Platforms</option>
-            {data.platforms
-              .filter(p => p.featuredOrder || p.category === "custom")
-              .map(p => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-          </select>
-
-          {cancelledCount > 0 && (
-            <button
-              type="button"
-              onClick={() => setShowCancelled(v => !v)}
-              className={`rounded-lg border px-3 py-1.5 text-[13px] font-medium ${
-                showCancelled
-                  ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-hover)]"
-                  : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              {showCancelled ? `Hide Cancelled (${cancelledCount})` : `Cancelled (${cancelledCount})`}
+      {mode === "week" ? (
+        <div className="gap-3 @3xl:columns-2 @[96rem]:columns-3">
+          {weekDates(monday).map(date => (
+            <DayBlock key={date} date={date} videos={videos.get(date) ?? []} context={context} />
+          ))}
+        </div>
+      ) : hasRoomForGrid ? (
+        <MonthGrid month={month} videos={videos} context={context} onOpenDay={setOpenDay} />
+      ) : (
+        <div>
+          {earlier.length > 0 && (
+            <button type="button" onClick={() => setShowEarlier(value => !value)} className="vsp-button mb-3 w-full">
+              {showEarlier ? "Hide earlier days" : `Show earlier days (${earlier.length})`}
             </button>
           )}
+          {monthDays.length === 0 && <EmptyState title="Nothing planned this month" />}
+          {monthDays.map(date => (
+            <DayBlock key={date} date={date} videos={videos.get(date) ?? []} context={context} />
+          ))}
         </div>
+      )}
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[13px]">
-            <button
-              type="button"
-              onClick={() => (viewMode === "agenda" ? setWeekOffset(w => w - 1) : setMonthOffset(m => m - 1))}
-              aria-label={viewMode === "agenda" ? "Previous week" : "Previous month"}
-              className="rounded-md p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </button>
-            <span className="whitespace-nowrap px-3 font-mono-num text-[13px] font-medium text-[var(--text-secondary)]">
-              {viewMode === "agenda" ? formatWeekRangeLabel(weekStart, weekEnd) : monthMeta.title}
-            </span>
-            <button
-              type="button"
-              onClick={() => (viewMode === "agenda" ? setWeekOffset(w => w + 1) : setMonthOffset(m => m + 1))}
-              aria-label={viewMode === "agenda" ? "Next week" : "Next month"}
-              className="rounded-md p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-            >
-              <ChevronRight className="h-4 w-4" />
-            </button>
-          </div>
-
-          {!isCurrentPeriod && (
+      {openDay && (
+        <Dialog
+          title={dayLabel(openDay)}
+          width="40rem"
+          onClose={() => setOpenDay(null)}
+          footer={
             <button
               type="button"
               onClick={() => {
-                setWeekOffset(0);
-                setMonthOffset(0);
+                setOpenDay(null);
+                onOpenNewPost(openDay);
               }}
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[13px] font-medium text-[var(--accent-hover)] hover:bg-[var(--bg-hover)]"
+              className="vsp-button-primary"
             >
-              Today
+              <Plus aria-hidden="true" className="h-3.5 w-3.5" />
+              New post on this day
             </button>
-          )}
-
-          <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[13px]">
-            <button
-              type="button"
-              onClick={() => setViewMode("agenda")}
-              className={`rounded-md px-3 py-1.5 font-medium ${
-                viewMode === "agenda" ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold" : "text-[var(--text-muted)]"
-              }`}
-            >
-              Week
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode("month")}
-              className={`rounded-md px-3 py-1.5 font-medium ${
-                viewMode === "month" ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold" : "text-[var(--text-muted)]"
-              }`}
-            >
-              Month
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {viewMode === "agenda" ? (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-start">
-          <div className="flex flex-col gap-3 min-w-0">
-            {weekDates.slice(0, 4).map(date => renderDayCard(date))}
-          </div>
-          <div className="flex flex-col gap-3 min-w-0">
-            {weekDates.slice(4, 7).map(date => renderDayCard(date))}
-          </div>
-        </div>
-      ) : (
-        <div className="vsp-card p-4">
-          <div className="mb-3 flex items-center justify-between gap-2 text-sm font-semibold text-[var(--text-secondary)]">
-            <div className="flex items-center gap-2">
-              <CalendarDays className="h-4 w-4 text-[var(--accent-primary)]" />
-              <span>{monthMeta.title}</span>
+          }
+        >
+          {videos.has(openDay) ? (
+            <div className="-mx-5 -my-4">
+              <DayVideos videos={videos.get(openDay) ?? []} context={context} />
             </div>
-            <span className="font-mono-num text-xs font-normal text-[var(--text-muted)]">
-              Grouped by video · views shown on published days
-            </span>
-          </div>
-
-          <div className="mb-2 hidden lg:grid grid-cols-7 gap-2 px-1 text-center font-mono-num text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            {WEEKDAY_HEADERS.map(d => (
-              <div key={d}>{d}</div>
-            ))}
-          </div>
-
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
-            {Array.from({ length: monthMeta.leadingBlanks }).map((_, i) => (
-              <div key={`blank-${i}`} className="hidden lg:block min-h-[120px] rounded-lg border border-dashed border-[var(--border-subtle)]/40 bg-[var(--bg-elevated)]/20" />
-            ))}
-            {monthMeta.dates.map(date => {
-              const eps = episodesByDate.get(date) ?? [];
-              const isToday = date === todayIso;
-              let dayViews = 0;
-              const perfByKey = new Map(
-                eps.map(g => [g.key, resolveGroupPerformance(g, metricIndex)]),
-              );
-              for (const g of eps) {
-                dayViews += perfByKey.get(g.key)?.views ?? 0;
-              }
-              return (
-                <div
-                  key={date}
-                  className={`vsp-subcard min-h-[120px] p-2.5 ${
-                    isToday ? "border-[var(--accent-primary)] bg-[var(--accent-soft)]/35" : ""
-                  }`}
-                >
-                  <div className="mb-1.5 flex items-center justify-between gap-1">
-                    <span className={`font-mono-num text-xs font-semibold ${isToday ? "text-[var(--accent-hover)]" : ""}`}>
-                      {Number(date.slice(8))}
-                      {isToday ? " · Today" : ""}
-                    </span>
-                    <div className="flex items-center gap-1">
-                      {dayViews > 0 && (
-                        <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono-num text-[11px] font-semibold text-emerald-300">
-                          {formatCompactMetric(dayViews)}
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => onOpenNewPost(date)}
-                        aria-label={`Schedule post on ${date}`}
-                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        <Plus className="h-3 w-3" />
-                      </button>
-                    </div>
-                  </div>
-                  <div className="space-y-1">
-                    {eps.slice(0, 3).map(grp => {
-                      const perf = perfByKey.get(grp.key);
-                      const visiblePlats = showCancelled ? grp.jobs : grp.activeJobs;
-                      return (
-                        <button
-                          key={grp.key}
-                          type="button"
-                          onClick={() => onSelectJob(grp.primaryJob)}
-                          title={`${grp.title}${perf ? ` · ${perf.views.toLocaleString()} views` : ""}`}
-                          className="flex w-full items-center justify-between gap-1.5 rounded px-1.5 py-1 text-left text-xs hover:bg-[var(--bg-hover)]"
-                        >
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDotClass(grp.status)}`} />
-                            <span className="truncate text-[var(--text-primary)]">{grp.title || grp.episode}</span>
-                          </div>
-                          {perf && perf.views > 0 ? (
-                            <span className="shrink-0 font-mono-num text-[11px] font-medium text-emerald-300">
-                              {formatCompactMetric(perf.views)}
-                            </span>
-                          ) : (
-                            <span className="shrink-0 font-mono-num text-[11px] text-[var(--text-muted)]">
-                              {visiblePlats.length}p
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                    {eps.length > 3 && (
-                      <div className="px-1.5 text-[11px] text-[var(--text-muted)]">+{eps.length - 3} more</div>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
+          ) : (
+            <p className="text-[13px] text-[var(--text-secondary)]">Nothing planned on this day.</p>
+          )}
+        </Dialog>
       )}
     </div>
   );

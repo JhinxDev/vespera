@@ -166,6 +166,15 @@ export class PublishWorker {
       }
     }
 
+    let stopped: ExecutionResult | undefined;
+    const adapterOptions: AdapterExecutionOptions = {
+      ...options,
+      stopBeforeStart: () => (stopped = this.whyNotWanted(job.id, connection.id, startedAt)),
+      savedRemoteIds: () =>
+        this.store
+          .listJobs({ channelId: channel.id, platform: job.platform })
+          .flatMap(other => (other.id !== job.id && other.remoteId ? [other.remoteId] : [])),
+    };
     let result: ExecutionResult;
     try {
       if (connection.adapter === "webhook") {
@@ -189,7 +198,7 @@ export class PublishWorker {
       } else if (connection.platform === "reddit" && this.store.getOAuthToken(channel.id, "reddit")) {
         result = await submitRedditPostViaOAuth(this.store, preparedJob, channel, Boolean(options.dryRun));
       } else {
-        result = await this.edgeAdapter.execute(preparedJob, channel, connection, options);
+        result = await this.edgeAdapter.execute(preparedJob, channel, connection, adapterOptions);
       }
     } catch (err) {
       if (options.dryRun) throw err;
@@ -216,8 +225,10 @@ export class PublishWorker {
       return result;
     }
 
-    // Truthful session sync based on actual execution outcome.
-    if (result.status === "needs_login") {
+    // Truthful session sync based on actual execution outcome. A post that never started says nothing about it.
+    if (stopped) {
+      // Nothing to save.
+    } else if (result.status === "needs_login") {
       this.store.saveSessionCheck({
         channelId: channel.id,
         platform: job.platform,
@@ -292,7 +303,7 @@ export class PublishWorker {
     // Someone cancelled or deleted this post during the upload. Unless it is public now, that counts:
     // an automatic retry or the next sign-in would publish it after all. 'queued' does not count. It can
     // come along when someone saves the post, and another upload right away could publish it twice.
-    const wentOut = isOut(result);
+    const wentOut = !stopped && isOut(result);
     const latest = this.store.getJob(job.id);
     const statusAfter = latest?.status;
     if (!wentOut && statusAfter !== "running" && statusAfter !== "queued") {
@@ -416,6 +427,23 @@ export class PublishWorker {
     );
 
     return result;
+  }
+
+  /**
+   * A post can wait up to half an hour for the browser of its channel. What someone did in that time
+   * counts, because nothing has been sent yet.
+   */
+  private whyNotWanted(jobId: string, connectionId: string, startedAt: string): ExecutionResult | undefined {
+    const job = this.store.getJob(jobId);
+    if (!job) return { status: "cancelled", message: "Not sent: this post was deleted." };
+    if (job.status !== "running" && job.status !== "queued") {
+      return { status: job.status, message: `Not sent: someone set this post to '${job.status}' before it started.` };
+    }
+    const account = this.store.getChannel(job.channelId)?.connections.find(c => c.id === connectionId);
+    if (!account?.enabled) return { status: "queued", message: "Not sent: the account was switched off before it started." };
+    // With another text or time it starts again from the queue.
+    if (job.updatedAt !== startedAt) return { status: "queued", message: "Not sent yet: someone changed this post before it started." };
+    return undefined;
   }
 
   /**

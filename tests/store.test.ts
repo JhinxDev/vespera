@@ -197,7 +197,8 @@ test("listRunnableJobs dispatches just-in-time across all platforms, recovers ru
     const ttJob = dueNow.find(j => j.platform === "tiktok")!;
     applyPostPublishAutomations(store, { ...ttJob, status: "published" });
     assert.equal(store.listFollowUpComments().length, 1);
-    assert.equal(store.listPlugs().find(p => p.id === plug.id)?.runsCount, 1);
+    // Nothing posts this comment by itself, so it does not count as done.
+    assert.equal(store.listPlugs().find(p => p.id === plug.id)?.runsCount, 0);
 
     // Verified signed_in check automatically re-queues needs_login jobs for that channel+platform only
     const ytJob = dueNow.find(j => j.platform === "youtube")!;

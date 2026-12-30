@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
+import { isMediaFile } from "./http/post-rules.js";
 
 export interface SignedMediaPayload {
   /** Absolute file path on disk */
@@ -118,6 +119,10 @@ export function verifySignedMediaToken(
   const st = statSync(realTarget);
   if (!st.isFile()) {
     return { ok: false, statusCode: 404, error: "Signed media target is not a regular file." };
+  }
+  // These links are open to the internet, so they never hand out anything but media.
+  if (!isMediaFile(realTarget, "video") && !isMediaFile(realTarget, "image")) {
+    return { ok: false, statusCode: 403, error: "Only videos and pictures are served here." };
   }
 
   return { ok: true, filePath: realTarget };

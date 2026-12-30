@@ -1,6 +1,6 @@
 {
   "name": "vespera",
-  "version": "1.13.1",
+  "version": "1.14.0",
   "description": "Self-hosted, zero-subscription social media scheduler, direct video uploader, OAuth2 & browser session workbench, and AI/MCP creator studio.",
   "license": "MIT",
   "author": "JhinxDev",
@@ -40,7 +40,7 @@
     "deploy": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/Deploy-Vespera.ps1",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit",
     "test": "node --import tsx --test tests/*.test.ts",
-    "qa:ui": "node scripts/e2e-interactive-qa.mjs",
+    "qa:ui": "node scripts/qa-ui.mjs",
     "start": "node dist/server/cli.js serve",
     "connect": "node --import tsx src/cli.ts connect",
     "check": "node --import tsx src/cli.ts check",
@@ -54,20 +54,23 @@
     "mcp": "node dist/server/cli.js mcp"
   },
   "dependencies": {
-    "lucide-react": "^1.94.0",
+    "@fontsource-variable/inter": "^6.0.1",
+    "@fontsource-variable/plus-jakarta-sans": "^6.0.1",
+    "lucide-react": "^1.96.0",
     "playwright": "^1.66.1",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.6",
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.1.2",
-    "@vitejs/plugin-react": "^6.3.1",
+    "@vitejs/plugin-react": "^6.4.0",
     "tailwindcss": "^4.1.6",
-    "tsx": "^4.23.16",
+    "tsx": "^4.23.18",
     "typescript": "^7.1.2",
-    "vite": "^8.4.4"
+    "vite": "^8.4.6"
   }
 }

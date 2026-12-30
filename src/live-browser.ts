@@ -3,10 +3,17 @@ import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import {
+  assertWebAddress,
   buildLinuxBrowserConnectArgs,
   clearProfileSessionRestore,
   findSystemEdgeExecutable,
 } from "./adapters/edge-studio.js";
+import {
+  holdChannelProfileLock,
+  isChannelProfileLocked,
+  profileKey,
+  ProfileLockedError,
+} from "./adapters/profile-lock.js";
 import type { ChannelConfig, LiveBrowserSession } from "./types.js";
 
 const DISPLAY_NUM = 99;
@@ -101,7 +108,8 @@ async function waitForTcpPort(host: string, port: number, timeoutMs: number): Pr
 }
 
 async function terminateProcess(child: ChildProcess | undefined, waitMs = 3500): Promise<void> {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  // A child without a process id never started, so it cannot end either.
+  if (!child || child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
   await new Promise<void>(resolve => {
     let settled = false;
     const finish = () => {
@@ -130,6 +138,13 @@ async function terminateProcess(child: ChildProcess | undefined, waitMs = 3500):
   });
 }
 
+/** A program that is missing is noticed by what never becomes ready. It must not end the server. */
+function start(command: string, args: string[], env?: NodeJS.ProcessEnv): ChildProcess {
+  const child = spawn(command, args, { env, stdio: "ignore" });
+  child.on("error", () => {});
+  return child;
+}
+
 function cleanupX11Locks(): void {
   for (const p of [`/tmp/.X${DISPLAY_NUM}-lock`, `/tmp/.X11-unix/X${DISPLAY_NUM}`]) {
     try {
@@ -150,6 +165,9 @@ function resolveKasmViewerPath(): string {
 export class LiveBrowserManager {
   private session: LiveBrowserSession | null = null;
   private profileDir: string | undefined;
+  /** Gives the profile back, so that posts and checks can use it again. */
+  private releaseProfile: (() => void) | undefined;
+  private starting = false;
   private expireTimer: NodeJS.Timeout | undefined;
   private stopPromise: Promise<{ stopped: boolean; channelId?: string; platform?: string }> | null = null;
   private procs: {
@@ -198,10 +216,37 @@ export class LiveBrowserManager {
       err.statusCode = 501;
       throw err;
     }
+    const url = assertWebAddress(opts.url);
+    const { channel, platform } = opts;
+    if (this.starting) throw new ProfileLockedError("The Live Browser is starting. Try again in a moment.");
+    const busy = `'${channel.name}' is busy with a post or a check right now. Try again in a moment.`;
+    // Two browsers on one profile can damage the saved sign-in. An open Live Browser of this very channel
+    // is replaced. Anything else has to end first.
+    const isOwn = this.profileDir !== undefined && profileKey(this.profileDir) === profileKey(channel.profileDir);
+    if (!isOwn && isChannelProfileLocked(channel.profileDir)) throw new ProfileLockedError(busy);
 
-    await this.stop();
+    this.starting = true;
+    try {
+      await this.stop();
+      const release = holdChannelProfileLock(channel.profileDir);
+      if (!release) throw new ProfileLockedError(busy);
+      this.releaseProfile = release;
+      this.profileDir = channel.profileDir;
+      return await this.launch(engine, channel, platform, url);
+    } catch (error) {
+      await this.stop();
+      throw error;
+    } finally {
+      this.starting = false;
+    }
+  }
 
-    const { channel, platform, url } = opts;
+  private async launch(
+    engine: Exclude<LiveBrowserEngine, "unavailable">,
+    channel: ChannelConfig,
+    platform: string | undefined,
+    url: string,
+  ): Promise<LiveBrowserSession> {
     mkdirSync(channel.profileDir, { recursive: true });
     for (const lockFile of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) {
       try {
@@ -214,115 +259,107 @@ export class LiveBrowserManager {
     cleanupX11Locks();
 
     const xEnv = { ...process.env, DISPLAY: DISPLAY_ENV };
+    let viewerPath: string;
 
-    try {
-      let viewerPath: string;
+    if (engine === "kasmvnc") {
+      const xvncArgs = buildKasmVncArgs();
+      const xvnc = start("/usr/bin/Xvnc", xvncArgs);
+      this.procs.xvnc = xvnc;
 
-      if (engine === "kasmvnc") {
-        const xvncArgs = buildKasmVncArgs();
-        const xvnc = spawn("/usr/bin/Xvnc", xvncArgs, { stdio: "ignore" });
-        this.procs.xvnc = xvnc;
-
-        const xReady = await waitForFile(`/tmp/.X11-unix/X${DISPLAY_NUM}`, 5000);
-        if (!xReady) {
-          throw new Error("KasmVNC Xvnc failed to start display :99 within timeout.");
-        }
-
-        const proxyReady = await waitForTcpPort("127.0.0.1", WEBSOCKIFY_PORT, 6000);
-        if (!proxyReady) {
-          throw new Error(`KasmVNC web/WebSocket server failed to bind on port ${WEBSOCKIFY_PORT}.`);
-        }
-
-        viewerPath = resolveKasmViewerPath();
-      } else {
-        const xvfb = spawn(
-          "/usr/bin/Xvfb",
-          [DISPLAY_ENV, "-screen", "0", "1360x900x24", "-ac", "-nolisten", "tcp"],
-          { stdio: "ignore" },
-        );
-        this.procs.xvfb = xvfb;
-
-        const xReady = await waitForFile(`/tmp/.X11-unix/X${DISPLAY_NUM}`, 4000);
-        if (!xReady) {
-          throw new Error("Xvfb failed to start display :99 within timeout.");
-        }
-
-        const x11vnc = spawn(
-          "/usr/bin/x11vnc",
-          [
-            "-display",
-            DISPLAY_ENV,
-            "-rfbport",
-            String(VNC_PORT),
-            "-localhost",
-            "-nopw",
-            "-forever",
-            "-shared",
-            "-noxdamage",
-            "-wait",
-            "10",
-            "-defer",
-            "10",
-          ],
-          { env: xEnv, stdio: "ignore" },
-        );
-        this.procs.x11vnc = x11vnc;
-
-        const websockify = spawn(
-          "/usr/bin/websockify",
-          ["--web", "/usr/share/novnc", `127.0.0.1:${WEBSOCKIFY_PORT}`, `127.0.0.1:${VNC_PORT}`],
-          { stdio: "ignore" },
-        );
-        this.procs.websockify = websockify;
-
-        const proxyReady = await waitForTcpPort("127.0.0.1", WEBSOCKIFY_PORT, 6000);
-        if (!proxyReady) {
-          throw new Error(`noVNC websockify proxy failed to bind on port ${WEBSOCKIFY_PORT}.`);
-        }
-
-        viewerPath = NOVNC_VIEWER_PATH;
+      const xReady = await waitForFile(`/tmp/.X11-unix/X${DISPLAY_NUM}`, 5000);
+      if (!xReady) {
+        throw new Error("KasmVNC Xvnc failed to start display :99 within timeout.");
       }
 
-      if (existsSync("/usr/bin/openbox")) {
-        const openbox = spawn("/usr/bin/openbox", [], { env: xEnv, stdio: "ignore" });
-        this.procs.openbox = openbox;
-        await sleep(250);
+      const proxyReady = await waitForTcpPort("127.0.0.1", WEBSOCKIFY_PORT, 6000);
+      if (!proxyReady) {
+        throw new Error(`KasmVNC web/WebSocket server failed to bind on port ${WEBSOCKIFY_PORT}.`);
       }
 
-      const browserExe = findSystemEdgeExecutable();
-      const browserArgs = buildLinuxBrowserConnectArgs(channel.profileDir, [url]);
-      const browser = spawn(browserExe, browserArgs, { env: xEnv, stdio: "ignore" });
-      this.procs.browser = browser;
-      this.profileDir = channel.profileDir;
+      viewerPath = resolveKasmViewerPath();
+    } else {
+      const xvfb = start("/usr/bin/Xvfb", [DISPLAY_ENV, "-screen", "0", "1360x900x24", "-ac", "-nolisten", "tcp"]);
+      this.procs.xvfb = xvfb;
 
-      browser.once("exit", () => {
-        if (this.procs.browser === browser) {
-          void this.stop();
-        }
-      });
+      const xReady = await waitForFile(`/tmp/.X11-unix/X${DISPLAY_NUM}`, 4000);
+      if (!xReady) {
+        throw new Error("Xvfb failed to start display :99 within timeout.");
+      }
 
-      const now = Date.now();
-      const session: LiveBrowserSession = {
-        active: true,
-        channelId: channel.id,
-        platform,
-        url,
-        startedAt: new Date(now).toISOString(),
-        expiresAt: new Date(now + SESSION_TTL_MS).toISOString(),
-        viewerPath,
-        engine,
-      };
-      this.session = session;
-      this.expireTimer = setTimeout(() => {
-        void this.stop();
-      }, SESSION_TTL_MS);
-      this.expireTimer.unref?.();
+      const x11vnc = start(
+        "/usr/bin/x11vnc",
+        [
+          "-display",
+          DISPLAY_ENV,
+          "-rfbport",
+          String(VNC_PORT),
+          "-localhost",
+          "-nopw",
+          "-forever",
+          "-shared",
+          "-noxdamage",
+          "-wait",
+          "10",
+          "-defer",
+          "10",
+        ],
+        xEnv,
+      );
+      this.procs.x11vnc = x11vnc;
 
-      return session;
-    } catch (error) {
-      await this.stop();
-      throw error;
+      const websockify = start("/usr/bin/websockify", [
+        "--web",
+        "/usr/share/novnc",
+        `127.0.0.1:${WEBSOCKIFY_PORT}`,
+        `127.0.0.1:${VNC_PORT}`,
+      ]);
+      this.procs.websockify = websockify;
+
+      const proxyReady = await waitForTcpPort("127.0.0.1", WEBSOCKIFY_PORT, 6000);
+      if (!proxyReady) {
+        throw new Error(`noVNC websockify proxy failed to bind on port ${WEBSOCKIFY_PORT}.`);
+      }
+
+      viewerPath = NOVNC_VIEWER_PATH;
     }
+
+    if (existsSync("/usr/bin/openbox")) {
+      const openbox = start("/usr/bin/openbox", [], xEnv);
+      this.procs.openbox = openbox;
+      await sleep(250);
+    }
+
+    const browserExe = findSystemEdgeExecutable();
+    const browserArgs = buildLinuxBrowserConnectArgs(channel.profileDir, [url]);
+    const browser = start(browserExe, browserArgs, xEnv);
+    this.procs.browser = browser;
+
+    const onGone = () => {
+      if (this.procs.browser === browser) {
+        void this.stop();
+      }
+    };
+    browser.once("exit", onGone);
+    browser.once("error", onGone);
+
+    const now = Date.now();
+    const session: LiveBrowserSession = {
+      active: true,
+      channelId: channel.id,
+      platform,
+      url,
+      startedAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + SESSION_TTL_MS).toISOString(),
+      viewerPath,
+      engine,
+    };
+    this.session = session;
+    this.expireTimer = setTimeout(() => {
+      void this.stop();
+    }, SESSION_TTL_MS);
+    this.expireTimer.unref?.();
+
+    return session;
   }
 
   async stop(): Promise<{ stopped: boolean; channelId?: string; platform?: string }> {
@@ -343,6 +380,8 @@ export class LiveBrowserManager {
 
     const prevSession = this.session;
     const prevProfileDir = this.profileDir;
+    const release = this.releaseProfile;
+    this.releaseProfile = undefined;
 
     this.stopPromise = (async () => {
       if (this.expireTimer) {
@@ -355,22 +394,27 @@ export class LiveBrowserManager {
       this.session = null;
       this.profileDir = undefined;
 
-      // Flush Chromium SQLite cookies cleanly before tearing down X11.
-      await terminateProcess(browser, 3500);
-      await Promise.all([
-        terminateProcess(websockify, 1500),
-        terminateProcess(x11vnc, 1500),
-        terminateProcess(openbox, 1500),
-      ]);
-      await Promise.all([
-        terminateProcess(xvnc, 2000),
-        terminateProcess(xvfb, 1500),
-      ]);
+      try {
+        // Flush Chromium SQLite cookies cleanly before tearing down X11.
+        await terminateProcess(browser, 3500);
+        await Promise.all([
+          terminateProcess(websockify, 1500),
+          terminateProcess(x11vnc, 1500),
+          terminateProcess(openbox, 1500),
+        ]);
+        await Promise.all([
+          terminateProcess(xvnc, 2000),
+          terminateProcess(xvfb, 1500),
+        ]);
 
-      if (prevProfileDir) {
-        clearProfileSessionRestore(prevProfileDir);
+        if (prevProfileDir) {
+          clearProfileSessionRestore(prevProfileDir);
+        }
+        cleanupX11Locks();
+      } finally {
+        // Only now that the browser has ended may something else open the profile.
+        release?.();
       }
-      cleanupX11Locks();
 
       return {
         stopped: hadAnything,

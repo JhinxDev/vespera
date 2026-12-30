@@ -11,7 +11,9 @@ param(
   [switch]$SkipTests,
   [switch]$AllowDirty,
   [switch]$SkipPushCheck,
-  [switch]$Rollback
+  [switch]$Rollback,
+  # With -Rollback: do not wait for an upload that hangs, or for a post that is due.
+  [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
@@ -79,20 +81,71 @@ if ($SyncMediaPath) {
   }
 }
 
+# Bash for the deploy and the rollback. The here-string has single quotes, so PowerShell leaves it alone.
+$guardScript = @'
+# A restart during an upload leaves a post that may or may not be public.
+wait_for_quiet() {
+  local misses=0 health state
+  for _ in $(seq 1 240); do
+    if ! health=$(curl -fsS --max-time 10 "$HEALTH_URL" 2>/dev/null); then
+      misses=$((misses + 1))
+      # Nothing answers, so nothing is uploading.
+      if [ "$misses" -ge 3 ]; then
+        return 0
+      fi
+      sleep 5
+      continue
+    fi
+    misses=0
+    state=$(printf '%s' "$health" | docker exec -i vespera node -e '
+      let text = "";
+      process.stdin.on("data", chunk => (text += chunk));
+      process.stdin.on("end", () => {
+        const { scheduler = {}, summary = {} } = JSON.parse(text);
+        if (scheduler.running || (summary.jobsByStatus || {}).running > 0) return console.log("busy");
+        const soon = scheduler.enabled && Date.parse(scheduler.nextPublishAt) - Date.now() < 300000;
+        console.log(soon ? "soon " + scheduler.nextPublishAt : "free");
+      });
+    ') || state="unknown"
+    case "$state" in
+      free) return 0 ;;
+      soon*)
+        echo "A post is due at ${state#soon }. Nothing was changed. Run this again once it has gone out." >&2
+        return 1
+        ;;
+      busy) echo "An upload is running. Waiting for it to end." ;;
+      *) echo "Could not read the health answer. Trying again." ;;
+    esac
+    sleep 5
+  done
+  echo "Still not safe to restart after 20 minutes. Nothing was changed. Run this again later." >&2
+  return 1
+}
+'@
+
 if ($Rollback) {
   Write-Host "=> Rolling back Vespera on ${SshHost} CT ${CtId} ($StackDir)"
   $rollbackScript = @"
 set -euo pipefail
+HEALTH_URL="http://${BindIp}:${Port}/api/health"
+$guardScript
 latest_backup=`$(ls -1t "$StackDir/releases"/compose.before-*.yaml 2>/dev/null | head -n 1 || true)
 if [ -z "`$latest_backup" ]; then
   echo "No rollback compose backup found in $StackDir/releases" >&2
   exit 1
 fi
+$(if ($Force) { "" } else { "wait_for_quiet" })
 cp "`$latest_backup" "$StackDir/compose.yaml"
-docker compose -f "$StackDir/compose.yaml" up -d --remove-orphans
+wanted=`$(awk '/image:/ {print `$2; exit}' "`$latest_backup")
+# Only an answer from the container of that release counts.
+started=1
+docker compose -f "$StackDir/compose.yaml" up -d --remove-orphans || started=0
 ok=0
 for _ in `$(seq 1 30); do
-  if curl -fsS "http://${BindIp}:${Port}/api/health" >/dev/null 2>&1; then
+  if [ "`$started" -eq 0 ]; then
+    break
+  fi
+  if [ "`$(docker inspect -f '{{.Config.Image}}' vespera 2>/dev/null)" = "`$wanted" ] && curl -fsS "http://${BindIp}:${Port}/api/health" >/dev/null 2>&1; then
     ok=1
     break
   fi
@@ -211,19 +264,69 @@ services:
 $composeB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($composeYaml.Replace("`r`n", "`n")))
 
 Write-Host "=> Building $imageTag on CT $CtId and deploying with automatic rollback guard"
+# Also plain Bash: a copy of the database as it was before this release.
+$backupScript = @'
+backup_database() {
+  if ! curl -fsS --max-time 10 "$HEALTH_URL" >/dev/null 2>&1; then
+    echo "Vespera does not answer, so this release has no database copy." >&2
+    return 0
+  fi
+  docker exec vespera node -e '
+    const { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } = require("node:fs");
+    const { DatabaseSync } = require("node:sqlite");
+    const folder = "/data/backups";
+    mkdirSync(folder, { recursive: true });
+    // Another try of the same release adds a copy. The one from before the first try stays.
+    const first = folder + "/" + process.argv[1];
+    const target = existsSync(first) ? first.replace(/[.]sqlite$/, "-" + Date.now() + ".sqlite") : first;
+    rmSync(target + ".tmp", { force: true });
+    const db = new DatabaseSync("/data/vespera.sqlite");
+    db.exec("PRAGMA busy_timeout = 10000");
+    db.prepare("VACUUM INTO ?").run(target + ".tmp");
+    db.close();
+    renameSync(target + ".tmp", target);
+    readdirSync(folder)
+      .filter(name => /^vespera-before-.*[.]sqlite$/.test(name))
+      .map(name => folder + "/" + name)
+      .filter(file => file !== first)
+      .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)
+      .slice(target === first ? 1 : 2)
+      .forEach(old => rmSync(old));
+  ' "vespera-before-$RELEASE.sqlite" </dev/null || {
+    echo "The database could not be copied. Nothing was changed." >&2
+    return 1
+  }
+}
+'@
+
 $deployScript = @"
 set -euo pipefail
+HEALTH_URL="http://${BindIp}:${Port}/api/health"
+RELEASE="$sha"
+$guardScript
+$backupScript
 docker build -t "$imageTag" "$buildDir"
+wait_for_quiet
+backup_database
+# The copy took a moment, and an upload can have started meanwhile.
+wait_for_quiet
 backup_file="$StackDir/releases/compose.before-$sha.yaml"
-if [ -f "$StackDir/compose.yaml" ]; then
+# Deployed again, a release must not become its own way back.
+if [ -f "$StackDir/compose.yaml" ] && ! grep -q "image: $imageTag`$" "$StackDir/compose.yaml"; then
   cp "$StackDir/compose.yaml" "`$backup_file"
 fi
 echo "$composeB64" | base64 -d > "$StackDir/compose.yaml"
-docker compose -f "$StackDir/compose.yaml" up -d --remove-orphans
+# If this fails, the check below brings the release before back. The old container may still answer then,
+# so only the container of this release counts.
+started=1
+docker compose -f "$StackDir/compose.yaml" up -d --remove-orphans || started=0
 
 ok=0
 for _ in `$(seq 1 30); do
-  if curl -fsS "http://${BindIp}:${Port}/api/health" >/dev/null 2>&1; then
+  if [ "`$started" -eq 0 ]; then
+    break
+  fi
+  if [ "`$(docker inspect -f '{{.Config.Image}}' vespera 2>/dev/null)" = "$imageTag" ] && curl -fsS "http://${BindIp}:${Port}/api/health" >/dev/null 2>&1; then
     ok=1
     break
   fi
@@ -243,6 +346,8 @@ if [ "`$ok" -ne 1 ]; then
 fi
 
 rm -rf "$buildDir"
+# Only the two newest rollback files stay.
+ls -1t "$StackDir/releases"/compose.before-*.yaml 2>/dev/null | tail -n +3 | xargs -r rm -f || true
 
 prev_img=""
 if [ -f "`$backup_file" ]; then

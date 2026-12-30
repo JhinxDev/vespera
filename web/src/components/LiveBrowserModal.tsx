@@ -1,7 +1,9 @@
 import { Check, CheckCircle2, Copy, ExternalLink, Monitor, RefreshCw, Trash2, Upload, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
+import { formatBytes } from "../format";
 import type { LiveBrowserSession } from "../types";
+import { Dialog } from "./Dialog";
 
 export interface LiveVerifyResult {
   platform: string;
@@ -21,15 +23,11 @@ interface Props {
   session: LiveBrowserSession | null;
   onClosed: (outcome?: { verified: boolean; results?: LiveVerifyResult[] }) => void | Promise<void>;
   onError: (message: string) => void;
+  /** Takes the window away and leaves the browser running, on Escape. */
+  onHide: () => void;
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-export function LiveBrowserModal({ session, onClosed, onError }: Props) {
+export function LiveBrowserModal({ session, onClosed, onError, onHide }: Props) {
   const [stoppingMode, setStoppingMode] = useState<"verify" | "close" | null>(null);
   const [uploading, setUploading] = useState(false);
   const [stagedFile, setStagedFile] = useState<StagedFileRecord | null>(null);
@@ -116,22 +114,21 @@ export function LiveBrowserModal({ session, onClosed, onError }: Props) {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-black/85 p-3 sm:p-5 backdrop-blur-sm">
-      <div className="vsp-card flex h-full w-full flex-col overflow-hidden border border-[var(--border-strong)]">
+    <Dialog label="Container Live Browser" placement="full" onClose={onHide}>
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-4 py-3">
           <div className="flex min-w-0 items-center gap-3">
-            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
-              <Monitor className="h-4 w-4" />
+            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-[var(--text-success)]">
+              <Monitor className="h-4 w-4" aria-hidden="true" />
             </span>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-sm font-semibold text-[var(--text-primary)]">Container Live Browser</h3>
-                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-semibold text-emerald-400">
+                <h2 className="text-sm font-semibold text-[var(--text-primary)]">Container Live Browser</h2>
+                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-semibold text-[var(--text-success)]">
                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                   {session.channelId}
                   {session.platform ? ` · ${session.platform}` : ""}
                 </span>
-                <span className="inline-flex items-center rounded-full border border-violet-500/30 bg-violet-500/10 px-2.5 py-0.5 text-xs font-semibold text-violet-300">
+                <span className="inline-flex items-center rounded-full border border-violet-500/30 bg-violet-500/10 px-2.5 py-0.5 text-xs font-semibold text-[var(--status-violet)]">
                   {engineLabel}
                 </span>
               </div>
@@ -153,7 +150,7 @@ export function LiveBrowserModal({ session, onClosed, onError }: Props) {
               type="button"
               disabled={uploading}
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-60"
+              className="vsp-button"
             >
               {uploading ? (
                 <>
@@ -171,7 +168,7 @@ export function LiveBrowserModal({ session, onClosed, onError }: Props) {
               href={session.viewerPath}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="vsp-button"
             >
               <ExternalLink className="h-3.5 w-3.5" />
               Open in New Tab
@@ -180,7 +177,7 @@ export function LiveBrowserModal({ session, onClosed, onError }: Props) {
               type="button"
               disabled={stoppingMode !== null}
               onClick={() => void handleStop(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
+              className="vsp-button-primary"
             >
               {stoppingMode === "verify" ? (
                 <>
@@ -198,7 +195,7 @@ export function LiveBrowserModal({ session, onClosed, onError }: Props) {
               type="button"
               disabled={stoppingMode !== null}
               onClick={() => void handleStop(false)}
-              className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-60"
+              className="vsp-button"
             >
               <X className="h-3.5 w-3.5" />
               Close
@@ -219,15 +216,15 @@ export function LiveBrowserModal({ session, onClosed, onError }: Props) {
               <button
                 type="button"
                 onClick={() => void handleCopyPath()}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="vsp-button"
               >
-                {copiedPath ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedPath ? <Check className="h-3.5 w-3.5 text-[var(--text-success)]" /> : <Copy className="h-3.5 w-3.5" />}
                 {copiedPath ? "Copied" : "Copy Path"}
               </button>
               <button
                 type="button"
                 onClick={() => void handleDeleteStaged()}
-                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+                className="vsp-button text-[var(--text-danger)]"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 Delete
@@ -242,7 +239,6 @@ export function LiveBrowserModal({ session, onClosed, onError }: Props) {
           className="h-full w-full flex-1 border-0 bg-black"
           allow="clipboard-read; clipboard-write; fullscreen"
         />
-      </div>
-    </div>
+    </Dialog>
   );
 }

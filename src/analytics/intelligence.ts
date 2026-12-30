@@ -1,3 +1,5 @@
+import { normalizeHandle } from "../adapters/edge-studio.js";
+import { slotMinute } from "../automations/slots.js";
 import type { VesperaStore } from "../db.js";
 import type {
   AnalyticsGranularity,
@@ -11,7 +13,30 @@ import type {
   YouTubeMonetizationProgress,
   YouTubeMonetizationSnapshot,
 } from "../types.js";
+import { xPostOwner } from "./collector.js";
 import { buildAnalyticsTimeSeries } from "./timeseries.js";
+
+const MAX_FORECAST_DAYS = 730;
+/** Growth over less than this is mostly the noise between two syncs. */
+const MIN_HISTORY_DAYS = 3;
+const UPLOADS_WINDOW_DAYS = 90;
+
+/** How long a target takes at the measured pace, or why that cannot be said. */
+function forecastDays(remaining: number, perDay: number, historyDays: number): { days?: number; reason?: string } {
+  if (remaining <= 0) return { days: 0 };
+  if (historyDays < MIN_HISTORY_DAYS) return { reason: `Needs at least ${MIN_HISTORY_DAYS} days of readings.` };
+  if (!(perDay > 0)) return { reason: "No growth measured yet." };
+  const days = Math.ceil(remaining / perDay);
+  return days > MAX_FORECAST_DAYS ? { reason: "More than two years away at this pace." } : { days };
+}
+
+/** Days between the first and the last reading that have the number at all. */
+function spanDays(captured: string[]): number {
+  return captured.length > 1 ? (Date.parse(captured[captured.length - 1]!) - Date.parse(captured[0]!)) / 86_400_000 : 0;
+}
+
+const average = (values: number[]) =>
+  values.length > 0 ? Number((values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(2)) : 0;
 
 function normalizeTitleKey(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -48,10 +73,28 @@ export function buildVideoIntelligence(
     );
   }
 
+  const xHandles = new Map(
+    channels.map(ch => [ch.id, normalizeHandle(ch.connections.find(c => c.platform === "x")?.handle)]),
+  );
   const activeMetrics = allMetrics.filter(m => {
+    // Older syncs stored reposts as the channel's own posts.
+    if (m.platform === "x") {
+      const owner = xPostOwner(m.url);
+      const own = xHandles.get(m.channelId);
+      if (owner && own && owner !== own) return false;
+    }
     const enabledPlats = enabledSetByChannel.get(m.channelId);
     return enabledPlats ? enabledPlats.has(m.platform) : true;
   });
+
+  // A TikTok view count of 0 means "not read", unless the last sync read TikTok Studio's own list.
+  const tiktokListRead = new Set(
+    snapshots
+      .filter(s => s.platform === "tiktok" && (s.rawJson?.listSource === "json" || s.rawJson?.listSource === "page"))
+      .map(s => s.channelId),
+  );
+  const viewsKnown = (m: VideoAnalyticsMetric) => m.platform !== "tiktok" || m.views > 0 || tiktokListRead.has(m.channelId);
+  const measuredMetrics = activeMetrics.filter(viewsKnown);
 
   const channelBreakdown: ChannelAnalyticsGroup[] = channels.map(ch => {
     const enabledConns = ch.connections.filter(c => c.enabled && (!filters?.platform || c.platform === filters.platform));
@@ -61,15 +104,20 @@ export function buildVideoIntelligence(
     const chJobs = jobs.filter(j => j.channelId === ch.id);
 
     const publishedJobs = chJobs.filter(j => j.status === "published").length;
+    // A waiting post whose account is switched off or removed never goes out, so it is not upcoming.
+    const accounts = new Set(ch.connections.filter(c => c.enabled).map(c => c.platform));
+    const isPaused = (j: (typeof chJobs)[number]) =>
+      (j.status === "queued" || j.status === "held") && !accounts.has(j.platform);
+    const dueMinute = (j: (typeof chJobs)[number]) => slotMinute(j.publishAt, ch.timezone) ?? Number.MAX_SAFE_INTEGER;
     const activeQueuedJobs = chJobs
-      .filter(j => j.status === "queued" || j.status === "scheduled" || j.status === "running")
-      .sort((a, b) => a.publishAt.localeCompare(b.publishAt));
+      .filter(j => (j.status === "queued" || j.status === "scheduled" || j.status === "running") && !isPaused(j))
+      .sort((a, b) => dueMinute(a) - dueMinute(b));
     const episodeBuckets = new Map<
       string,
       { hasQueued: boolean; hasPublished: boolean; hasAttention: boolean }
     >();
     for (const j of chJobs) {
-      if (j.status === "cancelled") continue;
+      if (j.status === "cancelled" || isPaused(j)) continue;
       const epKey = `${j.targetDate}:${(j.episode || j.videoId || j.title || "").trim().toLowerCase()}`;
       const bucket = episodeBuckets.get(epKey) ?? { hasQueued: false, hasPublished: false, hasAttention: false };
       if (j.status === "queued" || j.status === "scheduled" || j.status === "running") {
@@ -96,12 +144,11 @@ export function buildVideoIntelligence(
     const platforms: ChannelPlatformAnalytics[] = enabledConns.map(conn => {
       const snap = chSnaps.find(s => s.platform === conn.platform);
       const platVideos = chMetrics.filter(m => m.platform === conn.platform);
+      const platMeasured = platVideos.filter(viewsKnown);
       const vidViews = platVideos.reduce((sum, v) => sum + v.views, 0);
       const vidLikes = platVideos.reduce((sum, v) => sum + v.likes, 0);
       const vidComments = platVideos.reduce((sum, v) => sum + v.comments, 0);
-      const engAvg = platVideos.length > 0
-        ? Number((platVideos.reduce((sum, v) => sum + v.engagementRate, 0) / platVideos.length).toFixed(2))
-        : 0;
+      const engAvg = average(platMeasured.map(v => v.engagementRate));
 
       const views = (snap?.totalViews ?? 0) > 0 ? snap!.totalViews! : vidViews;
       const likes = (snap?.totalLikes ?? 0) > 0 ? snap!.totalLikes! : vidLikes;
@@ -137,9 +184,7 @@ export function buildVideoIntelligence(
     const totalLikes = platforms.reduce((sum, p) => sum + p.likes, 0);
     const totalComments = platforms.reduce((sum, p) => sum + p.comments, 0);
     const totalVideos = platforms.reduce((sum, p) => sum + (p.videos ?? p.trackedVideos), 0);
-    const avgEngagementRate = chMetrics.length > 0
-      ? Number((chMetrics.reduce((sum, m) => sum + m.engagementRate, 0) / chMetrics.length).toFixed(2))
-      : 0;
+    const avgEngagementRate = average(chMetrics.filter(viewsKnown).map(m => m.engagementRate));
 
     return {
       channelId: ch.id,
@@ -157,6 +202,7 @@ export function buildVideoIntelligence(
       publishedJobs,
       queuedJobs: activeQueuedJobs.length,
       queuedEpisodes,
+      pausedCount: chJobs.filter(isPaused).length,
       publishedEpisodes,
       attentionEpisodes,
       failedJobs,
@@ -179,7 +225,7 @@ export function buildVideoIntelligence(
       cur.followers += plat.followers ?? 0;
       cur.views += plat.views;
       cur.videos += plat.videos ?? plat.trackedVideos;
-      if (plat.trackedVideos > 0) {
+      if (measuredMetrics.some(m => m.channelId === grp.channelId && m.platform === plat.platform)) {
         cur.engSum += plat.avgEngagementRate;
         cur.engCount += 1;
       }
@@ -205,9 +251,7 @@ export function buildVideoIntelligence(
   const totalFollowers = channelBreakdown.reduce((sum, ch) => sum + ch.totalFollowers, 0);
   const totalLikes = channelBreakdown.reduce((sum, ch) => sum + ch.totalLikes, 0);
   const totalComments = channelBreakdown.reduce((sum, ch) => sum + ch.totalComments, 0);
-  const avgEngagementRate = activeMetrics.length > 0
-    ? Number((activeMetrics.reduce((sum, m) => sum + m.engagementRate, 0) / activeMetrics.length).toFixed(2))
-    : 0;
+  const avgEngagementRate = average(measuredMetrics.map(m => m.engagementRate));
 
   const jobByTitle = new Map<string, (typeof jobs)[number]>();
   for (const j of jobs) {
@@ -226,7 +270,7 @@ export function buildVideoIntelligence(
   });
 
   const bucketMap = new Map<string, { count: number; views: number; engSum: number }>();
-  for (const m of activeMetrics) {
+  for (const m of measuredMetrics) {
     const bucket = classifyTitleStyle(m.title);
     const cur = bucketMap.get(bucket) ?? { count: 0, views: 0, engSum: 0 };
     cur.count += 1;
@@ -329,7 +373,7 @@ export function buildVideoIntelligence(
         avgWatchSeconds: matched?.avgWatchSeconds,
         retentionPct: matched?.retentionPct,
         viewedVsSwipedPct: matched?.viewedVsSwipedPct,
-        hasMetric: Boolean(matched),
+        hasMetric: Boolean(matched && viewsKnown(matched)),
       };
     });
 
@@ -449,7 +493,7 @@ export function buildVideoIntelligence(
     const matched =
       (j.remoteId ? metricByRemote.get(`${j.channelId}:youtube:${j.remoteId}`) : undefined) ??
       metricByTitle.get(`${j.channelId}:youtube:${normalizeTitleKey(j.title)}`);
-    if (matched) {
+    if (matched && viewsKnown(matched)) {
       bucket.viewsList.push(matched.views);
       bucket.engList.push(matched.engagementRate);
       if (typeof matched.viewedVsSwipedPct === "number") bucket.vvsList.push(matched.viewedVsSwipedPct);
@@ -509,7 +553,7 @@ export function buildVideoIntelligence(
   }
 
   // Build YouTube Partner Program (YPP) Monetization progress for every YouTube-enabled channel.
-  const cutoff90Iso = new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10);
+  const cutoff90Iso = new Date(Date.now() - UPLOADS_WINDOW_DAYS * 86_400_000).toISOString().slice(0, 10);
   const monetization: YouTubeMonetizationProgress[] = [];
   for (const ch of channels) {
     const ytConn = ch.connections.find(c => c.enabled && c.platform === "youtube");
@@ -533,27 +577,33 @@ export function buildVideoIntelligence(
     const ytHist = history
       .filter(h => h.channelId === ch.id && h.platform === "youtube")
       .sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
-    let ytSubsPerDay = 0;
-    let ytViewsPerDay = timeSeries.channelDeltas[ch.id]?.viewsPerDay ?? 0;
-    if (ytHist.length >= 2) {
-      const firstH = ytHist[0];
-      const lastH = ytHist[ytHist.length - 1];
-      const daysSpan = Math.max(
-        1,
-        (Date.parse(lastH.capturedAt) - Date.parse(firstH.capturedAt)) / 86_400_000,
-      );
-      if (typeof firstH.followers === "number" && typeof lastH.followers === "number") {
-        ytSubsPerDay = Number((Math.max(0, lastH.followers - firstH.followers) / daysSpan).toFixed(2));
-      }
-      if (typeof firstH.totalViews === "number" && typeof lastH.totalViews === "number" && ytViewsPerDay === 0) {
-        ytViewsPerDay = Math.round(Math.max(0, lastH.totalViews - firstH.totalViews) / daysSpan);
-      }
-    }
+    const followerReadings = ytHist.filter(h => typeof h.followers === "number");
+    const followerDays = spanDays(followerReadings.map(h => h.capturedAt));
+    const ytSubsPerDay = followerReadings.length > 1
+      ? Number((Math.max(0, followerReadings.at(-1)!.followers! - followerReadings[0]!.followers!) / Math.max(1, followerDays)).toFixed(2))
+      : 0;
+    // YouTube's own views only, and never across a change of what the number counts.
+    const viewReadings = ytHist.filter(h => typeof h.totalViews === "number");
+    const viewDays = spanDays(viewReadings.map(h => h.capturedAt));
+    const ytViewsPerDay = buildAnalyticsTimeSeries(ytHist, allChannels, { channelId: ch.id, range: "30d" }).viewsPerDay;
 
     const subscribers = rawMon?.subscribers ?? ytPlat?.followers ?? 0;
     const watchHours365d = rawMon?.watchHours365d;
-    const shortsViews90d = rawMon?.shortsViews90d ?? (matchedViews90d > 0 ? matchedViews90d : (ytPlat?.views ?? 0));
-    const uploads90d = rawMon?.uploads90d ?? Math.max(ytJobs90d.length, ytPlat?.videos ?? 0);
+    // Lifetime views are not a 90 day number, so without the Earn page only recent uploads count.
+    const shortsViews90d = rawMon?.shortsViews90d ?? matchedViews90d;
+    // Vespera's own uploads inside the window. The Earn page stops counting at the target on some accounts.
+    const nowMs = Date.now();
+    const uploadedHere = new Set(
+      jobs
+        .filter(j => j.channelId === ch.id && j.platform === "youtube" && j.targetDate >= cutoff90Iso
+          && (j.status === "published" || (j.status === "scheduled" && Date.parse(j.publishAt) <= nowMs)))
+        .map(j => j.videoId || j.id),
+    ).size;
+    const earnUploads = rawMon?.uploads90d;
+    const earnStale = Boolean((rawMon as { carriedForward?: string[] } | undefined)?.carriedForward?.includes("uploads90d"));
+    const uploads90d = earnUploads === undefined
+      ? uploadedHere
+      : earnUploads >= 3 || earnStale ? Math.max(earnUploads, uploadedHere) : earnUploads;
 
     const tier1SubTarget = 500 as const;
     const tier1WatchHoursTarget = 3000 as const;
@@ -590,7 +640,14 @@ export function buildVideoIntelligence(
     const watchHoursRemainingForFull =
       watchHours365d !== undefined ? Math.max(0, Number((tier2WatchHoursTarget - watchHours365d).toFixed(1))) : undefined;
 
-    monetization.push({
+    const subsForecast = forecastDays(subsRemainingForFull, ytSubsPerDay, followerDays);
+    // The Shorts target is a rolling 90 days, so a slow pace never reaches it however long it lasts.
+    const shortsForecast = shortsViewsRemainingForFull > 0 && ytViewsPerDay * UPLOADS_WINDOW_DAYS < tier2ShortsViewsTarget
+      && viewDays >= MIN_HISTORY_DAYS && ytViewsPerDay > 0
+      ? { days: undefined, reason: "At this pace it stays under 10M in any 90 days." }
+      : forecastDays(shortsViewsRemainingForFull, ytViewsPerDay, viewDays);
+
+    const progress: YouTubeMonetizationProgress = {
       channelId: ch.id,
       channelName: ch.name,
       handle: ytConn.handle,
@@ -621,23 +678,16 @@ export function buildVideoIntelligence(
       watchHoursRemainingForFull,
       subsPerDay: ytSubsPerDay,
       viewsPerDay: ytViewsPerDay,
-      estDaysTo1000Subs:
-        subsRemainingForFull === 0
-          ? 0
-          : ytSubsPerDay > 0
-            ? Math.ceil(subsRemainingForFull / ytSubsPerDay)
-            : undefined,
-      estDaysTo10MShorts:
-        shortsViewsRemainingForFull === 0
-          ? 0
-          : ytViewsPerDay > 0
-            ? Math.ceil(shortsViewsRemainingForFull / ytViewsPerDay)
-            : undefined,
+      estDaysTo1000Subs: subsForecast.days,
+      estDaysTo1000SubsReason: subsForecast.reason,
+      estDaysTo10MShorts: shortsForecast.days,
+      estDaysTo10MShortsReason: shortsForecast.reason,
       twoStepEnabled: rawMon?.twoStepEnabled,
       noActiveStrikes: rawMon?.noActiveStrikes,
       countryNotSet: rawMon?.countryNotSet,
       channelStayedToWatchPct: rawMon?.channelStayedToWatchPct,
-    });
+    };
+    monetization.push(progress);
   }
 
   const briefLines = [
@@ -719,7 +769,7 @@ export function buildVideoIntelligence(
       ? [
           "## YouTube Partner Program (YPP) Monetization Progress",
           ...monetization.map(
-            m => `- ${m.channelName} (${m.handle}, ${m.dataSource === "youtube_studio_earn" ? "Studio Earn" : "Synced Estimate"}): ${m.subscribers.toLocaleString()}/1,000 subs (${m.tier2SubPct}%) · ${m.shortsViews90d.toLocaleString()}/10,000,000 Shorts views 90d (${m.tier2ShortsViewsPct}%)${m.watchHours365d !== undefined ? ` · ${m.watchHours365d.toLocaleString()}/4,000 watch hrs 365d (${m.tier2WatchHoursPct}%)` : ""}${m.channelStayedToWatchPct !== undefined ? ` · ${m.channelStayedToWatchPct}% stayed to watch` : ""} · ${m.uploads90d}/3 uploads (90d)${m.countryNotSet ? " [Action: Set Country of Residence in YouTube Studio Earn]" : ""}`,
+            m => `- ${m.channelName} (${m.handle}, ${m.dataSource === "youtube_studio_earn" ? "Studio Earn" : "Synced Estimate"}): ${m.subscribers.toLocaleString()}/1,000 subs (${m.tier2SubPct}%) · ${m.shortsViews90d.toLocaleString()}/10,000,000 Shorts views 90d (${m.tier2ShortsViewsPct}%)${m.watchHours365d !== undefined ? ` · ${m.watchHours365d.toLocaleString()}/4,000 watch hrs 365d (${m.tier2WatchHoursPct}%)` : ""}${m.channelStayedToWatchPct !== undefined ? ` · ${m.channelStayedToWatchPct}% stayed to watch` : ""} · ${m.uploads90d} uploads in 90 days (needs ${m.tier1UploadsTarget})${m.countryNotSet ? " [Action: Set Country of Residence in YouTube Studio Earn]" : ""}`,
           ),
           "",
         ]

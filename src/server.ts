@@ -1,15 +1,24 @@
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { stat } from "node:fs/promises";
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingMessage,
+  type OutgoingHttpHeaders,
+  type Server,
+  type ServerResponse,
+} from "node:http";
 import { connect as netConnect } from "node:net";
 import { basename, extname, join } from "node:path";
+import { pipeline } from "node:stream";
 import {
   applyStorageStateToProfile,
   formatFriendlyError,
   isProfileInUseByEdge,
   type EdgeStudioAdapter,
 } from "./adapters/edge-studio.js";
-import { normalizeYouTubeBenchmarkHandle, syncChannelBenchmark } from "./analytics/benchmarks.js";
+import { normalizeYouTubeBenchmarkHandle, syncChannelBenchmark, syncChannelBenchmarks } from "./analytics/benchmarks.js";
 import { collectChannelAnalytics } from "./analytics/collector.js";
 import { buildVideoIntelligence } from "./analytics/intelligence.js";
 import { announceHeldPosts, dispatchWebhookEvent, sendTestWebhook, syncRssFeed } from "./automations/engine.js";
@@ -20,7 +29,7 @@ import {
   syncChannelComments,
 } from "./comments/collector.js";
 import type { RuntimeConfig } from "./config.js";
-import type { VesperaStore } from "./db.js";
+import { cleanChannelId, hashtagList, type CommentFilters, type VesperaStore } from "./db.js";
 import {
   changeHeldPosts,
   getHeldPosts,
@@ -36,6 +45,26 @@ import {
   isSupportedOAuthPlatform,
   verifyOAuthSession,
 } from "./oauth.js";
+import { matchesEtag, sendBody } from "./http/compression.js";
+import {
+  badRequest,
+  checkBulkSlot,
+  checkClock,
+  checkHasVideo,
+  checkMediaPath,
+  checkTimeZone,
+  checkWebUrl,
+  changedSlot,
+  contentTypeOf,
+  isMediaFile,
+  newSlot,
+  optionalWebUrl,
+} from "./http/post-rules.js";
+import { receiveFile } from "./http/receive-file.js";
+import { isFromOtherSite, OTHER_SITE_MESSAGE } from "./http/same-site.js";
+import { type FilePlan, sendFile } from "./http/send-file.js";
+import { createStaticFiles, HTML_HEADERS } from "./http/static-files.js";
+import { createThumbnailCache, THUMB_WIDTHS } from "./http/thumbnails.js";
 import { verifySignedMediaToken } from "./media-signing.js";
 import { LiveBrowserManager } from "./live-browser.js";
 import { handleMcpRequest, type JsonRpcRequest } from "./mcp.js";
@@ -51,6 +80,7 @@ import type {
   LearningCategory,
   LearningConfidence,
   LearningStatus,
+  MaintenanceStep,
   OfflineBreak,
   PublishingManifest,
   PublishJob,
@@ -59,23 +89,6 @@ import type {
 } from "./types.js";
 import type { PublishWorker } from "./worker.js";
 import { VESPERA_VERSION } from "./version.js";
-
-const MIME_MAP: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".ico": "image/x-icon",
-  ".woff2": "font/woff2",
-  ".mp4": "video/mp4",
-  ".webm": "video/webm",
-  ".mov": "video/quicktime",
-};
 
 interface CallerKnows {
   /** What the web app shows can be 30 seconds old, so it also sends the status that it shows. */
@@ -100,12 +113,26 @@ function describeOutdated(job: PublishJob): string {
   return `this post is ${now}. Reload the page. Scripts have to send this status as expectedStatus${again}.`;
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-  });
-  res.end(JSON.stringify(body));
+function sendJson(res: ServerResponse, status: number, body: unknown, headers: OutgoingHttpHeaders = {}): void {
+  sendBody(
+    res,
+    status,
+    { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...headers },
+    JSON.stringify(body),
+  );
+}
+
+/**
+ * A tag for the content of the bootstrap answer. Times that move on by themselves are left out, or
+ * the tag would change every minute although nothing happened.
+ */
+function contentTag(payload: { scheduler: SchedulerStatus; analytics: { intelligence: { generatedAt: string } } }): string {
+  const stable = {
+    ...payload,
+    scheduler: { ...payload.scheduler, lastTickAt: undefined },
+    analytics: { ...payload.analytics, intelligence: { ...payload.analytics.intelligence, generatedAt: undefined } },
+  };
+  return `W/"${createHash("sha1").update(JSON.stringify(stable)).digest("base64url")}"`;
 }
 
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
@@ -148,47 +175,46 @@ async function readStrictJson<T extends object>(req: IncomingMessage, fields: Ar
   return body;
 }
 
-function streamVideoFile(req: IncomingMessage, res: ServerResponse, filePath: string): void {
-  if (!filePath || !existsSync(filePath)) {
-    res.writeHead(404).end("Video file not found");
-    return;
-  }
-  const stat = statSync(filePath);
-  const total = stat.size;
-  const contentType = MIME_MAP[extname(filePath).toLowerCase()] ?? "video/mp4";
+/** Serves one video, or the part of it that the player asks for. */
+function streamVideoFile(req: IncomingMessage, res: ServerResponse, filePath: string): Promise<void> {
   const range = req.headers.range;
-
-  if (range) {
-    const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-    if (!match) {
-      res.writeHead(416, { "Content-Range": `bytes */${total}` }).end();
-      return;
-    }
-    const start = match[1] ? Number(match[1]) : 0;
-    const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
-    if (start > end || start >= total) {
-      res.writeHead(416, { "Content-Range": `bytes */${total}` }).end();
-      return;
-    }
-    res.writeHead(206, {
-      "Content-Range": `bytes ${start}-${end}/${total}`,
-      "Accept-Ranges": "bytes",
-      "Content-Length": String(end - start + 1),
-      "Content-Type": contentType,
-      "Cache-Control": "private, max-age=3600",
-    });
-    createReadStream(filePath, { start, end }).pipe(res);
-    return;
-  }
-
-  res.writeHead(200, {
+  const headers = {
     "Accept-Ranges": "bytes",
-    "Content-Length": String(total),
-    "Content-Type": contentType,
+    "Content-Type": contentTypeOf(filePath, "video/mp4"),
     "Cache-Control": "private, max-age=3600",
-  });
-  createReadStream(filePath).pipe(res);
+  };
+  const plan = ({ size }: { size: number }): FilePlan => {
+    if (!range) return { status: 200, headers: { ...headers, "Content-Length": size } };
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+    const start = match?.[1] ? Number(match[1]) : 0;
+    const end = match?.[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+    if (!match || start > end || start >= size) {
+      return { status: 416, headers: { "Content-Range": `bytes */${size}` }, noBody: true };
+    }
+    return {
+      status: 206,
+      headers: { ...headers, "Content-Range": `bytes ${start}-${end}/${size}`, "Content-Length": end - start + 1 },
+      range: { start, end },
+    };
+  };
+  return sendFile(res, filePath, plan, "Video file not found");
 }
+
+/** One line for the settings page from the problems of a background job. */
+function summarizeErrors(errors: unknown): string | undefined {
+  if (!Array.isArray(errors) || errors.length === 0) return undefined;
+  const [first] = errors;
+  const text =
+    typeof first === "string"
+      ? first
+      : [[first?.channelId, first?.platform].filter(Boolean).join("/"), first?.message].filter(Boolean).join(": ");
+  return errors.length === 1 ? text : `${text} (and ${errors.length - 1} more)`;
+}
+
+/** A background run that takes longer than this is stuck, and must not stop all later runs. */
+const MAINTENANCE_LIMIT_MS = 45 * 60_000;
+/** No sync starts this shortly before a post is due. */
+const QUIET_BEFORE_POST_MS = 30 * 60_000;
 
 export interface SchedulerStatus {
   enabled: boolean;
@@ -200,13 +226,23 @@ export interface SchedulerStatus {
   dueCount: number;
   overdueCount: number;
   heldCount: number;
+  /** Queued or held posts whose account is switched off. Nothing happens with them. */
+  pausedCount: number;
+  /** When the next queued post is due. */
+  nextPublishAt?: string;
   lastBreak?: OfflineBreak;
 }
+
+/**
+ * `isCurrent` turns false once the scheduler has given up on a run. It should stop then. `mayGoOn` turns false
+ * shortly before a post, and the next step waits for the next run.
+ */
+export type IdleMaintenance = (isCurrent: () => boolean, mayGoOn: () => boolean) => Promise<void>;
 
 export interface SchedulerManager {
   status: () => SchedulerStatus;
   setEnabled: (enabled: boolean) => SchedulerStatus;
-  setIdleMaintenance: (fn: () => Promise<void>) => void;
+  setIdleMaintenance: (fn: IdleMaintenance) => void;
   tick: (opts?: { forceRun?: boolean; dryRun?: boolean }) => Promise<{ ran: number; results: unknown[] }>;
   start: (intervalMs?: number) => void;
   stop: () => void;
@@ -215,7 +251,7 @@ export interface SchedulerManager {
 export function createSchedulerManager(
   store: VesperaStore,
   worker: PublishWorker,
-  hooks?: { onIdleMaintenance?: () => Promise<void> },
+  hooks?: { onIdleMaintenance?: IdleMaintenance },
 ): SchedulerManager {
   let running = false;
   let lastTickAt: string | undefined;
@@ -224,9 +260,10 @@ export function createSchedulerManager(
   let intervalSeconds = 60;
   let timer: NodeJS.Timeout | undefined;
   let startupTimer: NodeJS.Timeout | undefined;
-  let maintenanceRunning = false;
+  let maintenance: { startedAt: number } | undefined;
   let idleMaintenanceFn = hooks?.onIdleMaintenance;
   const bootedAt = Date.now();
+  let lastMaintenanceAt = bootedAt;
 
   const isEnabled = () => store.getSetting("auto_scheduler_enabled") === "true";
 
@@ -240,8 +277,33 @@ export function createSchedulerManager(
     dueCount: store.countDueQueuedJobs(),
     overdueCount: store.countOverdueQueuedJobs(),
     heldCount: store.countHeldJobs(),
+    pausedCount: store.countPausedJobs(),
+    nextPublishAt: store.nextPublishAt(),
     lastBreak: store.getLastBreak(),
   });
+
+  /** RSS, session checks and syncs, only while nothing is due and not right after the start. */
+  function runMaintenance(): void {
+    if (!idleMaintenanceFn || Date.now() - bootedAt <= 120_000) return;
+    if (maintenance) {
+      if (Date.now() - maintenance.startedAt < MAINTENANCE_LIMIT_MS) return;
+      console.error("[scheduler] background maintenance has not finished after 45 minutes, starting a new run");
+    }
+    // A sync can keep the browser of a channel for up to 25 minutes, and a post that is due would wait
+    // that long. With posts all day long it still runs every three hours.
+    const isQuiet = () => Date.parse(isEnabled() ? store.nextPublishAt() ?? "" : "") - Date.now() < QUIET_BEFORE_POST_MS;
+    const isLate = Date.now() - lastMaintenanceAt >= 3 * 3_600_000;
+    if (isQuiet() && !isLate) return;
+    const run = { startedAt: Date.now() };
+    lastMaintenanceAt = run.startedAt;
+    maintenance = run;
+    // A run that was given up on can still end later. It must not clear the flag of a newer one.
+    void idleMaintenanceFn(() => maintenance === run, () => isLate || !isQuiet())
+      .catch(err => console.error(`[scheduler] maintenance error: ${err instanceof Error ? err.message : String(err)}`))
+      .finally(() => {
+        if (maintenance === run) maintenance = undefined;
+      });
+  }
 
   // Not part of tick(): that one does nothing while Auto-Post is paused or an upload is running, and
   // Vespera is not off during that time.
@@ -257,13 +319,7 @@ export function createSchedulerManager(
   async function tick(opts: { forceRun?: boolean; dryRun?: boolean } = {}): Promise<{ ran: number; results: unknown[] }> {
     if (running) return { ran: 0, results: [] };
     if (!opts.forceRun && !isEnabled()) {
-      // Allow idle RSS/Watchdog/Analytics maintenance if configured, after startup grace window.
-      if (idleMaintenanceFn && !maintenanceRunning && Date.now() - bootedAt > 120_000) {
-        maintenanceRunning = true;
-        void idleMaintenanceFn().finally(() => {
-          maintenanceRunning = false;
-        });
-      }
+      runMaintenance();
       return { ran: 0, results: [] };
     }
 
@@ -281,14 +337,7 @@ export function createSchedulerManager(
           `[scheduler] tick dryRun=${Boolean(opts.dryRun)} ran=${results.length} dueRemaining=${store.countDueQueuedJobs()}`,
         );
       }
-      if (!opts.forceRun && !opts.dryRun && results.length === 0 && store.countDueQueuedJobs() === 0) {
-        if (idleMaintenanceFn && !maintenanceRunning && Date.now() - bootedAt > 120_000) {
-          maintenanceRunning = true;
-          void idleMaintenanceFn().finally(() => {
-            maintenanceRunning = false;
-          });
-        }
-      }
+      if (!opts.forceRun && !opts.dryRun && results.length === 0 && store.countDueQueuedJobs() === 0) runMaintenance();
       return { ran: results.length, results };
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
@@ -306,7 +355,7 @@ export function createSchedulerManager(
       console.log(`[scheduler] Auto-Post ${enabled ? "ENABLED" : "PAUSED"}`);
       return buildStatus();
     },
-    setIdleMaintenance: (fn: () => Promise<void>) => {
+    setIdleMaintenance: (fn: IdleMaintenance) => {
       idleMaintenanceFn = fn;
     },
     tick,
@@ -353,7 +402,12 @@ export function createVesperaServer(deps: ServerDependencies): Server {
     const active = liveBrowser.getSession();
     return Boolean(active?.active && active.channelId === channelId);
   });
-  const webDistDir = join(config.rootDir, "dist", "web");
+  const serveWebApp = createStaticFiles(join(config.rootDir, "dist", "web"));
+  const thumbnail = createThumbnailCache(join(config.dataDir, "cache", "thumbs"));
+  const isValidToken = (header: string | undefined) => {
+    const bearer = header?.startsWith("Bearer ") ? header.slice(7).trim() : "";
+    return Boolean(bearer && (bearer === config.apiToken || store.verifyApiKey(bearer)));
+  };
   const activeConnectWatchers = new Map<string, NodeJS.Timeout>();
   const runtimeMode = process.env.VESPERA_DOCKER ? "docker" : "local";
 
@@ -363,8 +417,10 @@ export function createVesperaServer(deps: ServerDependencies): Server {
     signedIn: number;
     degraded: number;
     summary: string;
+    errors: string[];
   }> {
     const channels = store.listChannels();
+    const errors: string[] = [];
     const results: SessionCheckResult[] = [];
     let degraded = 0;
 
@@ -396,7 +452,9 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           const browserRes = await edgeAdapter.checkSessions({ ...channel, connections: browserConns }, { headless: true });
           channelResults.push(...browserRes);
         } catch (err) {
-          console.warn(`[watchdog] skipped ${channel.id}: ${err instanceof Error ? err.message : String(err)}`);
+          const message = err instanceof Error ? err.message : String(err);
+          console.warn(`[watchdog] skipped ${channel.id}: ${message}`);
+          errors.push(`${channel.id}: ${message}`);
         }
       }
 
@@ -406,7 +464,8 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         const prev = prevStatusByPlat.get(r.platform);
         if (r.status !== "signed_in") {
           degraded += 1;
-          if (prev === "signed_in" || opts.source === "watchdog") {
+          // A page that did not load is no reason to tell anyone that an account is signed out.
+          if (r.status !== "unknown" && (prev === "signed_in" || opts.source === "watchdog")) {
             const eventName =
               r.status === "challenge"
                 ? "session.challenge"
@@ -430,55 +489,100 @@ export function createVesperaServer(deps: ServerDependencies): Server {
       sessionWatchdogLastAt: new Date().toISOString(),
       sessionWatchdogLastSummary: summary,
     });
-    return { results, checked: results.length, signedIn, degraded, summary };
+    store.setMaintenanceError("watchdog", summarizeErrors(errors));
+    return { results, checked: results.length, signedIn, degraded, summary, errors };
   }
 
-  async function runIdleMaintenance(): Promise<void> {
+  let busy: { step: MaintenanceStep; isCurrent: () => boolean } | undefined;
+
+  /**
+   * Runs one background job, if it is due. What went wrong is kept for the settings page, and never
+   * stops the other jobs. `prepare` notes the attempt and returns the work, or nothing.
+   */
+  async function maintain(
+    step: MaintenanceStep,
+    isCurrent: () => boolean,
+    prepare: (settings: AutomationSettings, nowMs: number) => (() => Promise<string | undefined>) | undefined,
+  ): Promise<void> {
+    if (!isCurrent()) return;
+    let problem: string | undefined;
+    try {
+      const run = prepare(store.getAutomationSettings(), Date.now());
+      if (!run) return;
+      busy = { step, isCurrent };
+      problem = await run();
+    } catch (err) {
+      problem = err instanceof Error ? err.message : String(err);
+    }
+    // The scheduler gave up on this run. A newer one says how things are.
+    if (!isCurrent()) return;
+    busy = undefined;
+    if (problem) console.warn(`[maintenance] ${step}: ${problem}`);
+    store.setMaintenanceError(step, problem);
+  }
+
+  const isDue = (lastAt: string | undefined, everyMs: number, nowMs: number) =>
+    nowMs - (lastAt ? Date.parse(lastAt) : 0) >= everyMs;
+  const hasEnabledAccounts = () => store.listChannels().some(c => c.connections.some(x => x.enabled));
+
+  async function runIdleMaintenance(isCurrent: () => boolean = () => true, mayGoOn: () => boolean = () => true): Promise<void> {
+    if (busy && !busy.isCurrent()) {
+      store.setMaintenanceError(busy.step, "Did not finish within 45 minutes.");
+      busy = undefined;
+    }
     if (liveBrowser.getSession()?.active) return;
-    const settings = store.getAutomationSettings();
-    const nowMs = Date.now();
+
+    // The time of an attempt is saved before it starts. A job that fails or hangs is then tried again
+    // after its usual pause, not every minute.
+    const attempt = () => new Date().toISOString();
 
     // 1. RSS auto-poll
-    if (settings.rssAutoSyncEnabled) {
+    if (mayGoOn()) await maintain("rss", isCurrent, (settings, nowMs) => {
       const feeds = store.listRssFeeds().filter(f => f.enabled);
-      const lastMs = settings.rssAutoSyncLastAt ? Date.parse(settings.rssAutoSyncLastAt) : 0;
-      if (feeds.length > 0 && nowMs - lastMs >= settings.rssAutoSyncMinutes * 60_000) {
+      const due = isDue(settings.rssAutoSyncLastAt, settings.rssAutoSyncMinutes * 60_000, nowMs);
+      if (!settings.rssAutoSyncEnabled || feeds.length === 0 || !due) return undefined;
+      store.updateAutomationSettings({ rssAutoSyncLastAt: attempt() });
+      return async () => {
+        const problems: string[] = [];
         for (const feed of feeds) {
-          await syncRssFeed(store, feed).catch(() => {});
+          try {
+            const outcome = await syncRssFeed(store, feed);
+            if (outcome.error) problems.push(`${feed.name}: ${outcome.error}`);
+          } catch (err) {
+            problems.push(`${feed.name}: ${err instanceof Error ? err.message : String(err)}`);
+          }
         }
-        store.updateAutomationSettings({ rssAutoSyncLastAt: new Date().toISOString() });
-      }
-    }
+        return summarizeErrors(problems);
+      };
+    });
 
     // 2. Session health watchdog (skips during local unit test runs with 0 connections)
-    if (settings.sessionWatchdogEnabled) {
-      const enabledCount = store.listChannels().reduce((acc, c) => acc + c.connections.filter(x => x.enabled).length, 0);
-      const lastWatchdogMs = settings.sessionWatchdogLastAt ? Date.parse(settings.sessionWatchdogLastAt) : 0;
-      if (enabledCount > 0 && nowMs - lastWatchdogMs >= settings.sessionWatchdogHours * 3_600_000) {
+    if (mayGoOn()) await maintain("watchdog", isCurrent, (settings, nowMs) => {
+      const due = isDue(settings.sessionWatchdogLastAt, settings.sessionWatchdogHours * 3_600_000, nowMs);
+      if (!settings.sessionWatchdogEnabled || !due || !hasEnabledAccounts()) return undefined;
+      store.updateAutomationSettings({ sessionWatchdogLastAt: attempt() });
+      return async () => {
         const outcome = await verifyAllEnabledSessions({ source: "watchdog" });
         console.log(`[watchdog] ${outcome.summary}`);
-      }
-    }
+        return summarizeErrors(outcome.errors);
+      };
+    });
 
     // 3. Scheduled analytics auto-sync
-    if (settings.analyticsAutoSyncEnabled) {
-      const enabledCount = store.listChannels().reduce((acc, c) => acc + c.connections.filter(x => x.enabled).length, 0);
-      const lastAnalyticsMs = settings.analyticsAutoSyncLastAt ? Date.parse(settings.analyticsAutoSyncLastAt) : 0;
-      if (enabledCount > 0 && nowMs - lastAnalyticsMs >= settings.analyticsAutoSyncHours * 3_600_000) {
-        await collectChannelAnalytics(store, {}).catch(() => {});
-        store.updateAutomationSettings({ analyticsAutoSyncLastAt: new Date().toISOString() });
-      }
-    }
+    if (mayGoOn()) await maintain("analytics", isCurrent, (settings, nowMs) => {
+      const due = isDue(settings.analyticsAutoSyncLastAt, settings.analyticsAutoSyncHours * 3_600_000, nowMs);
+      if (!settings.analyticsAutoSyncEnabled || !due || !hasEnabledAccounts()) return undefined;
+      store.updateAutomationSettings({ analyticsAutoSyncLastAt: attempt() });
+      return async () => summarizeErrors(((await collectChannelAnalytics(store, {})) as { errors?: unknown }).errors);
+    });
 
     // 4. Scheduled comments inbox auto-sync
-    if (settings.commentsAutoSyncEnabled) {
-      const enabledCount = store.listChannels().reduce((acc, c) => acc + c.connections.filter(x => x.enabled).length, 0);
-      const lastCommentsMs = settings.commentsAutoSyncLastAt ? Date.parse(settings.commentsAutoSyncLastAt) : 0;
-      if (enabledCount > 0 && nowMs - lastCommentsMs >= settings.commentsAutoSyncMinutes * 60_000) {
-        await syncChannelComments(store, {}).catch(() => {});
-        store.updateAutomationSettings({ commentsAutoSyncLastAt: new Date().toISOString() });
-      }
-    }
+    if (mayGoOn()) await maintain("comments", isCurrent, (settings, nowMs) => {
+      const due = isDue(settings.commentsAutoSyncLastAt, settings.commentsAutoSyncMinutes * 60_000, nowMs);
+      if (!settings.commentsAutoSyncEnabled || !due || !hasEnabledAccounts()) return undefined;
+      store.updateAutomationSettings({ commentsAutoSyncLastAt: attempt() });
+      return async () => summarizeErrors((await syncChannelComments(store, {})).errors);
+    });
   }
 
   scheduler.setIdleMaintenance?.(runIdleMaintenance);
@@ -570,7 +674,13 @@ export function createVesperaServer(deps: ServerDependencies): Server {
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
-      const pathname = decodeURIComponent(url.pathname);
+      let pathname: string;
+      try {
+        pathname = decodeURIComponent(url.pathname);
+      } catch {
+        sendJson(res, 400, { ok: false, error: "This address is not valid." });
+        return;
+      }
       const method = (req.method ?? "GET").toUpperCase();
       if (!config.publicBaseUrl) {
         const xfProto = req.headers["x-forwarded-proto"];
@@ -582,19 +692,25 @@ export function createVesperaServer(deps: ServerDependencies): Server {
 
       // If an explicit Authorization: Bearer token is provided by an API client, verify it cleanly.
       const authHeader = req.headers.authorization;
-      if (authHeader) {
-        const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-        const valid = bearer && (bearer === config.apiToken || store.verifyApiKey(bearer));
-        if (!valid) {
-          sendJson(res, 401, { ok: false, error: "Invalid Bearer API key." });
-          return;
-        }
+      if (authHeader && !isValidToken(authHeader)) {
+        sendJson(res, 401, { ok: false, error: "Invalid Bearer API key." });
+        return;
+      }
+      const otherSite = isFromOtherSite({
+        method,
+        headers: req.headers,
+        hasValidToken: Boolean(authHeader),
+        publicBaseUrl: config.publicBaseUrl,
+      });
+      if (otherSite) {
+        sendJson(res, 403, { ok: false, error: OTHER_SITE_MESSAGE });
+        return;
       }
 
       // ---------------- Health & Bootstrap ----------------
 
       if (pathname === "/api/health" && (method === "GET" || method === "HEAD")) {
-        const body = JSON.stringify({
+        sendJson(res, 200, {
           ok: true,
           name: "Vespera",
           version: VESPERA_VERSION,
@@ -610,11 +726,6 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           automationSettings: store.getAutomationSettings(),
           summary: store.statusSummary(),
         });
-        res.writeHead(200, {
-          "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "no-store",
-        });
-        res.end(method === "HEAD" ? undefined : body);
         return;
       }
 
@@ -674,7 +785,15 @@ export function createVesperaServer(deps: ServerDependencies): Server {
       }
 
       if (pathname === "/api/bootstrap" && method === "GET") {
-        sendJson(res, 200, {
+        // The web app asks for the brief on its own, and the other lists are in analytics already.
+        const {
+          markdownBrief: _brief,
+          playbooks: _playbooks,
+          learnings: _learnings,
+          benchmarks: _benchmarks,
+          ...intelligence
+        } = buildVideoIntelligence(store);
+        const payload = {
           ok: true,
           name: "Vespera",
           version: VESPERA_VERSION,
@@ -700,20 +819,26 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           webhooks: store.listWebhooks().map(w => ({ ...w, secret: `${w.secret.slice(0, 10)}...` })),
           apiKeys: store.listApiKeys().map(({ keyHash: _ignored, ...rest }) => rest),
           analytics: {
-            snapshots: store.listLatestChannelSnapshots(),
-            history: store.listChannelSnapshotHistory(),
             videos: store.listVideoMetrics(),
             playbooks: store.listChannelPlaybooks(),
             learnings: store.listChannelLearnings(),
             benchmarks: store.listChannelBenchmarks(),
-            intelligence: buildVideoIntelligence(store),
+            intelligence,
+            accountChecks: store.listAccountChecks(),
           },
           comments: {
             items: store.listChannelComments({ limit: 80 }),
             summary: store.commentSummary(),
           },
           aiSettings: store.getAiReplySettings(),
-        });
+        };
+        const etag = contentTag(payload);
+        if (matchesEtag(req.headers["if-none-match"], etag)) {
+          res.writeHead(304, { ETag: etag, "Cache-Control": "no-store", Vary: "Accept-Encoding" });
+          res.end();
+          return;
+        }
+        sendJson(res, 200, payload, { ETag: etag });
         return;
       }
 
@@ -731,9 +856,9 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           name: String(body.name ?? ""),
           shortCode: body.shortCode ? String(body.shortCode) : undefined,
           accentHex: body.accentHex ? String(body.accentHex) : undefined,
-          loginUrl: String(body.loginUrl ?? ""),
-          composeUrl: body.composeUrl ? String(body.composeUrl) : undefined,
-          analyticsUrl: body.analyticsUrl ? String(body.analyticsUrl) : undefined,
+          loginUrl: optionalWebUrl("loginUrl", body.loginUrl) ?? "",
+          composeUrl: optionalWebUrl("composeUrl", body.composeUrl),
+          analyticsUrl: optionalWebUrl("analyticsUrl", body.analyticsUrl),
           supportsVideo: body.supportsVideo !== false,
           supportsScheduling: Boolean(body.supportsScheduling),
           supportsSubreddit: Boolean(body.supportsSubreddit),
@@ -787,12 +912,18 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 400, { ok: false, error: "cadenceMode must be 'scheduled' or 'ad_hoc'." });
           return;
         }
+        const id = String(body.id ?? body.name ?? "");
+        const taken = store.getChannel(cleanChannelId(id));
+        if (taken) {
+          sendJson(res, 409, { ok: false, error: `There is a channel '${taken.id}' (${taken.name}) already. Choose another name.` });
+          return;
+        }
         const ch = store.upsertChannel({
-          id: String(body.id ?? body.name ?? ""),
+          id,
           name: String(body.name ?? ""),
           groupId: body.groupId ? String(body.groupId) : undefined,
-          timezone: body.timezone ? String(body.timezone) : undefined,
-          defaultPostTime: body.defaultPostTime ? String(body.defaultPostTime) : undefined,
+          timezone: body.timezone ? checkTimeZone(body.timezone) : undefined,
+          defaultPostTime: body.defaultPostTime ? checkClock(body.defaultPostTime) : undefined,
           cadenceMode: rawCadence,
         });
         sendJson(res, 201, { ok: true, channel: ch });
@@ -810,8 +941,8 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         const updated = store.updateChannelFields(channelItemMatch[1], {
           name: body.name !== undefined ? String(body.name) : undefined,
           groupId: body.groupId === null ? null : body.groupId !== undefined ? String(body.groupId) : undefined,
-          timezone: body.timezone !== undefined ? String(body.timezone) : undefined,
-          defaultPostTime: body.defaultPostTime !== undefined ? String(body.defaultPostTime) : undefined,
+          timezone: body.timezone !== undefined ? checkTimeZone(body.timezone) : undefined,
+          defaultPostTime: body.defaultPostTime !== undefined ? checkClock(body.defaultPostTime) : undefined,
           cadenceMode: rawCadence,
         });
         sendJson(res, updated ? 200 : 404, { ok: Boolean(updated), channel: updated });
@@ -838,10 +969,10 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           handle: String(body.handle ?? "@account"),
           enabled: body.enabled !== false,
           adapter: body.adapter ? (String(body.adapter) as AdapterKind) : undefined,
-          customLoginUrl: body.customLoginUrl ? String(body.customLoginUrl) : undefined,
-          customComposeUrl: body.customComposeUrl ? String(body.customComposeUrl) : undefined,
-          customAnalyticsUrl: body.customAnalyticsUrl ? String(body.customAnalyticsUrl) : undefined,
-          webhookUrl: body.webhookUrl ? String(body.webhookUrl) : undefined,
+          customLoginUrl: optionalWebUrl("customLoginUrl", body.customLoginUrl),
+          customComposeUrl: optionalWebUrl("customComposeUrl", body.customComposeUrl),
+          customAnalyticsUrl: optionalWebUrl("customAnalyticsUrl", body.customAnalyticsUrl),
+          webhookUrl: optionalWebUrl("webhookUrl", body.webhookUrl),
         });
         sendJson(res, 201, { ok: true, connection: conn });
         return;
@@ -850,16 +981,20 @@ export function createVesperaServer(deps: ServerDependencies): Server {
       const connItemMatch = /^\/api\/channels\/([a-zA-Z0-9_-]+)\/connections\/([^/]+)$/.exec(pathname);
       if (connItemMatch && method === "PATCH") {
         const body = await readBodyJson<Record<string, unknown>>(req);
+        const heldBefore = store.countHeldJobs();
         const updated = store.updateConnectionFields(connItemMatch[1], decodeURIComponent(connItemMatch[2]), {
           handle: body.handle !== undefined ? String(body.handle) : undefined,
           enabled: body.enabled !== undefined ? Boolean(body.enabled) : undefined,
           adapter: body.adapter !== undefined ? (String(body.adapter) as AdapterKind) : undefined,
-          customLoginUrl: body.customLoginUrl === null ? null : body.customLoginUrl ? String(body.customLoginUrl) : undefined,
-          customComposeUrl: body.customComposeUrl === null ? null : body.customComposeUrl ? String(body.customComposeUrl) : undefined,
-          customAnalyticsUrl: body.customAnalyticsUrl === null ? null : body.customAnalyticsUrl ? String(body.customAnalyticsUrl) : undefined,
-          webhookUrl: body.webhookUrl === null ? null : body.webhookUrl ? String(body.webhookUrl) : undefined,
+          customLoginUrl: body.customLoginUrl === null ? null : optionalWebUrl("customLoginUrl", body.customLoginUrl),
+          customComposeUrl: body.customComposeUrl === null ? null : optionalWebUrl("customComposeUrl", body.customComposeUrl),
+          customAnalyticsUrl:
+            body.customAnalyticsUrl === null ? null : optionalWebUrl("customAnalyticsUrl", body.customAnalyticsUrl),
+          webhookUrl: body.webhookUrl === null ? null : optionalWebUrl("webhookUrl", body.webhookUrl),
         });
-        sendJson(res, updated ? 200 : 404, { ok: Boolean(updated), connection: updated });
+        // Posts that were due while the account was off. They wait for a decision instead of going out now.
+        const putOnHold = store.countHeldJobs() - heldBefore;
+        sendJson(res, updated ? 200 : 404, { ok: Boolean(updated), connection: updated, putOnHold });
         return;
       }
 
@@ -917,8 +1052,16 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           res.end();
           return;
         }
-        const result = await handleOAuthCallback(store, plat, code, state);
-        res.writeHead(302, { Location: `/channels?workspace=${encodeURIComponent(result.channelId)}&oauth=ok` });
+        // The person comes back from the platform in a browser, so a problem has to end on a page as well.
+        const location = await handleOAuthCallback(store, plat, code, state).then(
+          result => `/channels?workspace=${encodeURIComponent(result.channelId)}&oauth=ok`,
+          (err: unknown) => {
+            const reason = err instanceof Error ? err.message : String(err);
+            console.warn(`[oauth] ${plat}: ${reason}`);
+            return `/channels?oauth=error&reason=${encodeURIComponent(reason.slice(0, 300))}`;
+          },
+        );
+        res.writeHead(302, { Location: location });
         res.end();
         return;
       }
@@ -933,7 +1076,9 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         }
         const body = await readBodyJson<{ platform?: string; customUrl?: string; forceBrowser?: boolean }>(req);
         const platformId = body.platform?.trim().toLowerCase();
-        let targetUrl = body.customUrl?.trim();
+        // Checked before anything changes: this goes to a browser as a command line argument.
+        const customUrl = optionalWebUrl("customUrl", body.customUrl);
+        let targetUrl = customUrl;
 
         if (platformId) {
           let conn = channel.connections.find(c => c.platform === platformId);
@@ -945,9 +1090,8 @@ export function createVesperaServer(deps: ServerDependencies): Server {
               adapter: "edge_studio",
               enabled: true,
             });
-          } else if (!conn.enabled) {
-            store.updateConnectionFields(channel.id, conn.id, { enabled: true });
           }
+          // An account that is switched off stays off until the sign-in has worked.
           if (!targetUrl) {
             targetUrl = edgeAdapter.resolveConnectionUrls(conn).loginUrl;
           }
@@ -957,7 +1101,9 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           return;
         }
 
-        if (!body.customUrl && !body.forceBrowser && platformId && isSupportedOAuthPlatform(platformId)) {
+        targetUrl = checkWebUrl("url", targetUrl);
+
+        if (!customUrl && !body.forceBrowser && platformId && isSupportedOAuthPlatform(platformId)) {
           if (isOAuthProviderConfigured(platformId)) {
             sendJson(res, 200, {
               ok: true,
@@ -971,7 +1117,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           }
         }
 
-        if (runtimeMode === "docker" && !body.customUrl) {
+        if (runtimeMode === "docker" && !customUrl) {
           if (liveBrowser.isAvailable()) {
             const session = await liveBrowser.start({ channel, platform: platformId, url: targetUrl });
             sendJson(res, 200, {
@@ -1063,40 +1209,11 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         mkdirSync(stagedDir, { recursive: true });
         const finalName = `${Date.now()}-${safeName}`;
         const destPath = join(stagedDir, finalName);
-        const outStream = createWriteStream(destPath);
-        let bytes = 0;
-
-        try {
-          for await (const rawChunk of req) {
-            const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-            bytes += buf.length;
-            if (bytes > MAX_STAGE_BYTES) {
-              outStream.destroy();
-              rmSync(destPath, { force: true });
-              sendJson(res, 413, { ok: false, error: "Staged file exceeds 50 MB limit." });
-              return;
-            }
-            if (!outStream.write(buf)) {
-              await new Promise<void>((resolveDrain, rejectDrain) => {
-                outStream.once("drain", resolveDrain);
-                outStream.once("error", rejectDrain);
-              });
-            }
-          }
-          await new Promise<void>((resolveFinish, rejectFinish) => {
-            outStream.once("finish", resolveFinish);
-            outStream.once("error", rejectFinish);
-            outStream.end();
-          });
-        } catch (err) {
-          outStream.destroy();
-          rmSync(destPath, { force: true });
-          throw err;
-        }
-
-        if (bytes === 0) {
-          rmSync(destPath, { force: true });
-          sendJson(res, 400, { ok: false, error: "Uploaded file body was empty." });
+        const received = await receiveFile(req, destPath, MAX_STAGE_BYTES, () =>
+          sendJson(res, 413, { ok: false, error: "Staged file exceeds 50 MB limit." }),
+        );
+        if (!received.ok) {
+          if (received.reason === "empty") sendJson(res, 400, { ok: false, error: "Uploaded file body was empty." });
           return;
         }
 
@@ -1104,7 +1221,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           ok: true,
           name: finalName,
           path: destPath,
-          bytes,
+          bytes: received.bytes,
         });
         return;
       }
@@ -1132,16 +1249,15 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           return;
         }
         const platformId = body.platform?.trim().toLowerCase() || undefined;
-        let targetUrl = body.url?.trim();
+        let targetUrl = optionalWebUrl("url", body.url);
         if (!targetUrl && platformId) {
           const conn = channel.connections.find(c => c.platform === platformId);
           targetUrl = conn
             ? edgeAdapter.resolveConnectionUrls(conn).loginUrl
             : store.getPlatformDefinition(platformId)?.loginUrl;
         }
-        if (!targetUrl) {
-          targetUrl = "https://studio.youtube.com/";
-        }
+        // A saved address can be older than this check.
+        targetUrl = checkWebUrl("url", targetUrl || "https://studio.youtube.com/");
         const session = await liveBrowser.start({ channel, platform: platformId, url: targetUrl });
         sendJson(res, 200, { ok: true, session });
         return;
@@ -1246,14 +1362,10 @@ export function createVesperaServer(deps: ServerDependencies): Server {
 
         for (const r of results) {
           store.saveSessionCheck(r);
-          if (r.status === "signed_in") {
-            const conn = channel.connections.find(c => c.platform === r.platform);
-            if (conn && !conn.enabled) {
-              store.updateConnectionFields(channel.id, conn.id, { enabled: true });
-            }
-          }
         }
-        sendJson(res, 200, { ok: true, results });
+        // A check only looks. It never switches an account on.
+        const isOff = new Set(channel.connections.filter(c => !c.enabled).map(c => c.platform));
+        sendJson(res, 200, { ok: true, results: results.map(r => ({ ...r, switchedOff: isOff.has(r.platform) })) });
         return;
       }
 
@@ -1290,9 +1402,19 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         }
         const visibility = rawVisibility === "unlisted" || rawVisibility === "private" || rawVisibility === "public" ? rawVisibility : undefined;
 
+        // Everything is checked before the first post is saved, so that a refusal saves none.
+        const status = body.status ? (String(body.status) as JobStatus) : "queued";
+        checkMediaPath("videoPath", body.videoPath, "video");
+        checkMediaPath("coverPath", body.coverPath, "image");
+        checkMediaPath("captionsPath", body.captionsPath, "captions");
+        checkHasVideo(platforms, status, body.videoPath);
+        const channel = store.getChannel(channelId);
+        if (!channel) {
+          sendJson(res, 404, { ok: false, error: `Unknown channel '${channelId}'.` });
+          return;
+        }
+        const { targetDate, publishAt } = newSlot(body, channel);
         const videoId = body.videoId ? String(body.videoId) : `post-${Date.now()}`;
-        const targetDate = String(body.targetDate ?? new Date().toISOString().slice(0, 10));
-        const publishAt = String(body.publishAt ?? `${targetDate}T10:00:00`);
         const platformOverrides =
           typeof body.platformOverrides === "object" && body.platformOverrides !== null
             ? (body.platformOverrides as Record<string, { title?: string; copy?: string; hashtags?: string[] }>)
@@ -1303,11 +1425,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           const override = platformOverrides?.[platform];
           const resolvedTitle = override?.title?.trim() || String(body.title ?? "Untitled Post");
           const resolvedCopy = override?.copy?.trim();
-          const resolvedHashtags = Array.isArray(override?.hashtags)
-            ? override.hashtags.map(String)
-            : Array.isArray(body.hashtags)
-              ? body.hashtags.map(String)
-              : undefined;
+          const resolvedHashtags = hashtagList(override?.hashtags) ?? hashtagList(body.hashtags);
           const resJob = store.enqueueJob({
             idempotencyKey: body.idempotencyKey ? `${body.idempotencyKey}:${platform}` : undefined,
             channelId,
@@ -1323,7 +1441,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
             videoBytes: typeof body.videoBytes === "number" ? body.videoBytes : undefined,
             coverPath: body.coverPath ? String(body.coverPath) : undefined,
             coverSha256: body.coverSha256 ? String(body.coverSha256) : undefined,
-            status: body.status ? (String(body.status) as JobStatus) : "queued",
+            status,
             payload: {
               title: resolvedTitle,
               description: resolvedCopy ?? (body.description ? String(body.description) : undefined),
@@ -1356,25 +1474,36 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         const body = await readBodyJson<{
           action?: "retry" | "cancel" | "delete" | "reschedule";
           jobIds?: string[];
+          /** What the caller shows for these posts. One that is something else by now is left alone. */
+          expectedStatuses?: Record<string, JobStatus>;
           filterStatus?: JobStatus;
           channelId?: string;
           targetDate?: string;
           publishAt?: string;
         }>(req);
         const action = body.action;
-        const jobIds = Array.isArray(body.jobIds) ? body.jobIds.map(String) : [];
+        const isRequeue = action === "retry" || action === "reschedule";
+        const askedIds = Array.isArray(body.jobIds) ? body.jobIds.map(String) : [];
+        // Someone may have cancelled a post since the page was loaded. Both of these would bring it back.
+        const jobIds = askedIds.filter(id => {
+          const expected = isRequeue ? body.expectedStatuses?.[id] : undefined;
+          return expected === undefined || store.getJob(id)?.status === expected;
+        });
         let affected = 0;
 
         if (action === "retry") {
           // Without either, this would publish everything that was ever cancelled.
-          if (jobIds.length === 0 && !body.filterStatus) {
+          if (askedIds.length === 0 && !body.filterStatus) {
             sendJson(res, 400, { ok: false, error: "Say which posts to retry: jobIds or a filterStatus." });
             return;
           }
-          affected = store.bulkRetryJobs(jobIds.length > 0 ? jobIds : undefined, {
-            channelId: body.channelId,
-            status: body.filterStatus,
-          });
+          // An empty list means "all with this status" to the store, so it never gets one that became empty here.
+          if (askedIds.length === 0 || jobIds.length > 0) {
+            affected = store.bulkRetryJobs(jobIds.length > 0 ? jobIds : undefined, {
+              channelId: body.channelId,
+              status: body.filterStatus,
+            });
+          }
         } else if (action === "cancel") {
           affected = store.bulkCancelJobs(jobIds);
         } else if (action === "delete") {
@@ -1384,14 +1513,18 @@ export function createVesperaServer(deps: ServerDependencies): Server {
             sendJson(res, 400, { ok: false, error: "targetDate and publishAt are required for bulk reschedule." });
             return;
           }
-          affected = store.bulkRescheduleJobs(jobIds, body.targetDate, body.publishAt);
+          const zones = jobIds.flatMap(id => {
+            const job = store.getJob(id);
+            return (job && store.getChannel(job.channelId)?.timezone) || [];
+          });
+          const slot = checkBulkSlot(body.targetDate, body.publishAt, zones);
+          affected = store.bulkRescheduleJobs(jobIds, slot.targetDate, slot.publishAt);
         } else {
           sendJson(res, 400, { ok: false, error: "Unsupported bulk action." });
           return;
         }
-        const isRequeue = action === "retry" || action === "reschedule";
         const selected =
-          action === "retry" && jobIds.length === 0
+          action === "retry" && askedIds.length === 0
             ? store.listJobs({ channelId: body.channelId, status: body.filterStatus })
             : jobIds.flatMap(id => store.getJob(id) ?? []);
         sendJson(res, 200, {
@@ -1404,6 +1537,8 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           uploading: selected.filter(job => job.uploadingSince).length,
           // Left alone, because someone has to check them before they go out again.
           maybePublic: isRequeue ? selected.filter(mayBePublic).length : 0,
+          // Left alone, because they are not what the caller thought.
+          changed: askedIds.length - jobIds.length,
         });
         return;
       }
@@ -1411,7 +1546,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
       // ---------------- Held posts ----------------
 
       if (pathname === "/api/held-posts" && method === "GET") {
-        sendJson(res, 200, { ok: true, ...getHeldPosts(store) });
+        sendJson(res, 200, { ok: true, ...getHeldPosts(store), pausedCount: store.countPausedJobs(["held"]) });
         return;
       }
 
@@ -1459,21 +1594,36 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 409, { ok: false, error: `Not saved: ${describeOutdated(current)}` });
           return;
         }
+        const channel = store.getChannel(current.channelId);
+        const slot = changedSlot(body, current, channel ?? { timezone: "UTC", defaultPostTime: "10:00" });
+        const payload =
+          typeof body.payload === "object" && body.payload !== null ? (body.payload as Record<string, unknown>) : undefined;
+        if (payload?.thumbnailPath !== current.payload.thumbnailPath) {
+          checkMediaPath("thumbnailPath", payload?.thumbnailPath, "image");
+        }
+        if (payload?.captionsPath !== current.payload.captionsPath) {
+          checkMediaPath("captionsPath", payload?.captionsPath, "captions");
+        }
+        // Queueing a draft is what creating a queued post does, so it needs the video as well.
+        if (current.status === "draft" && (nextStatus === "queued" || nextStatus === "scheduled")) {
+          checkHasVideo([current.platform], nextStatus, current.videoPath);
+        }
         const backInQueue = nextStatus === "queued" && current.status !== "queued";
-        const newTime = body.publishAt !== undefined && String(body.publishAt) !== current.publishAt;
+        const newTime = slot.publishAt !== undefined && slot.publishAt !== current.publishAt;
         const updated = store.updateJob(current.id, {
           confirmedAt: !isHeld && (backInQueue || newTime) ? new Date().toISOString() : undefined,
           title: body.title !== undefined ? String(body.title) : undefined,
           status: nextStatus,
-          targetDate: body.targetDate !== undefined ? String(body.targetDate) : undefined,
-          publishAt: body.publishAt !== undefined ? String(body.publishAt) : undefined,
+          targetDate: slot.targetDate,
+          publishAt: slot.publishAt,
           publishNowIfPastSlot: body.publishNowIfPastSlot !== undefined ? Boolean(body.publishNowIfPastSlot) : undefined,
           remoteId: body.remoteId === null ? null : typeof body.remoteId === "string" ? body.remoteId : undefined,
           remoteUrl: body.remoteUrl === null ? null : typeof body.remoteUrl === "string" ? body.remoteUrl : undefined,
           lastError: body.lastError === null ? null : undefined,
           nextRetryAt: body.nextRetryAt === null ? null : undefined,
           attemptsCount: typeof body.attemptsCount === "number" ? body.attemptsCount : undefined,
-          payload: typeof body.payload === "object" && body.payload !== null ? (body.payload as Record<string, unknown>) : undefined,
+          payload,
+          note: typeof body.note === "string" ? body.note.slice(0, 500) : undefined,
         });
         const notice = current.uploadingSince ? UPLOAD_STARTED_NOTICE : undefined;
         sendJson(res, updated ? 200 : 404, { ok: Boolean(updated), job: updated, notice });
@@ -1638,6 +1788,8 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 400, { ok: false, error: "visibility must be 'public', 'unlisted', or 'private'." });
           return;
         }
+        checkMediaPath("videoPath", body.videoPath.trim(), "video");
+        checkMediaPath("coverPath", body.coverPath, "image");
         assertNoLiveBrowserCollision(job.channelId);
         const result = await worker.replaceYouTubeVideo({
           jobId: job.id,
@@ -1668,10 +1820,25 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 400, { ok: false, error: "Valid manifestPath is required." });
           return;
         }
-        const manifest = JSON.parse(readFileSync(body.manifestPath, "utf8")) as PublishingManifest;
+        // The parser quotes the file in its message, so that message must not go back to the caller.
+        const readJson = (path: string): unknown => {
+          try {
+            return JSON.parse(readFileSync(path, "utf8"));
+          } catch {
+            throw badRequest(`${basename(path)} is not a readable JSON file.`);
+          }
+        };
+        const manifest = readJson(body.manifestPath) as PublishingManifest;
         const receipts = body.receiptsPath && existsSync(body.receiptsPath)
-          ? (JSON.parse(readFileSync(body.receiptsPath, "utf8")) as { receipts?: ExistingReceipt[] } | ExistingReceipt[])
+          ? (readJson(body.receiptsPath) as { receipts?: ExistingReceipt[] } | ExistingReceipt[])
           : [];
+        for (const deliverable of manifest.deliverables ?? []) {
+          checkMediaPath("files.videoPath", deliverable.files?.videoPath, "video");
+          checkMediaPath("files.coverPath", deliverable.files?.coverPath, "image");
+          for (const target of Object.values(deliverable.platforms ?? {})) {
+            checkMediaPath("coverPath", target?.coverPath ?? target?.thumbnailPath, "image");
+          }
+        }
         const receiptList = Array.isArray(receipts) ? receipts : receipts.receipts ?? [];
         const summary = store.importManifest(manifest, receiptList);
         sendJson(res, 200, { ok: true, summary });
@@ -1720,6 +1887,9 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           platform: body.platform,
           headless: body.headless,
         });
+        if (!body.channelId && !body.platform) {
+          store.setMaintenanceError("analytics", summarizeErrors((resSync as { errors?: unknown }).errors));
+        }
         sendJson(res, 200, {
           ok: true,
           ...resSync,
@@ -1836,16 +2006,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
 
       if (pathname === "/api/analytics/benchmarks/sync" && method === "POST") {
         const body = await readBodyJson<{ channelId?: string }>(req).catch(() => ({} as { channelId?: string }));
-        const targets = store.listChannelBenchmarks(body.channelId);
-        const updated = [];
-        for (const item of targets) {
-          try {
-            updated.push(await syncChannelBenchmark(store, item.id));
-          } catch {
-            updated.push(item);
-          }
-        }
-        sendJson(res, 200, { ok: true, benchmarks: updated });
+        sendJson(res, 200, { ok: true, ...(await syncChannelBenchmarks(store, body.channelId)) });
         return;
       }
 
@@ -1938,28 +2099,34 @@ export function createVesperaServer(deps: ServerDependencies): Server {
       // ---------------- Comments Inbox & Notification Center ----------------
 
       if (pathname === "/api/comments" && method === "GET") {
-        const channelId = url.searchParams.get("channelId") ?? undefined;
-        const platform = url.searchParams.get("platform") ?? undefined;
-        const unreadOnly = url.searchParams.get("unreadOnly") === "true";
-        const needsReplyOnly = url.searchParams.get("needsReplyOnly") === "true";
-        const handledOnly = url.searchParams.get("handledOnly") === "true";
-        const dismissedOnly = url.searchParams.get("dismissedOnly") === "true";
-        const includeDismissed = url.searchParams.get("includeDismissed") === "true";
+        const flag = (name: string) => url.searchParams.get(name) === "true";
+        const state = url.searchParams.get("state") || undefined;
+        const states = ["needs_reply", "unread", "replied", "handled", "dismissed", "all"];
+        if (state && !states.includes(state)) {
+          sendJson(res, 400, { ok: false, error: `state must be one of: ${states.join(", ")}.` });
+          return;
+        }
         const rawLimit = Number(url.searchParams.get("limit"));
-        const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 100;
+        const rawOffset = Number(url.searchParams.get("offset"));
+        const filters: CommentFilters = {
+          channelId: url.searchParams.get("channelId") ?? undefined,
+          platform: url.searchParams.get("platform") ?? undefined,
+          state: state as CommentFilters["state"],
+          unreadOnly: flag("unreadOnly"),
+          needsReplyOnly: flag("needsReplyOnly"),
+          handledOnly: flag("handledOnly"),
+          dismissedOnly: flag("dismissedOnly"),
+          includeDismissed: flag("includeDismissed"),
+          limit: Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(250, Math.floor(rawLimit)) : 100,
+          offset: Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0,
+        };
         sendJson(res, 200, {
           ok: true,
-          comments: store.listChannelComments({
-            channelId,
-            platform,
-            unreadOnly,
-            needsReplyOnly,
-            handledOnly,
-            dismissedOnly,
-            includeDismissed,
-            limit,
-          }),
-          summary: store.commentSummary(channelId),
+          comments: store.listChannelComments(filters),
+          total: store.countChannelComments(filters),
+          limit: filters.limit,
+          offset: filters.offset,
+          summary: store.commentSummary(filters.channelId),
         });
         return;
       }
@@ -1974,6 +2141,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           platform: body.platform,
           headless: body.headless,
         });
+        if (!body.channelId && !body.platform) store.setMaintenanceError("comments", summarizeErrors(resSync.errors));
         sendJson(res, 200, {
           ok: true,
           ...resSync,
@@ -1984,8 +2152,8 @@ export function createVesperaServer(deps: ServerDependencies): Server {
       }
 
       if (pathname === "/api/comments/mark-all-read" && method === "POST") {
-        const body = await readBodyJson<{ channelId?: string }>(req).catch(() => ({} as { channelId?: string }));
-        const updated = store.markAllCommentsRead(body.channelId);
+        const body = await readBodyJson<{ channelId?: string; platform?: string }>(req);
+        const updated = store.markAllCommentsRead(body.channelId, body.platform);
         sendJson(res, 200, {
           ok: true,
           updated,
@@ -2213,7 +2381,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         const feed = store.upsertRssFeed({
           id: body.id ? String(body.id) : undefined,
           name: String(body.name ?? "Feed"),
-          feedUrl: String(body.feedUrl ?? ""),
+          feedUrl: checkWebUrl("feedUrl", body.feedUrl ?? ""),
           channelId: String(body.channelId ?? ""),
           platforms: Array.isArray(body.platforms) ? body.platforms.map(String) : ["x"],
           autoPublish: Boolean(body.autoPublish),
@@ -2247,7 +2415,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         const hook = store.upsertWebhook({
           id: body.id ? String(body.id) : undefined,
           name: String(body.name ?? "Webhook"),
-          targetUrl: String(body.targetUrl ?? ""),
+          targetUrl: checkWebUrl("targetUrl", body.targetUrl ?? ""),
           secret: body.secret ? String(body.secret) : undefined,
           events: Array.isArray(body.events) ? body.events.map(String) : ["*"],
           enabled: body.enabled !== false,
@@ -2352,48 +2520,26 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           return;
         }
 
-        const st = statSync(verified.filePath);
-        const totalSize = st.size;
-        const ct = MIME_MAP[extname(verified.filePath).toLowerCase()] ?? "application/octet-stream";
         const rangeHeader = req.headers.range;
-
-        if (rangeHeader) {
-          const match = /bytes=(\d*)-(\d*)/.exec(rangeHeader);
-          if (match) {
-            const start = match[1] ? Number(match[1]) : 0;
-            const end = match[2] ? Math.min(Number(match[2]), totalSize - 1) : totalSize - 1;
-            if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || start >= totalSize) {
-              res.writeHead(416, { "Content-Range": `bytes */${totalSize}` });
-              res.end();
-              return;
-            }
-            res.writeHead(206, {
-              "Content-Type": ct,
-              "Content-Length": end - start + 1,
-              "Content-Range": `bytes ${start}-${end}/${totalSize}`,
-              "Accept-Ranges": "bytes",
-              "Cache-Control": "private, max-age=300",
-            });
-            if (method === "HEAD") {
-              res.end();
-              return;
-            }
-            createReadStream(verified.filePath, { start, end }).pipe(res);
-            return;
-          }
-        }
-
-        res.writeHead(200, {
-          "Content-Type": ct,
-          "Content-Length": totalSize,
+        const headers = {
+          "Content-Type": contentTypeOf(verified.filePath),
           "Accept-Ranges": "bytes",
           "Cache-Control": "private, max-age=300",
+        };
+        await sendFile(res, verified.filePath, ({ size }) => {
+          const match = rangeHeader ? /bytes=(\d*)-(\d*)/.exec(rangeHeader) : null;
+          if (!match) return { status: 200, headers: { ...headers, "Content-Length": size } };
+          const start = match[1] ? Number(match[1]) : 0;
+          const end = match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+          if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || start >= size) {
+            return { status: 416, headers: { "Content-Range": `bytes */${size}` }, noBody: true };
+          }
+          return {
+            status: 206,
+            headers: { ...headers, "Content-Length": end - start + 1, "Content-Range": `bytes ${start}-${end}/${size}` },
+            range: { start, end },
+          };
         });
-        if (method === "HEAD") {
-          res.end();
-          return;
-        }
-        createReadStream(verified.filePath).pipe(res);
         return;
       }
 
@@ -2428,50 +2574,19 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         mkdirSync(uploadDir, { recursive: true });
         const finalName = `${Date.now()}-${safeName}`;
         const destPath = join(uploadDir, finalName);
-        const hash = createHash("sha256");
-        const outStream = createWriteStream(destPath);
-        let bytes = 0;
-
-        try {
-          for await (const rawChunk of req) {
-            const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-            bytes += buf.length;
-            if (bytes > MAX_UPLOAD_BYTES) {
-              outStream.destroy();
-              rmSync(destPath, { force: true });
-              sendJson(res, 413, { ok: false, error: "File exceeds 512 MB upload limit." });
-              return;
-            }
-            hash.update(buf);
-            if (!outStream.write(buf)) {
-              await new Promise<void>((resolveDrain, rejectDrain) => {
-                outStream.once("drain", resolveDrain);
-                outStream.once("error", rejectDrain);
-              });
-            }
-          }
-          await new Promise<void>((resolveFinish, rejectFinish) => {
-            outStream.once("finish", resolveFinish);
-            outStream.once("error", rejectFinish);
-            outStream.end();
-          });
-        } catch (err) {
-          outStream.destroy();
-          rmSync(destPath, { force: true });
-          throw err;
-        }
-
-        if (bytes === 0) {
-          rmSync(destPath, { force: true });
-          sendJson(res, 400, { ok: false, error: "Uploaded file body was empty." });
+        const received = await receiveFile(req, destPath, MAX_UPLOAD_BYTES, () =>
+          sendJson(res, 413, { ok: false, error: "File exceeds 512 MB upload limit." }),
+        );
+        if (!received.ok) {
+          if (received.reason === "empty") sendJson(res, 400, { ok: false, error: "Uploaded file body was empty." });
           return;
         }
 
         sendJson(res, 201, {
           ok: true,
           path: destPath,
-          sha256: hash.digest("hex"),
-          bytes,
+          sha256: received.sha256,
+          bytes: received.bytes,
           filename: finalName,
         });
         return;
@@ -2480,39 +2595,88 @@ export function createVesperaServer(deps: ServerDependencies): Server {
       const videoMatch = /^\/api\/media\/video\/([a-zA-Z0-9_-]+)$/.exec(pathname);
       if (videoMatch && method === "GET") {
         const job = store.getJob(videoMatch[1]);
-        if (!job?.videoPath) {
+        if (!job?.videoPath || !isMediaFile(job.videoPath, "video")) {
           res.writeHead(404).end("No video associated with job");
           return;
         }
-        streamVideoFile(req, res, job.videoPath);
+        await streamVideoFile(req, res, job.videoPath);
         return;
       }
 
       const thumbMatch = /^\/api\/media\/thumb\/([a-zA-Z0-9_-]+)$/.exec(pathname);
       if (thumbMatch && method === "GET") {
+        const width = url.searchParams.has("w") ? Number(url.searchParams.get("w")) : undefined;
+        if (width !== undefined && !THUMB_WIDTHS.includes(width)) {
+          sendJson(res, 400, { ok: false, error: `w must be one of: ${THUMB_WIDTHS.join(", ")}.` });
+          return;
+        }
         const job = store.getJob(thumbMatch[1]);
-        const thumbPath = job?.payload.thumbnailPath ?? job?.coverPath;
-        if (!thumbPath || !existsSync(thumbPath)) {
+        const thumbPath = job?.payload.thumbnailPath || job?.coverPath;
+        const info = thumbPath && isMediaFile(thumbPath, "image") ? await stat(thumbPath).catch(() => undefined) : undefined;
+        if (!thumbPath || !info?.isFile()) {
           res.writeHead(404).end("Thumbnail not found");
           return;
         }
-        const ct = MIME_MAP[extname(thumbPath).toLowerCase()] ?? "image/jpeg";
-        res.writeHead(200, { "Content-Type": ct, "Cache-Control": "private, max-age=3600" });
-        createReadStream(thumbPath).pipe(res);
+        const sendOriginal = () =>
+          sendFile(res, thumbPath, ({ size }) => ({
+            status: 200,
+            headers: {
+              "Content-Type": contentTypeOf(thumbPath, "image/jpeg"),
+              "Content-Length": size,
+              "Cache-Control": "private, max-age=3600",
+            },
+          }));
+        if (width === undefined) {
+          await sendOriginal();
+          return;
+        }
+
+        const format = String(req.headers.accept ?? "").includes("image/webp") ? "webp" : "jpeg";
+        const small = thumbnail(thumbPath, info, width, format);
+        const headers = {
+          "Cache-Control": "private, max-age=86400, stale-while-revalidate=604800",
+          ETag: small.etag,
+          Vary: "Accept",
+        };
+        if (matchesEtag(req.headers["if-none-match"], small.etag)) {
+          res.writeHead(304, headers);
+          res.end();
+          return;
+        }
+        const file = await small.file();
+        if (!file) {
+          await sendOriginal();
+          return;
+        }
+        await sendFile(res, file, ({ size }) => ({
+          status: 200,
+          headers: { ...headers, "Content-Type": `image/${format}`, "Content-Length": size },
+        }));
         return;
       }
 
       const evMatch = /^\/api\/evidence\/([a-zA-Z0-9._-]+)$/.exec(pathname);
       if (evMatch && method === "GET") {
         const safeName = basename(evMatch[1]);
-        const target = join(config.evidenceDir, safeName);
-        if (!existsSync(target)) {
-          res.writeHead(404).end("Evidence screenshot not found");
+        const missing = "Evidence screenshot not found";
+        if (!isMediaFile(safeName, "image")) {
+          res.writeHead(404).end(missing);
           return;
         }
-        const ct = MIME_MAP[extname(safeName).toLowerCase()] ?? "image/png";
-        res.writeHead(200, { "Content-Type": ct });
-        createReadStream(target).pipe(res);
+        await sendFile(
+          res,
+          join(config.evidenceDir, safeName),
+          ({ size }) => ({
+            status: 200,
+            // The name carries the time, so a screenshot never changes.
+            headers: {
+              "Content-Type": contentTypeOf(safeName, "image/png"),
+              "Content-Length": size,
+              "Cache-Control": "private, max-age=86400",
+            },
+          }),
+          missing,
+        );
         return;
       }
 
@@ -2549,10 +2713,9 @@ export function createVesperaServer(deps: ServerDependencies): Server {
               },
             },
             proxyRes => {
-              res.writeHead(proxyRes.statusCode ?? 200, proxyRes.headers);
-              proxyRes.pipe(res);
-              proxyRes.once("end", resolveProxy);
-              proxyRes.once("error", resolveProxy);
+              const isPage = String(proxyRes.headers["content-type"] ?? "").includes("text/html");
+              res.writeHead(proxyRes.statusCode ?? 200, { ...proxyRes.headers, ...(isPage && HTML_HEADERS) });
+              pipeline(proxyRes, res, () => resolveProxy());
             },
           );
           proxyReq.once("error", err => {
@@ -2570,25 +2733,14 @@ export function createVesperaServer(deps: ServerDependencies): Server {
 
       // ---------------- Static SPA Serving ----------------
 
-      if (existsSync(webDistDir)) {
-        const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-        const candidate = join(webDistDir, rel);
-        if (candidate.startsWith(webDistDir) && existsSync(candidate) && statSync(candidate).isFile()) {
-          const ct = MIME_MAP[extname(candidate).toLowerCase()] ?? "application/octet-stream";
-          res.writeHead(200, { "Content-Type": ct });
-          createReadStream(candidate).pipe(res);
-          return;
-        }
-        const fallbackHtml = join(webDistDir, "index.html");
-        if (existsSync(fallbackHtml) && !pathname.startsWith("/api/")) {
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-          createReadStream(fallbackHtml).pipe(res);
-          return;
-        }
-      }
+      if (await serveWebApp(req, res, pathname)) return;
 
       sendJson(res, 404, { ok: false, error: `Not found: ${pathname}` });
     } catch (error) {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
       const statusCode =
         typeof (error as { statusCode?: unknown })?.statusCode === "number"
           ? ((error as { statusCode: number }).statusCode)
@@ -2601,6 +2753,19 @@ export function createVesperaServer(deps: ServerDependencies): Server {
   });
 
   server.on("upgrade", (req, socket, head) => {
+    // Without a listener, a connection that drops would stop the server.
+    socket.on("error", () => socket.destroy());
+    const otherSite = isFromOtherSite({
+      method: "GET",
+      headers: req.headers,
+      hasValidToken: isValidToken(req.headers.authorization),
+      publicBaseUrl: config.publicBaseUrl,
+      isUpgrade: true,
+    });
+    if (otherSite) {
+      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
     const rawUrl = req.url ?? "";
     if (!rawUrl.startsWith("/live-browser/") || !liveBrowser.getSession()) {
       socket.destroy();

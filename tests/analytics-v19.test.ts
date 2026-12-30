@@ -182,8 +182,9 @@ test("v1.9.0 store, HTTP PATCH /api/channels/:id, self-authored comment handling
   const afterRead = store.commentSummary("stewies-lab");
   assert.equal(afterRead.unreadCount, 0);
   assert.equal(afterRead.unreadNeedsReplyCount, 0);
-  assert.equal(afterRead.needsReplyCount, 0);
-  assert.equal(store.listChannelComments({ channelId: "stewies-lab", needsReplyOnly: true }).length, 0);
+  // Reading a comment does not answer it.
+  assert.equal(afterRead.needsReplyCount, 1);
+  assert.equal(store.listChannelComments({ channelId: "stewies-lab", needsReplyOnly: true }).length, 1);
 
   // 2. Monetization & Series Cohorts intelligence
   const t0 = new Date(Date.now() - 10 * 86_400_000).toISOString();
@@ -331,6 +332,7 @@ test("v1.9.0 store, HTTP PATCH /api/channels/:id, self-authored comment handling
         channelId: "jhinx-dev",
         platforms: ["youtube"],
         title: "Unlisted Demo",
+        videoPath: join(mediaDir, "clip.mp4"),
         targetDate: "2026-12-20",
         publishAt: "2026-12-20T12:00:00-05:00",
         visibility: "unlisted",

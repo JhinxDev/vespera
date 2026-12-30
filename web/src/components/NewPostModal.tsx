@@ -1,7 +1,17 @@
-import { CalendarClock, Film, Image as ImageIcon, Upload, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { api, buildChannelZonedIso, formatBytesCompact } from "../api";
-import type { BootstrapPayload, PostingSet, YouTubeVisibility } from "../types";
+import { CalendarClock, Film, Image as ImageIcon, Upload } from "lucide-react";
+import { useEffect, useRef, useState, type DragEvent, type FormEvent, type ReactNode } from "react";
+import { api, buildChannelZonedIso, uploadMedia, type UploadedMedia } from "../api";
+import { usePauseAfterChange } from "../doubleClick";
+import { instagramPostsComment } from "../followUp";
+import { formatBytes, formatRelativeDateLabel, formatTime12h } from "../format";
+import { isPausedJob, listActiveAccounts } from "../jobGroups";
+import type { BootstrapPayload, ChannelConfig, ChannelConnection, PostingSet, PublishJob, YouTubeVisibility } from "../types";
+import { instantOf, isWallTime, wallTimeAt, wallTimeOf, type WallTime } from "../zonedTime";
+import { closeQuestion, ConfirmQuestion } from "./ConfirmQuestion";
+import { Dialog } from "./Dialog";
+import { Field } from "./Field";
+import { PlatformIcon } from "./PlatformIcon";
+import { cutForX, XCutNote } from "./XLimitNote";
 
 interface Props {
   open: boolean;
@@ -22,199 +32,225 @@ const PLATFORM_COPY_LIMITS: Record<string, { label: string; max: number }> = {
   threads: { label: "Thread Text", max: 500 },
 };
 
-function findNextOpenSlot(
-  postingSet: PostingSet,
-  channelId: string,
-  existingJobs: BootstrapPayload["jobs"],
-): { targetDate: string; time: string } | null {
-  if (!postingSet.slots.length) return null;
+/** These take no post without a video. */
+const VIDEO_PLATFORMS = new Set(["youtube", "tiktok", "instagram"]);
+
+type MediaKind = "video" | "cover" | "captions";
+
+/** Why an account should not get a post without someone deciding so. Empty when it is ready. */
+function accountNote(connection: ChannelConnection): string {
+  if (!connection.enabled) return "off";
+  // A webhook has no account to sign in to.
+  if (connection.adapter !== "webhook" && connection.sessionStatus !== "signed_in") return "not signed in";
+  return "";
+}
+
+const readyPlatforms = (channel?: ChannelConfig) =>
+  channel?.connections.filter(c => !accountNote(c)).map(c => c.platform) ?? [];
+
+const postTimeOf = (channel?: ChannelConfig) => channel?.defaultPostTime || "10:00";
+
+function addDays(date: string, days: number): string {
+  return new Date(Date.parse(`${date}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+/** Today in the channel's zone, or tomorrow once today's posting time has passed. */
+function firstDate(channel?: ChannelConfig): string {
+  const now = wallTimeAt(Date.now(), channel?.timezone);
+  return now.time < postTimeOf(channel) ? now.date : addDays(now.date, 1);
+}
+
+/** The next time of a posting set that no post of this channel takes, as the channel's clock shows it. */
+function findNextOpenSlot(set: PostingSet, channel: ChannelConfig, data: BootstrapPayload): WallTime | null {
+  const active = listActiveAccounts(data.channels);
+  const minute = (instant: number) => Math.floor(instant / 60_000);
   const occupied = new Set(
-    existingJobs
-      .filter(j => j.channelId === channelId && j.status !== "cancelled")
-      .map(j => `${j.targetDate}:${j.publishAt.slice(11, 16)}`),
+    data.jobs
+      // A post on a switched-off account does not go out, so it takes no slot.
+      .filter((j: PublishJob) => j.channelId === channel.id && j.status !== "cancelled" && !isPausedJob(j, active))
+      .map(j => minute(instantOf(wallTimeOf(j.publishAt, channel.timezone), channel.timezone))),
   );
-  const now = new Date();
-  for (let offset = 0; offset < 30; offset += 1) {
-    const dt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + offset));
-    const dow = dt.getUTCDay();
-    const isoDate = dt.toISOString().slice(0, 10);
-    const matching = postingSet.slots
-      .filter(s => s.dayOfWeek === dow)
-      .sort((a, b) => a.time.localeCompare(b.time));
-    for (const slot of matching) {
-      if (offset === 0) {
-        const hhmmNow = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-        if (slot.time <= hhmmNow) continue;
-      }
-      if (!occupied.has(`${isoDate}:${slot.time}`)) {
-        return { targetDate: isoDate, time: slot.time };
-      }
+  const now = Date.now();
+  const today = wallTimeAt(now, set.timezone).date;
+  for (let offset = 0; offset < 60; offset += 1) {
+    const date = addDays(today, offset);
+    const weekday = new Date(`${date}T00:00:00Z`).getUTCDay();
+    for (const slot of set.slots.filter(s => s.dayOfWeek === weekday).sort((a, b) => a.time.localeCompare(b.time))) {
+      const instant = instantOf({ date, time: slot.time }, set.timezone);
+      if (instant > now && !occupied.has(minute(instant))) return wallTimeAt(instant, channel.timezone);
     }
   }
   return null;
 }
 
-export function NewPostModal({ open, defaultDate, activeChannelId, data, onClose, onCreated }: Props) {
-  const [channelId, setChannelId] = useState(
+export function NewPostModal(props: Props) {
+  // Mounted only while open, so every opening starts clean and a refresh never touches what is typed.
+  return props.open ? <NewPostForm {...props} /> : null;
+}
+
+function NewPostForm({ defaultDate, activeChannelId, data, onClose, onCreated }: Props) {
+  const [channelId, setChannelId] = useState(() =>
     activeChannelId && activeChannelId !== "all" ? activeChannelId : data.channels[0]?.id ?? "",
   );
-  const selectedChannel = data.channels.find(c => c.id === channelId) ?? data.channels[0];
-  const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>(["youtube", "tiktok", "x"]);
-  const [copyTab, setCopyTab] = useState<string>("all");
+  const channel = data.channels.find(c => c.id === channelId) ?? data.channels[0];
+  const [platforms, setPlatforms] = useState<string[]>(() => readyPlatforms(channel));
+  const [copyTab, setCopyTab] = useState("all");
   const [title, setTitle] = useState("");
   const [caption, setCaption] = useState("");
   const [hashtags, setHashtags] = useState("");
-  const [platformOverrides, setPlatformOverrides] = useState<Record<string, { title?: string; copy?: string }>>({});
+  const [overrides, setOverrides] = useState<Record<string, { title?: string; copy?: string }>>({});
   const [youtubeTags, setYoutubeTags] = useState("");
   const [youtubeCategory, setYoutubeCategory] = useState("");
   const [youtubeLanguage, setYoutubeLanguage] = useState("English");
   const [youtubeVisibility, setYoutubeVisibility] = useState<YouTubeVisibility>("public");
   const [subreddit, setSubreddit] = useState("");
-  const [targetDate, setTargetDate] = useState(defaultDate ?? new Date().toISOString().slice(0, 10));
-  const [postTime, setPostTime] = useState(selectedChannel?.defaultPostTime ?? "10:00");
-  const [selectedPostingSetId, setSelectedPostingSetId] = useState("");
-  const [publishNowIfPastSlot, setPublishNowIfPastSlot] = useState(true);
-  const [videoPath, setVideoPath] = useState("");
-  const [videoSha256, setVideoSha256] = useState<string | undefined>(undefined);
-  const [videoBytes, setVideoBytes] = useState<number | undefined>(undefined);
-  const [videoPreviewUrl, setVideoPreviewUrl] = useState<string | null>(null);
-  const [coverPath, setCoverPath] = useState("");
-  const [coverSha256, setCoverSha256] = useState<string | undefined>(undefined);
-  const [coverPreviewUrl, setCoverPreviewUrl] = useState<string | null>(null);
-  const [captionsPath, setCaptionsPath] = useState("");
-  const [uploadingKind, setUploadingKind] = useState<"video" | "cover" | "captions" | null>(null);
-  const [uploadPct, setUploadPct] = useState<number>(0);
-  const [dragTarget, setDragTarget] = useState<"video" | "cover" | null>(null);
-  const [delayMinutes, setDelayMinutes] = useState(0);
+  const [date, setDate] = useState(() => defaultDate ?? firstDate(channel));
+  const [time, setTime] = useState(() => postTimeOf(channel));
+  const [postingSetId, setPostingSetId] = useState("");
+  const [slotNote, setSlotNote] = useState("");
+  const [publishIfMissed, setPublishIfMissed] = useState(true);
+  const [publishNow, setPublishNow] = useState(false);
+  const [textOnly, setTextOnly] = useState(false);
+  const [media, setMedia] = useState<Partial<Record<MediaKind, UploadedMedia>>>({});
+  const [uploads, setUploads] = useState<Partial<Record<MediaKind, number>>>({});
+  const [previews, setPreviews] = useState<Partial<Record<MediaKind, string>>>({});
   const [followUpComment, setFollowUpComment] = useState("");
   const [repeatDays, setRepeatDays] = useState(0);
   const [saving, setSaving] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [discardAskedAt, setDiscardAskedAt] = useState<number | null>(null);
+  const controllers = useRef<Partial<Record<MediaKind, AbortController>>>({});
+  const previewUrls = useRef<Partial<Record<MediaKind, string>>>({});
+  usePauseAfterChange(discardAskedAt === null ? "" : String(discardAskedAt));
+
+  const videoPath = media.video?.path ?? "";
+  const uploading = Object.keys(uploads).length > 0;
+  const needsVideo = platforms.filter(p => VIDEO_PLATFORMS.has(p));
+  const platformName = (id: string) => data.platforms.find(p => p.id === id)?.name ?? id;
+  const isPast = isWallTime({ date, time }) && instantOf({ date, time }, channel?.timezone) <= Date.now();
+  const dirty =
+    uploading ||
+    [title, caption, hashtags, youtubeTags, youtubeCategory, subreddit, followUpComment, videoPath, media.cover?.path, media.captions?.path]
+      .some(Boolean) ||
+    Object.values(overrides).some(o => o.title || o.copy);
+
+  useEffect(
+    () => () => {
+      for (const controller of Object.values(controllers.current)) controller.abort();
+      for (const url of Object.values(previewUrls.current)) URL.revokeObjectURL(url);
+    },
+    [],
+  );
 
   useEffect(() => {
-    if (!open) return;
-    if (defaultDate) {
-      setTargetDate(defaultDate);
-    }
-    if (activeChannelId && activeChannelId !== "all") {
-      setChannelId(activeChannelId);
-    }
-    setErrMsg(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, defaultDate, activeChannelId, onClose]);
+    if (!dirty) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
 
-  useEffect(() => {
-    if (!selectedChannel) return;
-    setPostTime(selectedChannel.defaultPostTime || "10:00");
-    const enabledPlats = selectedChannel.connections.filter(c => c.enabled).map(c => c.platform);
-    if (enabledPlats.length > 0) {
-      setSelectedPlatforms(enabledPlats);
-    }
-  }, [selectedChannel]);
-
-  useEffect(() => {
-    return () => {
-      if (videoPreviewUrl) URL.revokeObjectURL(videoPreviewUrl);
-      if (coverPreviewUrl) URL.revokeObjectURL(coverPreviewUrl);
-    };
-  }, [videoPreviewUrl, coverPreviewUrl]);
-
-  const activeCopyMeta = useMemo(() => {
-    if (copyTab === "all") return { label: "Shared Caption / Post Body", max: 2200 };
-    return PLATFORM_COPY_LIMITS[copyTab] ?? { label: `${copyTab} Copy`, max: 2200 };
-  }, [copyTab]);
-
-  if (!open) return null;
+  function selectChannel(id: string) {
+    const next = data.channels.find(c => c.id === id);
+    setChannelId(id);
+    setPlatforms(readyPlatforms(next));
+    setTime(postTimeOf(next));
+    setCopyTab("all");
+    setPostingSetId("");
+    setSlotNote("");
+  }
 
   function togglePlatform(id: string) {
-    setSelectedPlatforms(prev => {
-      const next = prev.includes(id) ? prev.filter(p => p !== id) : [...prev, id];
-      if (!next.includes(copyTab) && copyTab !== "all") {
-        setCopyTab("all");
-      }
-      return next;
-    });
+    setPlatforms(prev => (prev.includes(id) ? prev.filter(p => p !== id) : [...prev, id]));
+    if (copyTab === id) setCopyTab("all");
   }
 
-  function applyPostingSetSlot(setId: string) {
-    setSelectedPostingSetId(setId);
+  function applyPostingSet(setId: string) {
+    setPostingSetId(setId);
+    setSlotNote("");
     const set = data.postingSets.find(s => s.id === setId);
-    if (!set || !selectedChannel) return;
-    const slot = findNextOpenSlot(set, selectedChannel.id, data.jobs);
+    if (!set || !channel) return;
+    const slot = findNextOpenSlot(set, channel, data);
     if (slot) {
-      setTargetDate(slot.targetDate);
-      setPostTime(slot.time);
+      setDate(slot.date);
+      setTime(slot.time);
+      setSlotNote(`Next free slot: ${formatRelativeDateLabel(slot.date)} at ${formatTime12h(slot.time)}.`);
+    } else {
+      setSlotNote("This set has no free slot in the next 60 days.");
     }
   }
 
-  function handleFileUpload(kind: "video" | "cover" | "captions", file: File | undefined) {
+  function setPreview(kind: MediaKind, file: File | null) {
+    const old = previewUrls.current[kind];
+    if (old) URL.revokeObjectURL(old);
+    const url = file && kind !== "captions" ? URL.createObjectURL(file) : undefined;
+    if (url) previewUrls.current[kind] = url;
+    else delete previewUrls.current[kind];
+    setPreviews(prev => ({ ...prev, [kind]: url }));
+  }
+
+  async function upload(kind: MediaKind, file: File | undefined) {
     if (!file) return;
-    setUploadingKind(kind);
-    setUploadPct(0);
+    controllers.current[kind]?.abort();
+    const controller = new AbortController();
+    controllers.current[kind] = controller;
+    const current = () => controllers.current[kind] === controller;
     setErrMsg(null);
-
-    if (kind === "video") {
-      if (videoPreviewUrl) URL.revokeObjectURL(videoPreviewUrl);
-      setVideoPreviewUrl(URL.createObjectURL(file));
-    } else if (kind === "cover") {
-      if (coverPreviewUrl) URL.revokeObjectURL(coverPreviewUrl);
-      setCoverPreviewUrl(URL.createObjectURL(file));
+    // The file that was there must not be sent in place of the one that was just chosen.
+    setMedia(prev => ({ ...prev, [kind]: undefined }));
+    setUploads(prev => ({ ...prev, [kind]: 0 }));
+    setPreview(kind, file);
+    try {
+      const result = await uploadMedia(kind, file, {
+        signal: controller.signal,
+        onProgress: percent => current() && setUploads(prev => ({ ...prev, [kind]: percent })),
+      });
+      if (current()) setMedia(prev => ({ ...prev, [kind]: result }));
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setErrMsg(err instanceof Error ? err.message : String(err));
+      setPreview(kind, null);
+    } finally {
+      if (current()) {
+        setUploads(prev => {
+          const { [kind]: _done, ...rest } = prev;
+          return rest;
+        });
+      }
     }
-
-    const url = `/api/media/upload?kind=${encodeURIComponent(kind)}&filename=${encodeURIComponent(file.name)}`;
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", url, true);
-    xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
-    xhr.upload.onprogress = evt => {
-      if (evt.lengthComputable && evt.total > 0) {
-        setUploadPct(Math.round((evt.loaded / evt.total) * 100));
-      }
-    };
-    xhr.onload = () => {
-      try {
-        const json = JSON.parse(xhr.responseText || "{}") as {
-          ok?: boolean;
-          path?: string;
-          sha256?: string;
-          bytes?: number;
-          error?: string;
-        };
-        if (xhr.status < 200 || xhr.status >= 300 || !json.ok || !json.path) {
-          throw new Error(json.error || `Upload failed (${xhr.status})`);
-        }
-        if (kind === "video") {
-          setVideoPath(json.path);
-          setVideoSha256(json.sha256);
-          setVideoBytes(json.bytes);
-        } else if (kind === "captions") {
-          setCaptionsPath(json.path);
-        } else {
-          setCoverPath(json.path);
-          setCoverSha256(json.sha256);
-        }
-      } catch (err) {
-        setErrMsg(err instanceof Error ? err.message : String(err));
-      } finally {
-        setUploadingKind(null);
-        setUploadPct(0);
-      }
-    };
-    xhr.onerror = () => {
-      setErrMsg("Network error during file upload.");
-      setUploadingKind(null);
-      setUploadPct(0);
-    };
-    xhr.send(file);
   }
 
-  async function handleSubmit(e: React.FormEvent) {
+  function typePath(kind: MediaKind, path: string) {
+    controllers.current[kind]?.abort();
+    delete controllers.current[kind];
+    setUploads(prev => {
+      const { [kind]: _done, ...rest } = prev;
+      return rest;
+    });
+    setPreview(kind, null);
+    setMedia(prev => ({ ...prev, [kind]: path ? { path } : undefined }));
+  }
+
+  /** What still stops this post, in words for the person. */
+  function problem(): string | null {
+    if (!channel || platforms.length === 0) return "Select a workspace and at least one platform.";
+    if (!title.trim()) return "Add a title.";
+    if (!videoPath && needsVideo.length > 0) {
+      return `${needsVideo.map(platformName).join(" and ")} ${needsVideo.length === 1 ? "needs" : "need"} a video. Add one or untick ${needsVideo.length === 1 ? "it" : "them"}.`;
+    }
+    if (!videoPath && !textOnly) return "Add a video, or tick Text only.";
+    if (!isWallTime({ date, time })) return "Choose a full date and time.";
+    if (instantOf({ date, time }, channel.timezone) <= Date.now() && !publishNow) {
+      return "This time has passed. Choose a later one, or tick Publish now.";
+    }
+    return null;
+  }
+
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!selectedChannel || selectedPlatforms.length === 0) {
-      setErrMsg("Select a workspace and at least one platform.");
+    if (saving || uploading) return;
+    const blocked = problem();
+    if (blocked || !channel) {
+      setErrMsg(blocked);
       return;
     }
     setSaving(true);
@@ -223,8 +259,8 @@ export function NewPostModal({ open, defaultDate, activeChannelId, data, onClose
       const parsedHashtags = hashtags.split(/[\s,]+/).map(t => t.trim()).filter(Boolean);
       const parsedYtTags = youtubeTags.split(",").map(t => t.trim()).filter(Boolean);
       const cleanOverrides: Record<string, { title?: string; copy?: string }> = {};
-      for (const plat of selectedPlatforms) {
-        const ov = platformOverrides[plat];
+      for (const plat of platforms) {
+        const ov = overrides[plat];
         if (ov && (ov.title?.trim() || ov.copy?.trim())) {
           cleanOverrides[plat] = {
             ...(ov.title?.trim() ? { title: ov.title.trim() } : {}),
@@ -234,441 +270,409 @@ export function NewPostModal({ open, defaultDate, activeChannelId, data, onClose
       }
 
       await api.post("/api/jobs", {
-        channelId: selectedChannel.id,
-        platforms: selectedPlatforms,
+        channelId: channel.id,
+        platforms,
         title: title.trim(),
         caption: caption.trim(),
         description: caption.trim(),
-        postText: caption.trim().slice(0, 280),
+        postText: cutForX(caption.trim()).kept,
         hashtags: parsedHashtags,
         tags: parsedYtTags.length > 0 ? parsedYtTags : undefined,
         category: youtubeCategory.trim() || undefined,
         videoLanguage: youtubeLanguage.trim() || undefined,
-        visibility: selectedPlatforms.includes("youtube") ? youtubeVisibility : undefined,
-        captionsPath: captionsPath.trim() || undefined,
+        visibility: platforms.includes("youtube") ? youtubeVisibility : undefined,
+        captionsPath: media.captions?.path.trim() || undefined,
         subreddit: subreddit.trim() || undefined,
-        targetDate,
-        publishAt: buildChannelZonedIso(targetDate, postTime || "10:00", selectedChannel.timezone),
-        publishNowIfPastSlot,
+        targetDate: date,
+        publishAt: buildChannelZonedIso(date, time, channel.timezone),
+        publishNowIfPastSlot: isPast ? true : publishIfMissed,
         videoPath: videoPath.trim() || undefined,
-        videoSha256,
-        videoBytes,
-        coverPath: coverPath.trim() || undefined,
-        coverSha256,
-        delayCommentMinutes: delayMinutes > 0 ? delayMinutes : undefined,
+        videoSha256: media.video?.sha256,
+        videoBytes: media.video?.bytes,
+        coverPath: media.cover?.path.trim() || undefined,
+        coverSha256: media.cover?.sha256,
         followUpComment: followUpComment.trim() || undefined,
         repeatIntervalDays: repeatDays > 0 ? repeatDays : undefined,
         ...(Object.keys(cleanOverrides).length > 0 ? { platformOverrides: cleanOverrides } : {}),
       });
-      setTitle("");
-      setCaption("");
-      setYoutubeTags("");
-      setYoutubeVisibility("public");
-      setPlatformOverrides({});
-      setVideoPath("");
-      setVideoSha256(undefined);
-      setVideoBytes(undefined);
-      setVideoPreviewUrl(null);
-      setCoverPath("");
-      setCoverSha256(undefined);
-      setCoverPreviewUrl(null);
-      setCaptionsPath("");
       await onCreated();
       onClose();
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : String(err));
-    } finally {
       setSaving(false);
     }
   }
 
-  const availableConns = selectedChannel?.connections.filter(c => c.enabled) ?? [];
-  const currentTitleValue = copyTab === "all" ? title : (platformOverrides[copyTab]?.title ?? title);
-  const currentCopyValue = copyTab === "all" ? caption : (platformOverrides[copyTab]?.copy ?? caption);
-  const titleLen = currentTitleValue.length;
-  const copyLen = currentCopyValue.length;
+  function requestClose() {
+    if (saving) return;
+    if (dirty) setDiscardAskedAt(performance.now());
+    else onClose();
+  }
+
+  const current = copyTab === "all" ? null : overrides[copyTab];
+  const titleValue = current?.title ?? title;
+  const copyValue = current?.copy ?? caption;
+  const copyMeta = copyTab === "all"
+    ? { label: "Shared Caption / Post Body", max: 2200 }
+    : PLATFORM_COPY_LIMITS[copyTab] ?? { label: `${platformName(copyTab)} Copy`, max: 2200 };
+  const xText = platforms.includes("x") ? overrides.x?.copy?.trim() || caption.trim() : "";
+  const commentPostedByInstagram =
+    platforms.includes("instagram") &&
+    instagramPostsComment(data, channel?.id ?? "", channel?.connections.find(c => c.platform === "instagram"));
+  const input = "vsp-input vsp-field";
+
+  const fileButton = (kind: MediaKind, label: string, accept: string) => (
+    <label className="vsp-button cursor-pointer has-focus-visible:outline-2 has-focus-visible:outline-[var(--accent-text)]">
+      <Upload className="h-3.5 w-3.5 text-[var(--accent-text)]" aria-hidden="true" />
+      <span>{uploads[kind] !== undefined ? `Uploading ${uploads[kind]}%` : label}</span>
+      <input
+        type="file"
+        accept={accept}
+        onChange={e => {
+          void upload(kind, e.target.files?.[0]);
+          e.target.value = "";
+        }}
+        className="sr-only"
+      />
+    </label>
+  );
+
+  const dropZone = (kind: "video" | "cover", heading: ReactNode, button: ReactNode, placeholder: string, extra?: ReactNode) => (
+    <div
+      onDrop={(e: DragEvent) => {
+        e.preventDefault();
+        void upload(kind, e.dataTransfer.files?.[0]);
+      }}
+      className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-elevated)]/40 p-3"
+    >
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)]">{heading}</span>
+        {button}
+      </div>
+      {uploads[kind] !== undefined && (
+        <div className="mb-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-hover)]" role="progressbar" aria-label={`${kind} upload`} aria-valuenow={uploads[kind]} aria-valuemin={0} aria-valuemax={100}>
+          <div className="h-full origin-left bg-[var(--accent-primary)]" style={{ transform: `scaleX(${(uploads[kind] ?? 0) / 100})` }} />
+        </div>
+      )}
+      {previews[kind] && kind === "video" && (
+        <video src={previews[kind]} muted controls className="mb-2 h-24 w-full rounded-lg bg-black object-contain" />
+      )}
+      {previews[kind] && kind === "cover" && (
+        <img src={previews[kind]} alt="Cover preview" className="mb-2 h-24 w-full rounded-lg object-cover" />
+      )}
+      <Field label={kind === "video" ? "Video file on the server" : "Cover file on the server"}>
+        {control => (
+          <input
+            {...control}
+            value={media[kind]?.path ?? ""}
+            onChange={e => typePath(kind, e.target.value)}
+            placeholder={placeholder}
+            className={input}
+          />
+        )}
+      </Field>
+      {extra}
+    </div>
+  );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={onClose}>
-      <form onSubmit={handleSubmit} onClick={e => e.stopPropagation()} className="vsp-card max-h-[92vh] w-full max-w-2xl space-y-3.5 overflow-y-auto rounded-xl p-5">
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5">
-          <div>
-            <h3 className="text-sm font-semibold">Schedule Cross-Platform Post</h3>
-            <p className="text-[11px] text-[var(--text-muted)]">
-              Timezone: {selectedChannel?.timezone ?? "America/Toronto"}
-            </p>
-          </div>
-          <button type="button" onClick={onClose} aria-label="Close modal">
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        {errMsg && <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">{errMsg}</div>}
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-secondary)]">Workspace</label>
-            <select value={selectedChannel?.id ?? ""} onChange={e => setChannelId(e.target.value)} className="vsp-input w-full rounded-lg px-3 py-1.5 text-xs">
-              {data.channels.map(ch => <option key={ch.id} value={ch.id}>{ch.name}</option>)}
-            </select>
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-secondary)]">Date</label>
-            <input type="date" value={targetDate} onChange={e => setTargetDate(e.target.value)} className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs font-mono-num" />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-secondary)]">Time ({selectedChannel?.timezone?.split("/")[1] ?? "Local"})</label>
-            <input type="time" value={postTime} onChange={e => setPostTime(e.target.value)} className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs font-mono-num" />
-          </div>
-        </div>
-
-        {data.postingSets.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs">
-            <CalendarClock className="h-3.5 w-3.5 text-[var(--accent-primary)] shrink-0" />
-            <span className="text-[var(--text-secondary)]">Quick Posting Set:</span>
-            <select
-              aria-label="Apply Posting Set next open slot"
-              value={selectedPostingSetId}
-              onChange={e => applyPostingSetSlot(e.target.value)}
-              className="vsp-input rounded-lg px-2 py-1 text-xs"
+    <Dialog
+      title="Schedule Cross-Platform Post"
+      description={channel ? `Times are in ${channel.timezone.replace(/_/g, " ")}.` : undefined}
+      onClose={requestClose}
+      width="44rem"
+      footer={
+        discardAskedAt !== null ? (
+          <div className="w-full">
+            <ConfirmQuestion
+              key={discardAskedAt}
+              title="Discard this post?"
+              confirmLabel="Discard post"
+              keepLabel="Keep editing"
+              keepFirst
+              isDanger
+              busy={false}
+              askedAt={discardAskedAt}
+              onConfirm={onClose}
+              onKeep={() => closeQuestion(() => setDiscardAskedAt(null), "new-post-cancel", () => {})}
             >
-              <option value="">Choose next open slot...</option>
+              What you entered is not saved.
+            </ConfirmQuestion>
+          </div>
+        ) : (
+          <>
+            {errMsg && (
+              <p role="alert" className="mr-auto min-w-0 flex-1 text-xs text-[var(--text-danger)]">
+                {errMsg}
+              </p>
+            )}
+            <button type="button" id="new-post-cancel" onClick={requestClose} className="vsp-button">
+              Cancel
+            </button>
+            <button type="submit" form="new-post-form" disabled={saving || uploading} className="vsp-button-primary">
+              {saving ? "Scheduling..." : uploading ? "Waiting for upload..." : "Add to Queue"}
+            </button>
+          </>
+        )
+      }
+    >
+      {/* A file dropped beside a drop zone must not open in place of the app. */}
+      <form
+        id="new-post-form"
+        noValidate
+        onSubmit={handleSubmit}
+        onDragOver={e => e.preventDefault()}
+        onDrop={e => e.preventDefault()}
+        className="space-y-3.5"
+      >
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <Field label="Workspace">
+            {control => (
+              <select {...control} data-autofocus value={channel?.id ?? ""} onChange={e => selectChannel(e.target.value)} className={input}>
+                {data.channels.map(ch => <option key={ch.id} value={ch.id}>{ch.name}</option>)}
+              </select>
+            )}
+          </Field>
+          <Field label="Date">
+            {control => <input {...control} type="date" value={date} onChange={e => { setDate(e.target.value); setPublishNow(false); }} className={input} />}
+          </Field>
+          <Field label="Time">
+            {control => <input {...control} type="time" value={time} onChange={e => { setTime(e.target.value); setPublishNow(false); }} className={input} />}
+          </Field>
+        </div>
+
+        {isPast ? (
+          <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs">
+            <p className="font-semibold text-[var(--text-warning)]">This time has passed.</p>
+            <label className="vsp-check">
+              <input type="checkbox" checked={publishNow} onChange={e => setPublishNow(e.target.checked)} />
+              Publish now, as soon as Auto-Post or Run due posts picks it up
+            </label>
+          </div>
+        ) : (
+          <label className="vsp-check">
+            <input type="checkbox" checked={publishIfMissed} onChange={e => setPublishIfMissed(e.target.checked)} />
+            If this time is missed, publish right away
+          </label>
+        )}
+
+        {data.postingSets.some(s => s.active) && (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs">
+            <CalendarClock className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" aria-hidden="true" />
+            <label htmlFor="new-post-set" className="text-[var(--text-secondary)]">Posting set</label>
+            <select id="new-post-set" value={postingSetId} onChange={e => applyPostingSet(e.target.value)} className="vsp-input vsp-field max-w-60">
+              <option value="">Choose the next free slot...</option>
               {data.postingSets.filter(s => s.active).map(s => (
                 <option key={s.id} value={s.id}>{s.name}</option>
               ))}
             </select>
+            <span role="status" className="text-[var(--text-muted)]">{slotNote}</span>
           </div>
         )}
 
-        <div>
-          <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">Target Platforms</label>
+        <fieldset>
+          <legend className="mb-1.5 text-xs font-medium text-[var(--text-secondary)]">Target platforms</legend>
           <div className="flex flex-wrap gap-1.5">
-            {availableConns.map(c => {
-              const active = selectedPlatforms.includes(c.platform);
+            {channel?.connections.map(c => {
+              const active = platforms.includes(c.platform);
+              const note = accountNote(c);
               return (
                 <button
                   key={c.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => togglePlatform(c.platform)}
-                  className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
-                    active ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--text-primary)]" : "border-[var(--border-subtle)] text-[var(--text-muted)]"
+                  className={`vsp-transition vsp-press vsp-tap inline-flex min-h-8 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                    active
+                      ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                      : "border-[var(--border-subtle)] text-[var(--text-muted)]"
                   }`}
                 >
-                  {c.platform}
+                  <PlatformIcon platformId={c.platform} platform={data.platforms.find(p => p.id === c.platform)} size="xs" />
+                  {platformName(c.platform)}
+                  {note && <span className="text-[var(--text-warning)]">({note})</span>}
                 </button>
               );
             })}
           </div>
-        </div>
+          {channel && channel.connections.length === 0 && (
+            <p className="text-xs text-[var(--text-muted)]">This workspace has no accounts yet. Add one under Channels.</p>
+          )}
+          {channel?.connections.some(c => !c.enabled && platforms.includes(c.platform)) && (
+            <p className="mt-1 text-xs text-[var(--text-muted)]">Posts for an account that is off wait until it is turned on.</p>
+          )}
+        </fieldset>
 
-        {/* Per-platform Copy Tabs */}
         <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3">
-          <div className="flex flex-wrap items-center gap-1 border-b border-[var(--border-subtle)] pb-2">
-            <button
-              type="button"
-              onClick={() => setCopyTab("all")}
-              className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
-                copyTab === "all" ? "bg-[var(--accent-primary)] text-white" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-              }`}
-            >
-              All Platforms
-            </button>
-            {selectedPlatforms.map(pid => {
-              const hasOverride = Boolean(platformOverrides[pid]?.title || platformOverrides[pid]?.copy);
-              return (
-                <button
-                  key={pid}
-                  type="button"
-                  onClick={() => setCopyTab(pid)}
-                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium capitalize ${
-                    copyTab === pid ? "bg-[var(--accent-primary)] text-white" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                  }`}
-                >
-                  {pid}{hasOverride ? " *" : ""}
-                </button>
-              );
-            })}
+          <div role="group" aria-label="Text per platform" className="flex flex-wrap items-center gap-1 border-b border-[var(--border-subtle)] pb-2">
+            {["all", ...platforms].map(id => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={copyTab === id}
+                onClick={() => setCopyTab(id)}
+                className={`vsp-tap min-h-7 rounded-md px-2.5 py-1 text-xs font-medium ${
+                  copyTab === id ? "bg-[var(--accent-primary)] text-white" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                }`}
+              >
+                {id === "all" ? "All Platforms" : platformName(id)}
+                {id !== "all" && (overrides[id]?.title || overrides[id]?.copy) ? " *" : ""}
+              </button>
+            ))}
           </div>
 
-          <div>
-            <div className="mb-1 flex items-center justify-between text-xs">
-              <label className="text-[var(--text-secondary)]">
-                {copyTab === "all" ? "Title / Hook" : `${copyTab} Custom Title`}
-              </label>
-              <span className={`font-mono-num text-[10px] ${titleLen > 100 ? "text-amber-400" : "text-[var(--text-muted)]"}`}>
-                {titleLen}{selectedPlatforms.includes("youtube") ? " / 100 YT" : ""}
-              </span>
-            </div>
-            <input
-              required={copyTab === "all"}
-              value={currentTitleValue}
-              onChange={e => {
-                const val = e.target.value;
-                if (copyTab === "all") {
-                  setTitle(val);
-                } else {
-                  setPlatformOverrides(prev => ({ ...prev, [copyTab]: { ...prev[copyTab], title: val } }));
-                }
-              }}
-              placeholder="Short descriptive hook..."
-              className="vsp-input w-full rounded-lg px-3 py-1.5 text-xs"
-            />
-          </div>
+          <Field
+            label={copyTab === "all" ? "Title / Hook" : `Own title for ${platformName(copyTab)}`}
+            aside={`${titleValue.length}${platforms.includes("youtube") ? " / 100 YT" : ""}`}
+          >
+            {control => (
+              <input
+                {...control}
+                required={copyTab === "all"}
+                value={titleValue}
+                onChange={e => {
+                  const val = e.target.value;
+                  if (copyTab === "all") setTitle(val);
+                  else setOverrides(prev => ({ ...prev, [copyTab]: { ...prev[copyTab], title: val } }));
+                }}
+                placeholder="Short descriptive hook..."
+                className={input}
+              />
+            )}
+          </Field>
 
-          <div>
-            <div className="mb-1 flex items-center justify-between text-xs">
-              <label className="text-[var(--text-secondary)]">{activeCopyMeta.label}</label>
-              <span className={`font-mono-num text-[10px] ${copyLen > activeCopyMeta.max ? "text-rose-400" : "text-[var(--text-muted)]"}`}>
-                {copyLen} / {activeCopyMeta.max}
-              </span>
-            </div>
-            <textarea
-              rows={3}
-              value={currentCopyValue}
-              onChange={e => {
-                const val = e.target.value;
-                if (copyTab === "all") {
-                  setCaption(val);
-                } else {
-                  setPlatformOverrides(prev => ({ ...prev, [copyTab]: { ...prev[copyTab], copy: val } }));
-                }
-              }}
-              placeholder={copyTab === "all" ? "Caption, summary, or chapters..." : `Optional custom copy solely for ${copyTab}...`}
-              className="vsp-input w-full rounded-lg px-3 py-1.5 text-xs"
-            />
-          </div>
+          <Field label={copyMeta.label} aside={`${copyValue.length} / ${copyMeta.max}`}>
+            {control => (
+              <textarea
+                {...control}
+                rows={3}
+                value={copyValue}
+                onChange={e => {
+                  const val = e.target.value;
+                  if (copyTab === "all") setCaption(val);
+                  else setOverrides(prev => ({ ...prev, [copyTab]: { ...prev[copyTab], copy: val } }));
+                }}
+                placeholder={copyTab === "all" ? "Caption, summary, or chapters..." : `Only for ${platformName(copyTab)}, optional...`}
+                className={input}
+              />
+            )}
+          </Field>
+          {(copyTab === "all" || copyTab === "x") && <XCutNote text={xText} />}
         </div>
 
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-secondary)]">Hashtags</label>
-            <input value={hashtags} onChange={e => setHashtags(e.target.value)} placeholder="#shorts #story" className="vsp-input w-full rounded-lg px-3 py-1.5 text-xs" />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-secondary)]">Subreddit (optional)</label>
-            <input value={subreddit} onChange={e => setSubreddit(e.target.value)} placeholder="r/videos" className="vsp-input w-full rounded-lg px-3 py-1.5 text-xs" />
-          </div>
-        </div>
-
-        {/* Drag-and-drop Media Upload Zones */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div
-            onDragOver={e => {
-              e.preventDefault();
-              setDragTarget("video");
-            }}
-            onDragLeave={() => setDragTarget(null)}
-            onDrop={e => {
-              e.preventDefault();
-              setDragTarget(null);
-              const file = e.dataTransfer.files?.[0];
-              if (file) handleFileUpload("video", file);
-            }}
-            className={`rounded-xl border border-dashed p-3 transition ${
-              dragTarget === "video" ? "border-[var(--accent-primary)] bg-[var(--accent-soft)]" : "border-[var(--border-strong)] bg-[var(--bg-elevated)]/40"
-            }`}
-          >
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)]">
-                <Film className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                Video (drag &amp; drop)
-              </span>
-              <label className="cursor-pointer inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)] hover:bg-[var(--bg-hover)]">
-                <Upload className="h-3 w-3" />
-                <span>{uploadingKind === "video" ? `${uploadPct}%` : "Browse"}</span>
-                <input
-                  type="file"
-                  accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm,.m4v"
-                  disabled={uploadingKind !== null}
-                  onChange={e => handleFileUpload("video", e.target.files?.[0])}
-                  className="hidden"
-                />
-              </label>
-            </div>
-            {uploadingKind === "video" && (
-              <div className="mb-2 h-1.5 w-full overflow-hidden rounded-full bg-black/40">
-                <div className="h-full bg-[var(--accent-primary)] transition-all" style={{ width: `${uploadPct}%` }} />
-              </div>
-            )}
-            {videoPreviewUrl && (
-              <video src={videoPreviewUrl} muted controls className="mb-2 max-h-24 w-full rounded-lg bg-black object-contain" />
-            )}
-            <input
-              value={videoPath}
-              onChange={e => {
-                setVideoPath(e.target.value);
-                setVideoSha256(undefined);
-                setVideoBytes(undefined);
-              }}
-              placeholder="/data/media/video.mp4"
-              className="vsp-input w-full rounded-lg px-3 py-1.5 text-[13px]"
-            />
-            {videoBytes !== undefined && (
-              <div className="mt-1 text-[10px] text-emerald-400">Uploaded ({formatBytesCompact(videoBytes)})</div>
-            )}
-          </div>
-
-          <div
-            onDragOver={e => {
-              e.preventDefault();
-              setDragTarget("cover");
-            }}
-            onDragLeave={() => setDragTarget(null)}
-            onDrop={e => {
-              e.preventDefault();
-              setDragTarget(null);
-              const file = e.dataTransfer.files?.[0];
-              if (file) handleFileUpload("cover", file);
-            }}
-            className={`rounded-xl border border-dashed p-3 transition ${
-              dragTarget === "cover" ? "border-[var(--accent-primary)] bg-[var(--accent-soft)]" : "border-[var(--border-strong)] bg-[var(--bg-elevated)]/40"
-            }`}
-          >
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)]">
-                <ImageIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                Cover / Thumbnail
-              </span>
-              <label className="cursor-pointer inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)] hover:bg-[var(--bg-hover)]">
-                <Upload className="h-3 w-3" />
-                <span>{uploadingKind === "cover" ? `${uploadPct}%` : "Browse"}</span>
-                <input
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
-                  disabled={uploadingKind !== null}
-                  onChange={e => handleFileUpload("cover", e.target.files?.[0])}
-                  className="hidden"
-                />
-              </label>
-            </div>
-            {uploadingKind === "cover" && (
-              <div className="mb-2 h-1.5 w-full overflow-hidden rounded-full bg-black/40">
-                <div className="h-full bg-[var(--accent-primary)] transition-all" style={{ width: `${uploadPct}%` }} />
-              </div>
-            )}
-            {coverPreviewUrl && (
-              <img src={coverPreviewUrl} alt="Cover preview" className="mb-2 max-h-24 w-full rounded-lg object-cover" />
-            )}
-            <input
-              value={coverPath}
-              onChange={e => {
-                setCoverPath(e.target.value);
-                setCoverSha256(undefined);
-              }}
-              placeholder="/data/media/thumb.jpg"
-              className="vsp-input w-full rounded-lg px-3 py-1.5 text-[13px]"
-            />
-          </div>
+          <Field label="Hashtags">
+            {control => <input {...control} value={hashtags} onChange={e => setHashtags(e.target.value)} placeholder="#shorts #story" className={input} />}
+          </Field>
+          {platforms.includes("reddit") && (
+            <Field label="Subreddit">
+              {control => <input {...control} value={subreddit} onChange={e => setSubreddit(e.target.value)} placeholder="r/videos" className={input} />}
+            </Field>
+          )}
         </div>
 
-        {selectedPlatforms.includes("youtube") && (
-          <div className="space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {dropZone(
+            "video",
+            <>
+              <Film className="h-3.5 w-3.5 text-[var(--accent-text)]" aria-hidden="true" />
+              Video (drag &amp; drop)
+            </>,
+            fileButton("video", "Choose video", "video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm,.m4v"),
+            "/data/media/video.mp4",
+            <>
+              {media.video?.bytes !== undefined && (
+                <p className="mt-1 text-xs text-[var(--text-success)]">Uploaded ({formatBytes(media.video.bytes)})</p>
+              )}
+              {!videoPath && uploads.video === undefined && needsVideo.length === 0 && platforms.length > 0 && (
+                <label className="vsp-check mt-1">
+                  <input type="checkbox" checked={textOnly} onChange={e => setTextOnly(e.target.checked)} />
+                  Text only, without a video
+                </label>
+              )}
+            </>,
+          )}
+          {dropZone(
+            "cover",
+            <>
+              <ImageIcon className="h-3.5 w-3.5 text-[var(--accent-text)]" aria-hidden="true" />
+              Cover / Thumbnail
+            </>,
+            fileButton("cover", "Choose image", "image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"),
+            "/data/media/thumb.jpg",
+          )}
+        </div>
+
+        {platforms.includes("youtube") && (
+          <fieldset className="space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
+            <legend className="sr-only">YouTube details</legend>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <Field label="YouTube Tags (comma-separated)">
+                {control => <input {...control} value={youtubeTags} onChange={e => setYoutubeTags(e.target.value)} placeholder="ai, coding, shorts" className={input} />}
+              </Field>
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">YouTube Tags (comma-separated)</label>
-                <input
-                  value={youtubeTags}
-                  onChange={e => setYoutubeTags(e.target.value)}
-                  placeholder="ai, coding, shorts"
-                  className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
-                />
-              </div>
-              <div>
-                <div className="mb-1 flex items-center justify-between gap-2">
-                  <label className="text-[11px] text-[var(--text-secondary)]">Captions (.srt / .vtt)</label>
-                  <label className="cursor-pointer inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)] hover:bg-[var(--bg-hover)]">
-                    <Upload className="h-3 w-3" />
-                    <span>{uploadingKind === "captions" ? `${uploadPct}%` : "Upload SRT"}</span>
+                <Field label="Captions file on the server (.srt / .vtt)">
+                  {control => (
                     <input
-                      type="file"
-                      accept=".srt,.vtt,.sbv"
-                      disabled={uploadingKind !== null}
-                      onChange={e => handleFileUpload("captions", e.target.files?.[0])}
-                      className="hidden"
+                      {...control}
+                      value={media.captions?.path ?? ""}
+                      onChange={e => typePath("captions", e.target.value)}
+                      placeholder="/data/media/captions.srt"
+                      className={input}
                     />
-                  </label>
-                </div>
-                <input
-                  value={captionsPath}
-                  onChange={e => setCaptionsPath(e.target.value)}
-                  placeholder="/data/media/captions.srt"
-                  className="vsp-input w-full rounded-lg px-3 py-1.5 text-[13px]"
-                />
+                  )}
+                </Field>
+                <div className="mt-1.5">{fileButton("captions", "Upload captions", ".srt,.vtt,.sbv")}</div>
               </div>
             </div>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-              <div>
-                <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">YouTube Category</label>
-                <input
-                  value={youtubeCategory}
-                  onChange={e => setYoutubeCategory(e.target.value)}
-                  placeholder="Science & Technology"
-                  className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">Video Language</label>
-                <input
-                  value={youtubeLanguage}
-                  onChange={e => setYoutubeLanguage(e.target.value)}
-                  placeholder="English"
-                  className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">Visibility</label>
-                <select
-                  aria-label="YouTube visibility"
-                  value={youtubeVisibility}
-                  onChange={e => setYoutubeVisibility(e.target.value as YouTubeVisibility)}
-                  className="vsp-input w-full rounded-lg px-2.5 py-1.5 text-xs"
-                >
-                  <option value="public">Public</option>
-                  <option value="unlisted">Unlisted</option>
-                  <option value="private">Private</option>
-                </select>
-              </div>
+              <Field label="YouTube Category">
+                {control => <input {...control} value={youtubeCategory} onChange={e => setYoutubeCategory(e.target.value)} placeholder="Science & Technology" className={input} />}
+              </Field>
+              <Field label="Video Language">
+                {control => <input {...control} value={youtubeLanguage} onChange={e => setYoutubeLanguage(e.target.value)} placeholder="English" className={input} />}
+              </Field>
+              <Field label="Visibility">
+                {control => (
+                  <select
+                    {...control}
+                    aria-label="YouTube visibility"
+                    value={youtubeVisibility}
+                    onChange={e => setYoutubeVisibility(e.target.value as YouTubeVisibility)}
+                    className={input}
+                  >
+                    <option value="public">Public</option>
+                    <option value="unlisted">Unlisted</option>
+                    <option value="private">Private</option>
+                  </select>
+                )}
+              </Field>
             </div>
             {youtubeVisibility !== "public" && (
-              <p className="text-[11px] text-amber-300/90">
+              <p className="text-xs text-[var(--text-warning)]">
                 Saved directly as {youtubeVisibility} on YouTube Studio (YouTube Schedule only supports Public).
               </p>
             )}
-          </div>
+          </fieldset>
         )}
 
-        <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer select-none">
-          <input
-            type="checkbox"
-            checked={publishNowIfPastSlot}
-            onChange={e => setPublishNowIfPastSlot(e.target.checked)}
-            className="h-3.5 w-3.5 rounded accent-[var(--accent-primary)]"
-          />
-          Publish immediately if scheduled time has already passed
-        </label>
-
-        <div className="vsp-subcard grid grid-cols-3 gap-2 rounded-lg p-3">
-          <div>
-            <label className="mb-1 block text-[11px] text-[var(--text-muted)]">Delay Comment (min)</label>
-            <input type="number" min={0} value={delayMinutes} onChange={e => setDelayMinutes(Number(e.target.value))} className="vsp-input w-full rounded px-2 py-1 text-xs font-mono-num" />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] text-[var(--text-muted)]">Repeat Every (days)</label>
-            <input type="number" min={0} value={repeatDays} onChange={e => setRepeatDays(Number(e.target.value))} className="vsp-input w-full rounded px-2 py-1 text-xs font-mono-num" />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] text-[var(--text-muted)]">Follow-Up Text</label>
-            <input value={followUpComment} onChange={e => setFollowUpComment(e.target.value)} placeholder="Source link..." className="vsp-input w-full rounded px-2 py-1 text-xs" />
-          </div>
-        </div>
-
-        <div className="flex justify-end gap-2 pt-2">
-          <button type="button" onClick={onClose} className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs">Cancel</button>
-          <button type="submit" disabled={saving || uploadingKind !== null} className="rounded-lg bg-[var(--accent-primary)] px-4 py-1.5 text-xs font-semibold text-white disabled:opacity-50">
-            {saving ? "Scheduling..." : "Add to Queue"}
-          </button>
+        <div className="vsp-subcard grid grid-cols-1 items-start gap-2 rounded-lg p-3 sm:grid-cols-3">
+          <Field label="Repeat every (days)">
+            {control => <input {...control} type="number" min={0} value={repeatDays} onChange={e => setRepeatDays(Number(e.target.value))} className={input} />}
+          </Field>
+          <Field
+            label="Follow-up comment"
+            className="sm:col-span-2"
+            hint={
+              commentPostedByInstagram
+                ? "Instagram posts it as the first comment. On other platforms you post it yourself: copy it from the post later."
+                : "Vespera does not post this. Copy it from the post later and post it yourself."
+            }
+          >
+            {control => <input {...control} value={followUpComment} onChange={e => setFollowUpComment(e.target.value)} placeholder="Source link..." className={input} />}
+          </Field>
         </div>
       </form>
-    </div>
+    </Dialog>
   );
 }

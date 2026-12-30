@@ -1,7 +1,11 @@
-import { Check, Copy, KeyRound, Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
-import { api, copyTextSafely } from "../api";
+import { Copy, Plus } from "lucide-react";
+import { useState, type FormEvent } from "react";
+import { api } from "../api";
+import { formatDate, formatRelativeTime } from "../format";
 import type { BootstrapPayload } from "../types";
+import { copyText } from "./automations/copyText";
+import { DeleteButton } from "./DeleteButton";
+import { Field } from "./Field";
 import type { NotifyFn } from "./ToastStack";
 
 interface Props {
@@ -10,148 +14,175 @@ interface Props {
   onRefresh: () => Promise<void>;
 }
 
+const MCP_SETTINGS = JSON.stringify(
+  { mcpServers: { vespera: { command: "npm", args: ["--prefix", "/path/to/vespera", "run", "mcp", "--silent"] } } },
+  null,
+  2,
+);
+
+const ENDPOINTS: ReadonlyArray<readonly [string, string, string]> = [
+  ["POST", "/mcp", "MCP over HTTP (JSON-RPC 2.0)"],
+  ["GET", "/api/bootstrap", "Everything the app shows"],
+  ["GET", "/api/analytics/intelligence", "Numbers and the brief"],
+  ["POST", "/api/analytics/sync", "Sync the numbers now"],
+  ["POST", "/api/jobs", "Plan a post on one or more platforms"],
+  ["POST", "/api/jobs/:id/run", "Publish now. Send expectedStatus, and publishAgain if it is out already"],
+  ["POST", "/api/jobs/bulk", "Retry, cancel, delete or move posts by jobIds"],
+  ["GET", "/api/held-posts", "Posts on hold after Vespera was off"],
+  ["POST", "/api/held-posts/release", "Let held posts go, by jobIds or all: true"],
+  ["POST", "/api/held-posts/cancel", "Drop held posts, by jobIds or all: true"],
+  ["POST", "/api/jobs/:id/delete-remote", "Delete the YouTube video for good"],
+  ["POST", "/api/jobs/:id/replace-video", "Upload a new YouTube video, then remove the old one"],
+  ["POST", "/api/channels/:id/youtube/delete-video", "Delete a YouTube video by ID or address"],
+  ["POST", "/api/channels/:id/connect", "Start a sign-in for an account"],
+  ["GET", "/api/oauth/instagram/start", "Instagram sign-in, answered at /callback"],
+  ["GET", "/api/oauth/threads/start", "Threads sign-in, answered at /callback"],
+  ["GET", "/api/public-media/:token", "Signed video address that Meta can fetch"],
+  ["POST", "/api/live-browser/stage-file", "Put a file in the browser for an upload"],
+  ["GET", "/api/live-browser/staged-files", "List those files"],
+  ["DELETE", "/api/live-browser/staged-files/:name", "Remove one of them"],
+  ["POST", "/api/platforms", "Add your own platform"],
+];
+
+const METHOD_CLASS: Record<string, string> = {
+  GET: "text-[var(--text-success)]",
+  POST: "text-[var(--text-info)]",
+  DELETE: "text-[var(--text-danger)]",
+};
+
+const block = "overflow-x-auto rounded-lg bg-[var(--bg-elevated)] p-3 text-xs text-[var(--text-secondary)]";
+
 export function ApiMcpView({ data, onNotify, onRefresh }: Props) {
-  const [keyName, setKeyName] = useState("");
-  const [newRawKey, setNewRawKey] = useState<string | null>(null);
-  const [copiedMcp, setCopiedMcp] = useState(false);
+  const [name, setName] = useState("");
+  const [newKey, setNewKey] = useState<string | null>(null);
+  const [making, setMaking] = useState(false);
 
-  const mcpSnippet = JSON.stringify(
-    {
-      mcpServers: {
-        vespera: {
-          command: "npm",
-          args: ["--prefix", "/path/to/vespera", "run", "mcp", "--silent"],
-        },
-      },
-    },
-    null,
-    2,
-  );
-
-  async function handleCreateKey(e: React.FormEvent) {
+  async function makeKey(e: FormEvent) {
     e.preventDefault();
+    setMaking(true);
     try {
-      const res = await api.post<{ ok: boolean; rawKey: string }>("/api/api-keys", {
-        name: keyName.trim() || "Automation Key",
-      });
-      setNewRawKey(res.rawKey);
-      setKeyName("");
+      const answer = await api.post<{ rawKey: string }>("/api/api-keys", { name: name.trim() || "Automation Key" });
+      setNewKey(answer.rawKey);
+      setName("");
       await onRefresh();
-      onNotify("success", "API key created. Copy it now before leaving this view.");
+      onNotify("success", "Key made. Copy it now.");
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setMaking(false);
     }
   }
 
   return (
-    <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-      <div className="vsp-card space-y-3 p-3.5">
-        <div>
-          <h3 className="flex items-center gap-2 text-sm font-semibold">
-            <KeyRound className="h-4 w-4 text-[var(--accent-primary)]" />
-            Bearer API Keys
-          </h3>
-          <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-            Authenticate external scripts, CI pipelines, and n8n/Make HTTP requests with <code>Authorization: Bearer &lt;key&gt;</code>.
-          </p>
-        </div>
-
-        <form onSubmit={handleCreateKey} className="flex gap-2">
-          <input
-            value={keyName}
-            onChange={e => setKeyName(e.target.value)}
-            placeholder="Key label (e.g. Render Agent)"
-            className="vsp-input flex-1 rounded-lg px-3 py-1.5 text-xs"
-          />
-          <button
-            type="submit"
-            className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
-          >
-            <Plus className="h-3.5 w-3.5" /> Create Key
-          </button>
-        </form>
-
-        {newRawKey && (
-          <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-3 text-xs">
-            <div className="font-semibold text-emerald-400">Copy your key now (shown once):</div>
-            <code className="mt-1 block break-all font-mono text-[11px] text-[var(--text-primary)]">{newRawKey}</code>
+    <div className="grid items-start gap-4 xl:grid-cols-12">
+      <div className="min-w-0 space-y-4 xl:col-span-5">
+        <section aria-labelledby="keys" className="vsp-card space-y-3 p-4 sm:p-5">
+          <div>
+            <h2 id="keys" className="text-base font-semibold text-[var(--text-primary)]">
+              Keys for scripts and agents
+            </h2>
+            <p className="text-[13px] text-[var(--text-secondary)]">A script sends its key with each request, in this header.</p>
           </div>
-        )}
+          <pre className={block}>
+            <code>Authorization: Bearer &lt;key&gt;</code>
+          </pre>
 
-        <div className="space-y-2">
-          {data.apiKeys.map(k => (
-            <div key={k.id} className="vsp-subcard flex items-center justify-between rounded-lg px-3 py-2 text-xs">
-              <div>
-                <div className="font-semibold">{k.name}</div>
-                <div className="tabular-nums text-xs text-[var(--text-muted)]">{k.keyPrefix}... · {k.createdAt.slice(0, 10)}</div>
-              </div>
-              <button
-                type="button"
-                aria-label={`Revoke key ${k.name}`}
-                onClick={() => api.del(`/api/api-keys/${k.id}`).then(onRefresh)}
-                className="text-rose-400 hover:text-rose-300"
-              >
-                <Trash2 className="h-4 w-4" />
+          <form onSubmit={makeKey} className="flex flex-wrap items-end gap-2">
+            <Field label="Name of the new key" className="min-w-48 flex-1">
+              {control => (
+                <input
+                  {...control}
+                  className="vsp-input vsp-field"
+                  placeholder="Such as render agent"
+                  value={name}
+                  onChange={e => setName(e.target.value)}
+                />
+              )}
+            </Field>
+            <button type="submit" className="vsp-button-primary" disabled={making}>
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              Make a key
+            </button>
+          </form>
+
+          {newKey && (
+            <div role="status" className="space-y-2">
+              <p className="text-sm font-semibold text-[var(--text-success)]">Copy your key now. It is shown only once.</p>
+              <pre className={`${block} break-all whitespace-pre-wrap`}>
+                <code>{newKey}</code>
+              </pre>
+              <button type="button" className="vsp-button" onClick={() => void copyText(newKey, onNotify, "Key copied.")}>
+                <Copy className="h-4 w-4" aria-hidden="true" />
+                Copy key
               </button>
             </div>
-          ))}
-          {data.apiKeys.length === 0 && <div className="text-xs text-[var(--text-muted)]">No custom API keys created yet.</div>}
-        </div>
-      </div>
+          )}
 
-      <div className="space-y-4">
-        <div className="vsp-card space-y-3 rounded-xl p-4">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold">MCP Server Configuration</h3>
-            <button
-              type="button"
-              onClick={async () => {
-                const ok = await copyTextSafely(mcpSnippet);
-                if (ok) {
-                  setCopiedMcp(true);
-                  setTimeout(() => setCopiedMcp(false), 1800);
-                  onNotify("success", "Copied MCP JSON configuration.");
-                } else {
-                  onNotify("error", "Clipboard unavailable; select and copy manually.");
-                }
-              }}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs"
-            >
-              {copiedMcp ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-              {copiedMcp ? "Copied" : "Copy JSON"}
+          {data.apiKeys.length === 0 ? (
+            <p className="text-[13px] text-[var(--text-muted)]">No keys yet.</p>
+          ) : (
+            <ul className="divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)]">
+              {data.apiKeys.map(key => (
+                <li key={key.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold break-words text-[var(--text-primary)]">{key.name}</p>
+                    <p className="text-xs tabular-nums text-[var(--text-muted)]">
+                      Starts with {key.keyPrefix}. Made {formatDate(key.createdAt)}.{" "}
+                      {key.lastUsedAt ? `Used ${formatRelativeTime(key.lastUsedAt).toLowerCase()}.` : "Never used."}
+                    </p>
+                  </div>
+                  <DeleteButton
+                    label={`Delete key ${key.name}`}
+                    title={`Delete ${key.name}?`}
+                    description="Scripts that use this key stop working at once."
+                    confirmLabel="Delete key"
+                    doneMessage="Key deleted."
+                    onNotify={onNotify}
+                    onDelete={async () => {
+                      await api.del(`/api/api-keys/${encodeURIComponent(key.id)}`);
+                      await onRefresh();
+                    }}
+                  />
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section aria-labelledby="mcp" className="vsp-card space-y-3 p-4 sm:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 id="mcp" className="text-base font-semibold text-[var(--text-primary)]">
+              Connect an agent (MCP)
+            </h2>
+            <button type="button" className="vsp-button" onClick={() => void copyText(MCP_SETTINGS, onNotify, "Settings copied.")}>
+              <Copy className="h-4 w-4" aria-hidden="true" />
+              Copy
             </button>
           </div>
-          <pre className="vsp-subcard overflow-x-auto rounded-lg p-3 font-mono text-[11px] text-[var(--text-secondary)]">
-            {mcpSnippet}
+          <p className="text-[13px] text-[var(--text-secondary)]">
+            Add this to the agent's MCP settings and put the folder of Vespera in place of /path/to/vespera.
+          </p>
+          <pre className={block}>
+            <code>{MCP_SETTINGS}</code>
           </pre>
-        </div>
-
-        <div className="vsp-card space-y-2 rounded-xl p-4 text-xs">
-          <h3 className="text-sm font-semibold">REST API &amp; MCP Endpoints</h3>
-          <div className="space-y-2 tabular-nums text-[13px] text-[var(--text-secondary)]">
-            <div><span className="text-sky-400">POST</span> /mcp (Streamable HTTP JSON-RPC 2.0)</div>
-            <div><span className="text-emerald-400">GET</span> /api/bootstrap</div>
-            <div><span className="text-emerald-400">GET</span> /api/analytics/intelligence</div>
-            <div><span className="text-sky-400">POST</span> /api/jobs (cross-post array)</div>
-            <div><span className="text-sky-400">POST</span> /api/jobs/:id/run (publish now, with the expectedStatus that you know, and publishAgain if it is out already)</div>
-            <div><span className="text-sky-400">POST</span> /api/jobs/bulk (retry, cancel, delete or reschedule by jobIds)</div>
-            <div><span className="text-emerald-400">GET</span> /api/held-posts (posts on hold after Vespera was off)</div>
-            <div><span className="text-sky-400">POST</span> /api/held-posts/release &amp; /cancel (by jobIds, or all: true)</div>
-            <div><span className="text-sky-400">POST</span> /api/jobs/:id/delete-remote (YouTube Delete forever)</div>
-            <div><span className="text-sky-400">POST</span> /api/jobs/:id/replace-video (upload-first YouTube replace)</div>
-            <div><span className="text-sky-400">POST</span> /api/channels/:id/youtube/delete-video (delete by ID/URL)</div>
-            <div><span className="text-sky-400">POST</span> /api/channels/:id/connect (OAuth or KasmVNC Live Browser)</div>
-            <div><span className="text-emerald-400">GET</span> /api/oauth/instagram/start &amp; /callback (Instagram API with Instagram Login)</div>
-            <div><span className="text-emerald-400">GET</span> /api/oauth/threads/start &amp; /callback (Official Threads API)</div>
-            <div><span className="text-emerald-400">GET</span> /api/public-media/:token (HMAC-signed media URL with Range for Meta ingest)</div>
-            <div><span className="text-sky-400">POST</span> /api/live-browser/stage-file (stage local file into container)</div>
-            <div><span className="text-emerald-400">GET</span> /api/live-browser/staged-files (list staged container files)</div>
-            <div><span className="text-rose-400">DELETE</span> /api/live-browser/staged-files/:name (remove staged file)</div>
-            <div><span className="text-sky-400">POST</span> /api/platforms (register custom platform)</div>
-            <div><span className="text-sky-400">POST</span> /api/analytics/sync (refresh live metrics)</div>
-          </div>
-        </div>
+        </section>
       </div>
+
+      <section aria-labelledby="endpoints" className="vsp-card @container min-w-0 space-y-3 p-4 sm:p-5 xl:col-span-7">
+        <h2 id="endpoints" className="text-base font-semibold text-[var(--text-primary)]">
+          Web addresses of the API
+        </h2>
+        <ul className="grid gap-x-6 @xl:grid-cols-2">
+          {ENDPOINTS.map(([method, path, does]) => (
+            <li key={`${method} ${path}`} className="min-w-0 border-t border-[var(--border-subtle)] py-2">
+              <p className="text-[13px] break-all text-[var(--text-primary)]">
+                <span className={`font-semibold ${METHOD_CLASS[method]}`}>{method}</span> {path}
+              </p>
+              <p className="text-xs text-[var(--text-muted)]">{does}</p>
+            </li>
+          ))}
+        </ul>
+      </section>
     </div>
   );
 }

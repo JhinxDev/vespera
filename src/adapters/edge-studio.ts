@@ -6,6 +6,47 @@ import { chromium, type BrowserContext, type Locator, type Page } from "playwrig
 
 const execFileAsync = promisify(execFile);
 import { isOut, maybePublic, MAYBE_PUBLIC_MESSAGE, saysMaybePublic } from "../publish-once.js";
+import {
+  answerTikTokQuestion,
+  discardUnsavedTikTokDraft,
+  findInTikTokList,
+  findNewXPost,
+  findRecentTikTokTwin,
+  isNewText,
+  isYouTubeStillUploading,
+  judgeFacebookPost,
+  judgeInstagramPost,
+  judgeRedditPost,
+  judgeThreadsPost,
+  judgeTikTokPost,
+  judgeYouTubePublish,
+  ownXStatusIds,
+  readPostPageState,
+  readTikTokPostState,
+  readXStatusLinks,
+  readYouTubePublishState,
+  tikTokPostUrl,
+  waitForPost,
+  watchTikTok,
+  type PostPageState,
+  type PostVerdict,
+  type XStatusLink,
+} from "./post-proof.js";
+import { trimProfileCaches } from "./profile-cache.js";
+import {
+  currentProfileRun,
+  isChannelProfileLocked,
+  holdChannelProfileLock,
+  isProfileInUseByEdge,
+  killProfileBrowser,
+  ProfileLockedError,
+  ProfileTimeoutError,
+  PUBLISH_TIME_LIMIT_MS,
+  withChannelProfileLock,
+} from "./profile-lock.js";
+import { startVirtualDisplay, type VirtualDisplay } from "./virtual-display.js";
+
+export { isChannelProfileLocked, isProfileInUseByEdge, ProfileLockedError, trimProfileCaches, withChannelProfileLock };
 import type { AdapterExecutionOptions, PublishAdapter } from "./types.js";
 import type {
   ChannelConfig,
@@ -20,8 +61,28 @@ import type {
   YouTubeVisibility,
 } from "../types.js";
 
-export const LINUX_CHROME_USER_AGENT =
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+/** What a headless browser says it is: the same version as the installed one, without "Headless". */
+export function linuxUserAgent(versionText: string | undefined): string {
+  const major = /\b(\d{2,4})\.\d+\.\d+/.exec(versionText ?? "")?.[1] ?? "136";
+  return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+}
+
+const userAgents = new Map<string, Promise<string>>();
+
+function headlessUserAgent(executable: string | undefined): Promise<string> {
+  if (!executable) return Promise.resolve(linuxUserAgent(undefined));
+  let found = userAgents.get(executable);
+  if (!found) {
+    found = execFileAsync(executable, ["--version"], { timeout: 10_000 })
+      .then(({ stdout }) => linuxUserAgent(String(stdout)))
+      .catch(() => linuxUserAgent(undefined));
+    userAgents.set(executable, found);
+  }
+  return found;
+}
+
+/** Keeps the saved profile from growing with cached pages and videos. */
+const CACHE_SIZE_ARGS = ["--disk-cache-size=104857600", "--media-cache-size=52428800"];
 
 export function normalizeHandle(value?: string): string {
   return (value ?? "").trim().replace(/^@+/, "").toLowerCase();
@@ -198,11 +259,8 @@ export function buildYouTubeVideoEditUrl(videoId: string): string {
 export function isYouTubeVideoAlreadyMissingSnapshot(url: string, bodyText: string, videoId?: string): boolean {
   const lowerUrl = (url ?? "").toLowerCase();
   const lowerBody = (bodyText ?? "").toLowerCase();
-  if (
-    /this video isn'?t available|video not found|video has been deleted|cannot find this video|we couldn'?t find that video|oops,\s*something went wrong/i.test(
-      lowerBody,
-    )
-  ) {
+  // "Oops, something went wrong" is a hiccup of Studio, not a missing video, so it is not on this list.
+  if (/this video isn'?t available|video not found|video has been deleted|cannot find this video|we couldn'?t find that video/i.test(lowerBody)) {
     return true;
   }
   if (
@@ -214,6 +272,56 @@ export function isYouTubeVideoAlreadyMissingSnapshot(url: string, bodyText: stri
     return true;
   }
   return false;
+}
+
+/**
+ * Whether YouTube itself says that there is no such video. A private video answers 401 or 403 and a
+ * public one 200, so only "not found" counts. No answer at all proves nothing.
+ */
+export async function youTubeOEmbedSaysMissing(videoId: string, fetchImpl: typeof fetch = fetch): Promise<boolean> {
+  try {
+    const res = await fetchImpl(
+      `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://youtu.be/${videoId}`)}&format=json`,
+      { signal: AbortSignal.timeout(8_000) },
+    );
+    if (res.status === 404) return true;
+    return res.status === 400 && /not found/i.test(await res.text());
+  } catch {
+    return false;
+  }
+}
+
+/** Whether Studio shows that a delete went through: it says so, or it went back to the list of videos. */
+export function isYouTubeDeleteConfirmed(url: string, bodyText: string, textBefore: string): boolean {
+  if (isNewText(/video (?:has been )?deleted|has been permanently deleted|permanently deleted/i, bodyText, textBefore)) {
+    return true;
+  }
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname === "studio.youtube.com" && /^\/channel\/[^/]+\/(videos|content)\b/.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Chrome's own error page, or nothing at all. That is an outage: it says nothing about whether the
+ * account is signed in, about the videos, or about the numbers on it.
+ */
+export function isPageUnavailable(url: string, bodyText: string): boolean {
+  if (/^(chrome-error:|about:blank)/i.test((url ?? "").trim())) return true;
+  if (isBlankDomSnapshot(bodyText ?? "")) return true;
+  const text = bodyText.trim();
+  // Chrome's error pages are short. A long page may only quote these words, for example in a comment.
+  return text.length < 1_000 && /this (site|page) can.?t be reached|this page isn.?t working|no internet|\bERR_[A-Z_]{4,}/i.test(text);
+}
+
+/** The address goes to the browser on its command line, so only web addresses are let through. */
+export function assertWebAddress(url: string): string {
+  if (!/^https?:\/\//i.test(url) || !URL.canParse(url)) {
+    throw Object.assign(new Error("Only http and https addresses can be opened."), { statusCode: 400 });
+  }
+  return new URL(url).toString();
 }
 
 export async function resolveYouTubeChannelIdFromHandle(
@@ -627,39 +735,30 @@ export function decidePublishTiming(
   };
 }
 
-const profileMutexChains = new Map<string, Promise<unknown>>();
-
-export async function withChannelProfileLock<T>(profileDir: string, fn: () => Promise<T>): Promise<T> {
-  const key = resolve(profileDir).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-  const prev = profileMutexChains.get(key) ?? Promise.resolve();
-  const run = prev.catch(() => undefined).then(() => fn());
-  const tail = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  profileMutexChains.set(key, tail);
-  try {
-    return await run;
-  } finally {
-    if (profileMutexChains.get(key) === tail) {
-      profileMutexChains.delete(key);
-    }
-  }
-}
-
-export function pruneOldEvidence(evidenceDir: string, maxFiles = 250): void {
+/**
+ * Keeps the newest screenshots. Proof of what was published is kept longest, and the many shots of
+ * session checks cannot push it out.
+ */
+export function pruneOldEvidence(evidenceDir: string, maxFiles = 250, maxProof = 400, maxChecks = 60): void {
   try {
     if (!existsSync(evidenceDir)) return;
     const entries = readdirSync(evidenceDir)
       .filter(name => /\.(png|jpg|jpeg|webp)$/i.test(name))
       .map(name => {
         const full = join(evidenceDir, name);
-        return { full, mtimeMs: statSync(full).mtimeMs };
+        return { name, full, mtimeMs: statSync(full).mtimeMs };
       })
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
-    for (const old of entries.slice(maxFiles)) {
+    const groups = [
+      { limit: maxProof, has: (name: string) => /-(done|may-be|blocked|gate)(-|\.)/.test(name) },
+      { limit: maxChecks, has: (name: string) => name.includes("-check-") },
+      { limit: maxFiles, has: () => true },
+    ].map(group => ({ ...group, kept: 0 }));
+    for (const entry of entries) {
+      const group = groups.find(candidate => candidate.has(entry.name))!;
+      if (group.kept++ < group.limit) continue;
       try {
-        rmSync(old.full, { force: true });
+        rmSync(entry.full, { force: true });
       } catch {
         // Ignore single-file unlink failures.
       }
@@ -689,54 +788,6 @@ export function isVerticalCropPreserved(metrics: {
   if (metrics.videoHeight <= metrics.videoWidth) return true;
   if (metrics.frameWidth <= 0 || metrics.frameHeight <= 0) return false;
   return metrics.frameHeight / metrics.frameWidth >= 1.25;
-}
-
-export class ProfileLockedError extends Error {
-  readonly statusCode = 409;
-}
-
-export async function isProfileInUseByEdge(profileDir: string): Promise<boolean> {
-  if (!profileDir) return false;
-  if (process.platform === "win32") {
-    const normalized = profileDir.trim().replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
-    if (!normalized) return false;
-    try {
-      const psScript = [
-        "$needle = $env:VESPERA_CHECK_PROFILE",
-        "$hits = Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and ($_.CommandLine -replace '/', '\\').ToLowerInvariant().Contains($needle) }",
-        "if ($hits) { 'LOCKED' } else { 'FREE' }",
-      ].join("; ");
-      const { stdout } = await execFileAsync(
-        "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", psScript],
-        {
-          windowsHide: true,
-          timeout: 8_000,
-          env: { ...process.env, VESPERA_CHECK_PROFILE: normalized },
-        },
-      );
-      return stdout.includes("LOCKED");
-    } catch {
-      return false;
-    }
-  }
-
-  try {
-    await execFileAsync("pgrep", ["-f", profileDir], { timeout: 5_000 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export async function closeProfileBrowser(profileDir: string): Promise<boolean> {
-  if (!profileDir || process.platform === "win32") return false;
-  try {
-    await execFileAsync("pkill", ["-TERM", "-f", profileDir], { timeout: 5_000 });
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export function findSystemEdgeExecutable(): string {
@@ -785,6 +836,8 @@ export function findSystemEdgeExecutable(): string {
  * Auth cookies, Local Storage, IndexedDB, and saved credentials are never touched.
  */
 export function clearProfileSessionRestore(profileDir: string): void {
+  // Out of time: the next browser may be using this profile already.
+  if (currentProfileRun()?.expired) return;
   const defaultDir = join(profileDir, "Default");
   if (!existsSync(defaultDir)) return;
 
@@ -843,7 +896,10 @@ export function buildNativeEdgeLoginArgs(profileDir: string, urls: string[]): st
     "--disable-session-crashed-bubble",
     "--hide-crash-restore-bubble",
     "--no-restore-last-session",
+    ...CACHE_SIZE_ARGS,
     "--new-window",
+    // Everything after this is an address, never a switch.
+    "--",
     ...urls,
   ];
 }
@@ -865,44 +921,63 @@ export function buildLinuxBrowserConnectArgs(profileDir: string, urls: string[])
     "--disable-session-crashed-bubble",
     "--hide-crash-restore-bubble",
     "--no-restore-last-session",
+    ...CACHE_SIZE_ARGS,
+    // A server never needs these downloads, and they take gigabytes of the profile.
+    "--disable-component-update",
+    "--disable-features=OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,OptimizationHints",
     "--new-window",
+    "--",
     ...urls,
   ];
 }
 
-function cleanupEphemeralXvfb(xvfb: ChildProcess | undefined): void {
-  if (xvfb && xvfb.exitCode === null && xvfb.signalCode === null) {
+/** How long closing the browser may take before its processes are ended. */
+const CLOSE_LIMIT_MS = 20_000;
+
+/**
+ * Makes `close` of a launched browser end in any case, and lets the profile's time limit reach it.
+ */
+function limitBrowserClose(ctx: BrowserContext, profileDir: string, afterClose: () => void): void {
+  const close = ctx.close.bind(ctx);
+  const run = currentProfileRun();
+  const closer = async () => {
+    let timer: NodeJS.Timeout | undefined;
     try {
-      xvfb.kill("SIGTERM");
-    } catch {
-      // Ignore already-exited Xvfb child.
+      const closed = await Promise.race([
+        close().then(() => true),
+        new Promise<boolean>(resolveClose => {
+          timer = setTimeout(() => resolveClose(false), CLOSE_LIMIT_MS);
+        }),
+      ]);
+      if (!closed) await killProfileBrowser(profileDir);
+    } finally {
+      clearTimeout(timer);
+      run?.closers.delete(closer);
+      afterClose();
     }
-    setTimeout(() => {
-      try {
-        if (xvfb.exitCode === null && xvfb.signalCode === null) {
-          xvfb.kill("SIGKILL");
-        }
-      } catch {
-        // Ignore already-exited Xvfb child.
-      }
-    }, 1000).unref?.();
-  }
-  for (const p of ["/tmp/.X98-lock", "/tmp/.X11-unix/X98"]) {
-    try {
-      rmSync(p, { force: true });
-    } catch {
-      // Best-effort X98 socket/lock cleanup.
-    }
-  }
+  };
+  ctx.close = closer;
+  run?.closers.add(closer);
 }
 
 export async function launchChannelEdge(
   profileDir: string,
   headless: boolean,
 ): Promise<BrowserContext> {
+  if (currentProfileRun()?.expired) throw new ProfileTimeoutError();
   mkdirSync(profileDir, { recursive: true });
+  const ready = async (ctx: BrowserContext, afterClose: () => void = () => {}) => {
+    limitBrowserClose(ctx, profileDir, afterClose);
+    // The time can run out while the browser is starting.
+    if (currentProfileRun()?.expired) {
+      await ctx.close();
+      throw new ProfileTimeoutError();
+    }
+    return ctx;
+  };
+
   if (process.platform === "win32") {
-    return chromium.launchPersistentContext(profileDir, {
+    return ready(await chromium.launchPersistentContext(profileDir, {
       channel: "msedge",
       headless,
       viewport: { width: 1360, height: 900 },
@@ -911,8 +986,9 @@ export async function launchChannelEdge(
         "--disable-sync",
         "--disable-features=msImplicitSignIn,msAutoSignIn",
         "--mute-audio",
+        ...CACHE_SIZE_ARGS,
       ],
-    });
+    }));
   }
 
   for (const lockFile of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) {
@@ -923,27 +999,12 @@ export async function launchChannelEdge(
     }
   }
 
-  let ephemeralXvfb: ChildProcess | undefined;
-  let ephemeralDisplay: string | undefined;
+  let virtualDisplay: VirtualDisplay | undefined;
   if (process.platform === "linux" && !headless && !process.env.DISPLAY && existsSync("/usr/bin/Xvfb")) {
-    cleanupEphemeralXvfb(undefined);
-    const proc = spawn("/usr/bin/Xvfb", [":98", "-screen", "0", "1360x900x24", "-ac", "-nolisten", "tcp"], {
-      stdio: "ignore",
-    });
-    const deadline = Date.now() + 4000;
-    while (Date.now() < deadline) {
-      if (existsSync("/tmp/.X11-unix/X98")) break;
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
-    if (existsSync("/tmp/.X11-unix/X98")) {
-      ephemeralXvfb = proc;
-      ephemeralDisplay = ":98";
-    } else {
-      cleanupEphemeralXvfb(proc);
-    }
+    virtualDisplay = await startVirtualDisplay();
   }
 
-  const effectiveHeadless = process.platform === "linux" && !process.env.DISPLAY && !ephemeralDisplay ? true : headless;
+  const effectiveHeadless = process.platform === "linux" && !process.env.DISPLAY && !virtualDisplay ? true : headless;
   let linuxExecutablePath: string | undefined;
   if (process.platform === "linux") {
     try {
@@ -955,10 +1016,10 @@ export async function launchChannelEdge(
   try {
     const ctx = await chromium.launchPersistentContext(profileDir, {
       ...(linuxExecutablePath ? { executablePath: linuxExecutablePath } : {}),
-      ...(ephemeralDisplay ? { env: { ...process.env, DISPLAY: ephemeralDisplay } } : {}),
+      ...(virtualDisplay ? { env: { ...process.env, DISPLAY: virtualDisplay.display } } : {}),
       headless: effectiveHeadless,
       viewport: { width: 1360, height: 900 },
-      ...(effectiveHeadless ? { userAgent: LINUX_CHROME_USER_AGENT } : {}),
+      ...(effectiveHeadless ? { userAgent: await headlessUserAgent(linuxExecutablePath) } : {}),
       locale: "en-US",
       timezoneId: process.env.TZ?.trim() || "UTC",
       ignoreDefaultArgs: ["--enable-automation"],
@@ -969,17 +1030,18 @@ export async function launchChannelEdge(
         "--disable-extensions",
         "--disable-sync",
         "--mute-audio",
+        ...CACHE_SIZE_ARGS,
       ],
     });
-    if (ephemeralXvfb) {
-      ctx.once("close", () => cleanupEphemeralXvfb(ephemeralXvfb));
-    }
+    // A browser that ends by itself must not leave its screen behind.
+    if (virtualDisplay) ctx.once("close", () => virtualDisplay?.stop());
+    await ready(ctx, () => virtualDisplay?.stop());
     await ctx.addInitScript(() => {
       Object.defineProperty(navigator, "webdriver", { get: () => undefined });
     });
     return ctx;
   } catch (err) {
-    cleanupEphemeralXvfb(ephemeralXvfb);
+    virtualDisplay?.stop();
     throw err;
   }
 }
@@ -998,6 +1060,15 @@ async function waitForPlatformHydration(page: Page, platform: string): Promise<v
   await page.locator(sel).first().waitFor({ state: "attached", timeout: 12_000 }).catch(() => {});
   await page.waitForFunction(() => (document.body?.innerText ?? "").trim().length > 25, undefined, { timeout: 8_000 }).catch(() => {});
   await page.waitForTimeout(1200);
+}
+
+/** Studio sometimes shows a welcome page first. */
+async function skipYouTubeInterstitial(page: Page): Promise<void> {
+  const skipBtn = page.getByText(/skip to youtube studio/i).first();
+  if (await skipBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+    await skipBtn.click().catch(() => {});
+    await waitForPlatformHydration(page, "youtube");
+  }
 }
 
 export interface InspectPlatformOptions {
@@ -1114,11 +1185,7 @@ export async function switchYouTubeBrandAccount(
       : "https://studio.youtube.com/");
   await page.goto(destination, { waitUntil: "domcontentloaded", timeout: 45_000 });
   await waitForPlatformHydration(page, "youtube");
-  const skipBtn = page.getByText(/skip to youtube studio/i).first();
-  if (await skipBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-    await skipBtn.click().catch(() => {});
-    await waitForPlatformHydration(page, "youtube");
-  }
+  await skipYouTubeInterstitial(page);
 
   return { switched: true, reason: `Switched Brand Account via channel_switcher (${matchedText}).` };
 }
@@ -1133,19 +1200,36 @@ async function inspectPlatformPage(
   options: InspectPlatformOptions = {},
 ): Promise<SessionCheckResult> {
   const checkedAt = new Date().toISOString();
-  await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
-  await waitForPlatformHydration(page, platform);
-
-  if (platform === "youtube") {
-    const skipBtn = page.getByText(/skip to youtube studio/i).first();
-    if (await skipBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-      await skipBtn.click().catch(() => {});
-      await waitForPlatformHydration(page, platform);
-    }
-  }
+  let loadError: string | undefined;
+  const open = async () => {
+    loadError = undefined;
+    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 }).catch((error: unknown) => {
+      const message = (error instanceof Error ? error.message : String(error)).split("\n")[0] ?? "";
+      // A redirect by the page's own script cancels the first navigation. The page that follows counts.
+      if (!/interrupted by another navigation|ERR_ABORTED/i.test(message)) loadError = message.slice(0, 160);
+    });
+    await waitForPlatformHydration(page, platform);
+    if (platform === "youtube") await skipYouTubeInterstitial(page);
+  };
+  await open();
 
   let url = page.url();
   let bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 8000);
+  // A few characters are not an outage: a stale session can draw that. Nothing at all is one.
+  const isOutage = () =>
+    Boolean(loadError)
+    || /^(chrome-error:|about:blank)/i.test(url)
+    || !bodyText.trim()
+    || (isPageUnavailable(url, bodyText) && !isBlankDomSnapshot(bodyText));
+  const unavailable = (): { status: SessionState; reason?: string } => ({
+    status: "unknown",
+    reason: `${platform} did not load${loadError ? ` (${loadError})` : ""}, so the sign-in could not be checked.`,
+  });
+  if (isOutage()) {
+    await open();
+    url = page.url();
+    bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 8000);
+  }
 
   if (platform === "youtube" && detectYouTubeStudioBrokenState(bodyText)) {
     const retryBtn = page.getByRole("button", { name: /^retry$/i }).first();
@@ -1167,6 +1251,9 @@ async function inspectPlatformPage(
     bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 8000);
     detection = detectAuthOrChallengeSnapshot(url, bodyText, platform);
   }
+
+  // Neither signed in nor signed out: nothing is known.
+  if (isOutage()) detection = unavailable();
 
   if (detection.status === "signed_in" && isBlankDomSnapshot(bodyText)) {
     detection = {
@@ -1229,14 +1316,18 @@ async function inspectPlatformPage(
         expectedChannelName: options.expectedChannelName,
         expectedChannelId,
         targetStudioUrl: expectedChannelId ? `https://studio.youtube.com/channel/${expectedChannelId}` : targetUrl,
-      });
+      }).catch((error: unknown) => ({
+        switched: false,
+        reason: (error instanceof Error ? error.message : String(error)).split("\n")[0],
+      }));
       ytState = await readYouTubeIdentity();
       url = ytState.curUrl;
       bodyText = ytState.curBody;
       observedChannelId = ytState.chanId;
       observedHandle = ytState.obsHandle;
 
-      detection = detectAuthOrChallengeSnapshot(url, bodyText, "youtube");
+      loadError = undefined;
+      detection = isOutage() ? unavailable() : detectAuthOrChallengeSnapshot(url, bodyText, "youtube");
       if (detection.status === "signed_in" && detectYouTubeStudioBrokenState(bodyText)) {
         detection = {
           status: "logged_out",
@@ -1395,7 +1486,10 @@ export async function applyStorageStateToProfile(
 
 /** What one upload has done so far. */
 interface PublishRun {
-  /** Set right before the click that publishes. From then on nobody can rule out that the post is public. */
+  /**
+   * Set right before the click that publishes. From then on nobody can rule out that the post is public.
+   * Only a platform that shows for certain that the click sent nothing may take it back.
+   */
   sent: boolean;
 }
 
@@ -1410,8 +1504,82 @@ async function clickToPublish(button: Locator, run: PublishRun): Promise<void> {
     await new Promise(resolve => setTimeout(resolve, 250));
   }
   await button.hover();
+  // After the time limit the result of this run is reported already. It must not publish then.
+  if (currentProfileRun()?.expired) throw new ProfileTimeoutError();
   run.sent = true;
   await button.click();
+}
+
+const lastTrim = new Map<string, number>();
+
+/** Run it while holding the profile and after its browser has closed. */
+async function trimOncePerDay(profileDir: string): Promise<void> {
+  if (Date.now() - (lastTrim.get(profileDir) ?? 0) < 86_400_000) return;
+  lastTrim.set(profileDir, Date.now());
+  // Tidying up must never break a session check.
+  await trimProfileCaches(profileDir).catch(() => {});
+}
+
+/** A sign of success wins. Without one, a challenge or suspension on the page is named as the problem. */
+function withChallengeCheck(
+  platform: string,
+  judge: (state: PostPageState) => PostVerdict,
+): (state: PostPageState) => PostVerdict {
+  return state => {
+    const verdict = judge(state);
+    if (verdict.kind === "posted") return verdict;
+    const gate = detectAuthOrChallengeSnapshot(state.url, state.bodyText.slice(0, 8000), platform);
+    return gate.status === "challenge" ? { kind: "problem", reason: gate.reason ?? `${platform} verification challenge` } : verdict;
+  };
+}
+
+/** Whether what Studio shows is this date. It writes "Dec 29, 2026" or "29 Dec 2026". */
+function showsDate(shown: string, { monthName, day, year }: { monthName: string; day: number; year: number }): boolean {
+  const month = `\\b${monthName}[a-z]*\\.?`;
+  return new RegExp(`(?:${month} 0?${day}\\b|\\b0?${day} ${month}),? ?${year}\\b`, "i").test(shown.replace(/\s+/g, " "));
+}
+
+/**
+ * Fills Studio's date and time for a scheduled video and reads both back. A field that is hidden or keeps
+ * its old value would publish at the wrong time, so then this says what went wrong.
+ */
+export async function setYouTubeSchedule(
+  page: Page,
+  date: { monthName: string; day: number; year: number },
+  time12h: string,
+  waitMs = 5_000,
+): Promise<string | undefined> {
+  const dateInput = page.locator('ytcp-date-picker input, input[aria-label*="date" i], #datepicker-trigger input').first();
+  const appears = (field: Locator) =>
+    field.waitFor({ state: "visible", timeout: waitMs }).then(() => true).catch(() => false);
+  if (!(await dateInput.isVisible().catch(() => false))) {
+    // The date field only shows after a click on its dropdown.
+    await page.locator("#datepicker-trigger").first().click({ timeout: waitMs }).catch(() => {});
+  }
+  if (!(await appears(dateInput))) return "The date field for scheduling did not appear.";
+  await dateInput.click();
+  await page.keyboard.press("Control+A");
+  await page.keyboard.insertText(`${date.monthName} ${date.day}, ${date.year}`);
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(500);
+  const trigger = await page.locator("#datepicker-trigger").first().innerText({ timeout: waitMs }).catch(() => "");
+  const shownDate = /\d{4}/.test(trigger) ? trigger : await dateInput.inputValue({ timeout: 2_000 }).catch(() => "");
+  if (!showsDate(shownDate, date)) return "Studio did not take the date for scheduling.";
+
+  const timeInput = page.locator('input[aria-label*="time" i], #time-of-day-container input').first();
+  if (!(await appears(timeInput))) return "The time field for scheduling did not appear.";
+  await timeInput.click();
+  await page.keyboard.press("Control+A");
+  await page.keyboard.insertText(time12h);
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(500);
+  const shownTime = (await timeInput.inputValue({ timeout: 2_000 }).catch(() => "")).replace(/\s+/g, "").toUpperCase();
+  const [, hour, minute, half] = /^(\d{1,2}):(\d{2}) (AM|PM)$/.exec(time12h) ?? [];
+  const wanted = [
+    time12h.replace(" ", ""),
+    `${String((Number(hour) % 12) + (half === "PM" ? 12 : 0)).padStart(2, "0")}:${minute}`,
+  ];
+  return wanted.includes(shownTime.replace(/^0(?=\d:\d{2}[AP])/, "")) ? undefined : "Studio did not take the time for scheduling.";
 }
 
 export class EdgeStudioAdapter implements PublishAdapter {
@@ -1420,6 +1588,8 @@ export class EdgeStudioAdapter implements PublishAdapter {
   constructor(
     private readonly evidenceDir: string,
     private readonly resolvePlatformDef: (id: string) => PlatformDefinition | undefined,
+    /** How often the page is looked at after the last click. Only tests make it shorter. */
+    private readonly pollMs = 1_000,
   ) {
     mkdirSync(evidenceDir, { recursive: true });
   }
@@ -1444,22 +1614,35 @@ export class EdgeStudioAdapter implements PublishAdapter {
     url: string,
     options: { waitForClose?: boolean } = {},
   ): Promise<{ launchedAt: string; url: string; pid?: number }> {
+    const address = assertWebAddress(url);
     mkdirSync(channel.profileDir, { recursive: true });
+    // Two browsers on one profile can damage the saved sign-in.
+    if (isChannelProfileLocked(channel.profileDir)) {
+      throw new ProfileLockedError(`'${channel.name}' is busy with a post or a check right now. Try again in a moment.`);
+    }
     if (!(await isProfileInUseByEdge(channel.profileDir))) {
       clearProfileSessionRestore(channel.profileDir);
     }
     const exe = findSystemEdgeExecutable();
     const args = process.platform === "win32"
-      ? buildNativeEdgeLoginArgs(channel.profileDir, [url])
-      : buildLinuxBrowserConnectArgs(channel.profileDir, [url]);
+      ? buildNativeEdgeLoginArgs(channel.profileDir, [address])
+      : buildLinuxBrowserConnectArgs(channel.profileDir, [address]);
     const launchedAt = new Date().toISOString();
 
     if (options.waitForClose) {
-      await new Promise<void>((resolve, reject) => {
-        const child = spawn(exe, args, { stdio: "ignore" });
-        child.once("error", reject);
-        child.once("exit", () => resolve());
-      });
+      const release = holdChannelProfileLock(channel.profileDir);
+      if (!release) {
+        throw new ProfileLockedError(`'${channel.name}' is busy with a post or a check right now. Try again in a moment.`);
+      }
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn(exe, args, { stdio: "ignore" });
+          child.once("error", reject);
+          child.once("exit", () => resolve());
+        });
+      } finally {
+        release();
+      }
       return { launchedAt, url };
     }
 
@@ -1519,52 +1702,36 @@ export class EdgeStudioAdapter implements PublishAdapter {
       const requestedHeadless = options.headless ?? true;
       const canRunOnLinuxDisplay =
         process.platform !== "linux" || Boolean(process.env.DISPLAY) || existsSync("/usr/bin/Xvfb");
-      const displayTargets = targets.filter(c => c.platform === "youtube" || c.platform === "x");
-      const otherTargets = targets.filter(c => c.platform !== "youtube" && c.platform !== "x");
+      const needsWindow = (conn: ChannelConnection) => conn.platform === "youtube" || conn.platform === "x";
+      const ordered = [...targets.filter(c => !needsWindow(c)), ...targets.filter(needsWindow)];
+      // One browser for all of them. YouTube and X are checked with full Chromium and a window (Xvfb) when
+      // available, so that binary, user agent and hydration match the Live Browser. The others then are too.
+      const headless = !ordered.some(needsWindow)
+        ? requestedHeadless
+        : options.headless === false || canRunOnLinuxDisplay ? false : requestedHeadless;
 
-      if (otherTargets.length > 0) {
-        const ctx = await launchChannelEdge(channel.profileDir, requestedHeadless);
-        try {
-          const page = ctx.pages()[0] ?? await ctx.newPage();
-          for (const conn of otherTargets) {
-            const { loginUrl } = this.resolveConnectionUrls(conn);
-            const res = await inspectPlatformPage(page, conn.platform, conn.handle, loginUrl, this.evidenceDir, channel.id, {
-              expectedChannelName: channel.name,
-            });
-            results.push(res);
-          }
-        } finally {
-          await ctx.close();
-          clearProfileSessionRestore(channel.profileDir);
-        }
-      }
-
-      if (displayTargets.length > 0) {
-        // Run YouTube and X with full Chromium + Xvfb when available so browser binary,
-        // user-agent, and anti-bot hydration match Live Browser identically.
-        const displayHeadless = options.headless === false ? false : canRunOnLinuxDisplay ? false : requestedHeadless;
-        const ctx = await launchChannelEdge(channel.profileDir, displayHeadless);
-        try {
-          const page = ctx.pages()[0] ?? await ctx.newPage();
-          for (const conn of displayTargets) {
-            const { loginUrl } = this.resolveConnectionUrls(conn);
-            const expectedChannelId =
-              conn.platform === "youtube" && typeof conn.metadata?.youtubeChannelId === "string"
-                ? conn.metadata.youtubeChannelId
-                : undefined;
-            const res = await inspectPlatformPage(page, conn.platform, conn.handle, loginUrl, this.evidenceDir, channel.id, {
+      const ctx = await launchChannelEdge(channel.profileDir, headless);
+      try {
+        const page = ctx.pages()[0] ?? await ctx.newPage();
+        for (const conn of ordered) {
+          const { loginUrl } = this.resolveConnectionUrls(conn);
+          const expectedChannelId =
+            conn.platform === "youtube" && typeof conn.metadata?.youtubeChannelId === "string"
+              ? conn.metadata.youtubeChannelId
+              : undefined;
+          results.push(
+            await inspectPlatformPage(page, conn.platform, conn.handle, loginUrl, this.evidenceDir, channel.id, {
               expectedChannelName: channel.name,
               expectedChannelId,
               allowYouTubeAutoSwitch: conn.platform === "youtube",
-            });
-            results.push(res);
-          }
-        } finally {
-          await ctx.close();
-          clearProfileSessionRestore(channel.profileDir);
+            }),
+          );
         }
+      } finally {
+        await ctx.close();
+        clearProfileSessionRestore(channel.profileDir);
       }
-
+      await trimOncePerDay(channel.profileDir);
       return results;
     });
   }
@@ -1594,7 +1761,10 @@ export class EdgeStudioAdapter implements PublishAdapter {
       process.platform !== "linux" || Boolean(process.env.DISPLAY) || existsSync("/usr/bin/Xvfb");
     const needsDisplay = job.platform === "youtube" || job.platform === "x";
     const headless = options.headless ?? (needsDisplay && canRunOnLinuxDisplay ? false : true);
-    return await withChannelProfileLock(channel.profileDir, async () => {
+    const run: PublishRun = { sent: false };
+    return await withChannelProfileLock(channel.profileDir, async (): Promise<ExecutionResult> => {
+      const stopped = options.dryRun ? undefined : options.stopBeforeStart?.();
+      if (stopped) return stopped;
       let ctx: BrowserContext;
       try {
         ctx = await launchChannelEdge(channel.profileDir, headless);
@@ -1603,7 +1773,6 @@ export class EdgeStudioAdapter implements PublishAdapter {
         // Nothing has gone out yet, so this is an ordinary failure.
         return { status: "failed", message: `The browser did not start: ${error instanceof Error ? error.message : String(error)}` };
       }
-      const run: PublishRun = { sent: false };
 
       try {
         const page = ctx.pages()[0] ?? await ctx.newPage();
@@ -1651,6 +1820,14 @@ export class EdgeStudioAdapter implements PublishAdapter {
             message: check.note ?? `${job.platform} presented a verification challenge.`,
           };
         }
+        if (check.status === "unknown") {
+          // "Timed out" lets the automatic retry take it up again.
+          return {
+            status: "failed",
+            screenshotFile: check.screenshotFile,
+            message: `Timed out: the ${job.platform} page did not load. Nothing was published.`,
+          };
+        }
 
         if (options.dryRun) {
           return {
@@ -1663,15 +1840,12 @@ export class EdgeStudioAdapter implements PublishAdapter {
           };
         }
 
-        if (job.platform === "youtube") {
-          const skipBtn = page.getByText(/skip to youtube studio/i).first();
-          if (await skipBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-            await skipBtn.click().catch(() => {});
-            await waitForPlatformHydration(page, "youtube");
-          }
-        }
+        if (job.platform === "youtube") await skipYouTubeInterstitial(page);
 
-        const result = await this.runOnPlatform(page, job, channel, run, check.observedChannelId ?? expectedYouTubeId);
+        const result = await this.runOnPlatform(page, job, channel, run, {
+          youTubeChannelId: check.observedChannelId ?? expectedYouTubeId,
+          savedRemoteIds: options.savedRemoteIds,
+        });
         if (result) {
           // After the last click, a challenge or an alert on the page does not prove that nothing went out.
           return run.sent && !isOut(result) ? maybePublic(result.message, result) : result;
@@ -1686,7 +1860,9 @@ export class EdgeStudioAdapter implements PublishAdapter {
       } catch (error) {
         const shotName = `${channel.id}-${job.platform}-err-${Date.now()}.png`;
         await (ctx.pages()[0]?.screenshot({ path: join(this.evidenceDir, shotName) }).catch(() => {}));
-        const message = error instanceof Error ? error.message : String(error);
+        const message = currentProfileRun()?.expired
+          ? new ProfileTimeoutError().message
+          : error instanceof Error ? error.message : String(error);
         return run.sent
           ? maybePublic(message, { screenshotFile: shotName })
           : { status: "failed", screenshotFile: shotName, message };
@@ -1694,6 +1870,10 @@ export class EdgeStudioAdapter implements PublishAdapter {
         await ctx.close();
         clearProfileSessionRestore(channel.profileDir);
       }
+    }, { timeoutMs: PUBLISH_TIME_LIMIT_MS }).catch((error: unknown): ExecutionResult => {
+      if (!(error instanceof ProfileTimeoutError)) throw error;
+      // After the click it is never tried again by itself.
+      return run.sent ? maybePublic(error.message) : { status: "failed", message: `${error.message} Nothing was published.` };
     });
   }
 
@@ -1703,9 +1883,9 @@ export class EdgeStudioAdapter implements PublishAdapter {
     job: PublishJob,
     channel: ChannelConfig,
     run: PublishRun,
-    youTubeChannelId?: string,
+    { youTubeChannelId, savedRemoteIds }: { youTubeChannelId?: string; savedRemoteIds?: () => string[] },
   ): Promise<ExecutionResult | undefined> {
-    if (job.platform === "tiktok") return await this.runTikTokUpload(page, job, channel, run);
+    if (job.platform === "tiktok") return await this.runTikTokUpload(page, job, channel, run, savedRemoteIds);
     if (job.platform === "youtube") return await this.runYouTubeUpload(page, job, channel, run, youTubeChannelId);
     if (job.platform === "x") return await this.runXPost(page, job, channel, run);
     if (job.platform === "instagram") return await this.runInstagramReel(page, job, channel, run);
@@ -1750,7 +1930,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
       process.platform !== "linux" || Boolean(process.env.DISPLAY) || existsSync("/usr/bin/Xvfb");
     const headless = params.headless ?? (canRunOnLinuxDisplay ? false : true);
 
-    return await withChannelProfileLock(channel.profileDir, async () => {
+    return await withChannelProfileLock(channel.profileDir, async (): Promise<RemoteDeleteResult> => {
       const ctx = await launchChannelEdge(channel.profileDir, headless);
       try {
         const page = ctx.pages()[0] ?? await ctx.newPage();
@@ -1810,6 +1990,17 @@ export class EdgeStudioAdapter implements PublishAdapter {
             message: check.note ?? "YouTube presented a verification challenge.",
           };
         }
+        if (check.status === "unknown") {
+          return {
+            ok: false,
+            status: "failed",
+            channelId: channel.id,
+            platform: "youtube",
+            remoteId: videoId,
+            screenshotFile: check.screenshotFile,
+            message: "YouTube Studio did not load. Nothing was deleted.",
+          };
+        }
 
         const editUrl = buildYouTubeVideoEditUrl(videoId);
         await page.goto(editUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
@@ -1834,6 +2025,20 @@ export class EdgeStudioAdapter implements PublishAdapter {
         const bodyText = await page.locator("body").innerText().catch(() => "");
         if (isYouTubeVideoAlreadyMissingSnapshot(page.url(), bodyText, videoId)) {
           const shot = await this.saveShot(page, `${channel.id}-youtube-delete-missing`);
+          // Studio can show this by mistake. Only YouTube's own "no such video" settles it.
+          if (!(await youTubeOEmbedSaysMissing(videoId))) {
+            return {
+              ok: false,
+              status: "needs_human_action",
+              channelId: channel.id,
+              platform: "youtube",
+              remoteId: videoId,
+              observedHandle: check.observedHandle,
+              observedChannelId: check.observedChannelId,
+              screenshotFile: shot,
+              message: `YouTube Studio did not show '${videoId}', but YouTube does not say that it is gone. Check it in Studio.`,
+            };
+          }
           return {
             ok: true,
             status: "already_missing",
@@ -1844,7 +2049,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
             observedHandle: check.observedHandle,
             observedChannelId: check.observedChannelId,
             screenshotFile: shot,
-            message: `YouTube video '${videoId}' appears already deleted or unavailable in Studio.`,
+            message: `YouTube video '${videoId}' is already gone from YouTube.`,
           };
         }
 
@@ -1913,6 +2118,8 @@ export class EdgeStudioAdapter implements PublishAdapter {
           };
         }
 
+        // The dialog itself talks about deleting for good, so only words that are new count.
+        const textBefore = await page.locator("body").innerText().catch(() => undefined);
         await confirmBtn.click();
 
         let confirmedInStudio = false;
@@ -1932,28 +2139,14 @@ export class EdgeStudioAdapter implements PublishAdapter {
               message: challengeAfter.message,
             };
           }
-          const curUrl = page.url().toLowerCase();
-          const curText = (await page.locator("body").innerText().catch(() => "")).toLowerCase();
-          if (
-            curText.includes("video deleted")
-            || curText.includes("permanently deleted")
-            || !curUrl.includes(`/video/${videoId.toLowerCase()}/edit`)
-          ) {
+          const curText = await page.locator("body").innerText().catch(() => "");
+          if (isYouTubeDeleteConfirmed(page.url(), curText, textBefore ?? curText)) {
             confirmedInStudio = true;
             break;
           }
         }
 
-        let oembedGone = false;
-        try {
-          const oeRes = await fetch(
-            `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://youtu.be/${videoId}`)}&format=json`,
-            { signal: AbortSignal.timeout(8_000) },
-          );
-          oembedGone = !oeRes.ok;
-        } catch {
-          // Non-fatal network check
-        }
+        const oembedGone = await youTubeOEmbedSaysMissing(videoId);
 
         const shot = await this.saveShot(page, `${channel.id}-youtube-delete-done`);
         if (!confirmedInStudio && !oembedGone) {
@@ -1966,7 +2159,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
             observedHandle: check.observedHandle,
             observedChannelId: check.observedChannelId,
             screenshotFile: shot,
-            message: `Clicked 'Delete forever' for '${videoId}', but deletion was not confirmed within 20s.`,
+            message: `Clicked 'Delete forever' for '${videoId}', but the deletion was not confirmed. Check YouTube.`,
           };
         }
 
@@ -1997,13 +2190,35 @@ export class EdgeStudioAdapter implements PublishAdapter {
         await ctx.close();
         clearProfileSessionRestore(channel.profileDir);
       }
+    }).catch((error: unknown): RemoteDeleteResult => {
+      if (!(error instanceof ProfileTimeoutError)) throw error;
+      return {
+        ok: false,
+        status: "failed",
+        channelId: channel.id,
+        platform: "youtube",
+        remoteId: videoId,
+        message: `${error.message} Check YouTube before trying again.`,
+      };
     });
   }
 
-  private async saveShot(page: Page, prefix: string): Promise<string> {
+  /** Without a picture the result still counts: a post that is out must not end as an error here. */
+  private async saveShot(page: Page, prefix: string): Promise<string | undefined> {
     const name = `${prefix}-${Date.now()}.png`;
-    await page.screenshot({ path: join(this.evidenceDir, name) });
-    return name;
+    return await page.screenshot({ path: join(this.evidenceDir, name) }).then(
+      () => name,
+      () => undefined,
+    );
+  }
+
+  /** For a click that the page never answered with a sign of success. `execute` adds that it may be public. */
+  private async unconfirmed(page: Page, prefix: string, verdict: PostVerdict, reason: string): Promise<ExecutionResult> {
+    return {
+      status: "needs_human_action",
+      screenshotFile: await this.saveShot(page, `${prefix}-may-be`),
+      message: verdict.kind === "problem" ? `${reason} ${verdict.reason}` : reason,
+    };
   }
 
   private buildPostCopy(job: PublishJob): string {
@@ -2017,7 +2232,10 @@ export class EdgeStudioAdapter implements PublishAdapter {
     job: PublishJob,
     channel: ChannelConfig,
     run: PublishRun,
+    savedRemoteIds?: () => string[],
   ): Promise<ExecutionResult> {
+    // Listening from the start: the list of posts is the only proof, and TikTok may load it at any time.
+    const watch = watchTikTok(page, savedRemoteIds);
     const bodyText = (await page.locator("body").innerText().catch(() => "")).toLowerCase();
     const check = detectAuthOrChallengeSnapshot(page.url(), bodyText, "tiktok");
     if (check.status !== "signed_in") {
@@ -2028,6 +2246,8 @@ export class EdgeStudioAdapter implements PublishAdapter {
       };
     }
 
+    // "A video you were editing wasn't saved" from an earlier try must not take the place of this one.
+    await discardUnsavedTikTokDraft(page);
     const fileInput = page.locator('input[type="file"]').first();
     await fileInput.waitFor({ state: "attached", timeout: 25_000 });
     await fileInput.setInputFiles(job.videoPath);
@@ -2103,20 +2323,64 @@ export class EdgeStudioAdapter implements PublishAdapter {
       };
     }
 
-    await clickToPublish(submitBtn, run);
-    await page.waitForTimeout(4000);
-    const postText = (await page.locator("body").innerText().catch(() => "")).toLowerCase();
-    const gateAfter = detectAuthOrChallengeSnapshot(page.url(), postText, "tiktok");
-    const shot = await this.saveShot(page, `${channel.id}-tiktok-done`);
-    if (gateAfter.status === "challenge") {
-      return { status: "needs_human_action", screenshotFile: shot, message: gateAfter.reason ?? "TikTok challenge" };
+    const caption = this.buildPostCopy(job);
+    if (findRecentTikTokTwin(watch.items(), caption)) {
+      return maybePublic("TikTok already lists a post with exactly this caption from the last day.", {
+        screenshotFile: await this.saveShot(page, `${channel.id}-tiktok-may-be`),
+      });
     }
+    const before = await readTikTokPostState(page);
+    watch.noteClick();
+    await clickToPublish(submitBtn, run);
 
-    return {
-      status: "published",
-      screenshotFile: shot,
-      message: "TikTok Studio submitted (posted now).",
-    };
+    const verdict = await waitForPost(page, {
+      read: () => readTikTokPostState(page),
+      judge: withChallengeCheck("tiktok", state =>
+        watch.findNew(caption)
+          ? { kind: "posted" }
+          : judgeTikTokPost(state, before, job.handle),
+      ),
+      // "Continue to post?" while TikTok still checks the video. The post was scheduled, so it goes on.
+      answer: () => answerTikTokQuestion(page),
+      polls: 90,
+      pollMs: this.pollMs,
+    });
+
+    if (verdict.kind === "posted") {
+      const item = await findInTikTokList(page, watch, caption, { polls: 15, pollMs: this.pollMs });
+      if (!item) {
+        return {
+          status: "needs_human_action",
+          screenshotFile: await this.saveShot(page, `${channel.id}-tiktok-may-be`),
+          message: "TikTok accepted the post, but it is not in the list yet.",
+        };
+      }
+      return {
+        status: "published",
+        remoteId: item.id,
+        remoteUrl: tikTokPostUrl(job.handle, item.id),
+        screenshotFile: await this.saveShot(page, `${channel.id}-tiktok-done`),
+        message: `Published on TikTok.${item.onlyMe ? " Only you can see it." : ""}${item.inReview ? " TikTok is still reviewing it." : ""}`,
+      };
+    }
+    // The one case that is certainly not public: the question is still open and nothing was sent.
+    if (verdict.kind === "question" && !watch.postRequested() && !currentProfileRun()?.expired) {
+      const screenshotFile = await this.saveShot(page, `${channel.id}-tiktok-blocked`);
+      run.sent = false;
+      return {
+        status: "needs_human_action",
+        screenshotFile,
+        message: 'TikTok asked "Continue to post?" and did not take the answer, so nothing was published. You can publish it again.',
+      };
+    }
+    return await this.unconfirmed(
+      page,
+      `${channel.id}-tiktok`,
+      verdict,
+      verdict.kind === "question"
+        ? "TikTok asked a question before posting, and it is still open."
+        : "TikTok did not show that the post went out.",
+    );
   }
 
   private async dismissStrayYouTubeSubDialogs(page: Page): Promise<void> {
@@ -2456,19 +2720,13 @@ export class EdgeStudioAdapter implements PublishAdapter {
       const { monthName, day, year } = formatMonthDayYear(job.targetDate);
       const scheduleRadio = page.locator('#schedule-radio-button, tp-yt-paper-radio-button[name="SCHEDULE"]').first();
       await scheduleRadio.click();
-      const dateInput = page.locator('input[aria-label*="date" i], #datepicker-trigger input').first();
-      if (await dateInput.isVisible().catch(() => false)) {
-        await dateInput.click();
-        await page.keyboard.press("Control+A");
-        await page.keyboard.insertText(`${monthName} ${day}, ${year}`);
-        await page.keyboard.press("Enter");
-      }
-      const timeInput = page.locator('input[aria-label*="time" i], #time-of-day-container input').first();
-      if (await timeInput.isVisible().catch(() => false)) {
-        await timeInput.click();
-        await page.keyboard.press("Control+A");
-        await page.keyboard.insertText(scheduledTime12h);
-        await page.keyboard.press("Enter");
+      const problem = await setYouTubeSchedule(page, { monthName, day, year }, scheduledTime12h);
+      if (problem) {
+        return {
+          status: "failed",
+          screenshotFile: await this.saveShot(page, `${channel.id}-youtube-err`),
+          message: `${problem} Nothing was published.`,
+        };
       }
     }
 
@@ -2486,6 +2744,17 @@ export class EdgeStudioAdapter implements PublishAdapter {
       { timeout: 90_000 },
     ).catch(() => {});
     await page.waitForTimeout(1000);
+    const readShareLink = () =>
+      page
+        .locator("ytcp-uploads-dialog, ytcp-video-share-dialog")
+        .first()
+        .locator('a[href*="youtu.be/"], a[href*="youtube.com/shorts/"], a[href*="youtube.com/watch"]')
+        .first()
+        .getAttribute("href", { timeout: 2_000 })
+        .catch(() => undefined);
+    // The upload dialog shows the video's link already, and it may be gone after the last click.
+    const linkBefore = await readShareLink();
+    const before = await readYouTubePublishState(page);
     await clickToPublish(doneBtn, run);
     await page.waitForTimeout(2500);
 
@@ -2498,18 +2767,27 @@ export class EdgeStudioAdapter implements PublishAdapter {
       .getByRole("button", { name: /publish anyway|save anyway/i })
       .or(page.locator('ytcp-button:visible:has-text("Save anyway"), ytcp-button:visible:has-text("Publish anyway")'))
       .first();
-    if (await confirmAnywayBtn.isVisible({ timeout: 3500 }).catch(() => false)) {
-      await confirmAnywayBtn.click();
-      await page.waitForTimeout(2500);
-    }
+    const verdict = await waitForPost(page, {
+      read: async () => ({
+        ...(await readYouTubePublishState(page)),
+        asksAnyway: await confirmAnywayBtn.isVisible().catch(() => false),
+      }),
+      judge: state => {
+        if (state.asksAnyway) return { kind: "question", question: "Publish anyway?" };
+        const shown = judgeYouTubePublish(state, before, visibility);
+        if (shown.kind === "posted") return shown;
+        const blockage = detectYouTubeUploadBlockage(state.bodyText.slice(0, 8000));
+        return blockage ? { kind: "problem", reason: blockage.reason } : shown;
+      },
+      answer: () => confirmAnywayBtn.click({ timeout: 10_000 }).catch(() => {}),
+      polls: 90,
+      pollMs: this.pollMs,
+      // Closing the browser now would cut the upload off.
+      stillBusy: state => isYouTubeStillUploading(state.bodyText),
+      maxPolls: 20 * 60,
+    });
 
-    await page.waitForTimeout(2000);
-    const uploadDialog = page.locator("ytcp-uploads-dialog, ytcp-video-share-dialog").first();
-    const shareLink = await uploadDialog
-      .locator('a[href*="youtu.be/"], a[href*="youtube.com/shorts/"], a[href*="youtube.com/watch"]')
-      .first()
-      .getAttribute("href")
-      .catch(() => undefined);
+    const shareLink = (await readShareLink()) ?? linkBefore;
     let remoteId: string | undefined;
     if (shareLink) {
       try {
@@ -2536,6 +2814,13 @@ export class EdgeStudioAdapter implements PublishAdapter {
       }
     }
 
+    if (verdict.kind !== "posted") {
+      return {
+        ...(await this.unconfirmed(page, `${channel.id}-youtube`, verdict, "YouTube Studio did not confirm that the video was saved.")),
+        remoteUrl: shareLink ?? undefined,
+        remoteId,
+      };
+    }
     const summaryParts = [...appliedExtras, ...(captionsNote ? [captionsNote] : [])];
     const summarySuffix = summaryParts.length > 0 ? ` [${summaryParts.join(", ")}]` : "";
     const shot = await this.saveShot(page, `${channel.id}-youtube-done`);
@@ -2550,7 +2835,7 @@ export class EdgeStudioAdapter implements PublishAdapter {
           ? visibilityLabel
             ? `Saved ${visibilityLabel} YouTube video (${shareLink ?? job.handle}).`
             : `Published YouTube video (${shareLink ?? job.handle}).`
-          : `Scheduled YouTube video for ${job.targetDate} ${channel.defaultPostTime}.`
+          : `Scheduled YouTube video for ${job.targetDate} ${scheduledTime12h}.`
       }${summarySuffix}`,
     };
   }
@@ -2682,49 +2967,52 @@ export class EdgeStudioAdapter implements PublishAdapter {
     }
     await postBtn.scrollIntoViewIfNeeded().catch(() => {});
     await page.waitForTimeout(800);
+    const alert = page.locator('[role="alert"]').first();
+    const readAlert = async () =>
+      (await alert.count().catch(() => 0)) ? (await alert.innerText({ timeout: 1_000 }).catch(() => "")).trim() : "";
+    const alertBefore = await readAlert();
+    const before = await readPostPageState(page);
+    // Links that are on the page already belong to older posts.
+    const known = ownXStatusIds(await readXStatusLinks(page), job.handle);
     await clickToPublish(postBtn, run);
 
-    await Promise.race([
-      page.getByText(/your post was sent/i).first().waitFor({ state: "visible", timeout: 10_000 }),
-      postBtn.waitFor({ state: "detached", timeout: 10_000 }),
-    ]).catch(() => {});
-    await page.waitForTimeout(2500);
-
-    const alertText = (await page.locator('[role="alert"]').first().innerText().catch(() => "")).trim();
-    if (alertText && /already said|something went wrong|limit|failed|couldn'?t/i.test(alertText)) {
-      return {
-        status: "failed",
-        screenshotFile: await this.saveShot(page, `${channel.id}-x-err`),
-        message: `X rejected post: ${alertText.slice(0, 200)}`,
-      };
-    }
-
-    const expectedHandleSlug = normalizeHandle(job.handle);
-    const statusHref = await page
-      .evaluate((handleSlug: string) => {
-        const toastLink = document
-          .querySelector('[role="alert"] a[href*="/status/"], [data-testid="toast"] a[href*="/status/"]')
-          ?.getAttribute("href");
-        if (toastLink) return toastLink;
-        const links = Array.from(document.querySelectorAll('a[href*="/status/"]'))
-          .map(a => a.getAttribute("href") || "")
-          .filter(Boolean);
-        if (handleSlug) {
-          const own = links.find(href => href.toLowerCase().includes(`/${handleSlug}/status/`));
-          if (own) return own;
+    let sent: { id: string; url: string } | undefined;
+    let rejected: string | undefined;
+    const verdict = await waitForPost(page, {
+      read: async (): Promise<{ state: PostPageState; links: XStatusLink[]; alert: string }> => ({
+        state: await readPostPageState(page),
+        links: await readXStatusLinks(page),
+        alert: await readAlert(),
+      }),
+      judge: shown => {
+        if (shown.alert !== alertBefore && /already said|something went wrong|limit|failed|couldn'?t/i.test(shown.alert)) {
+          rejected = shown.alert.slice(0, 200);
+          return { kind: "problem", reason: rejected };
         }
-        return links[0] || undefined;
-      }, expectedHandleSlug)
-      .catch(() => undefined);
-    const remoteUrl = statusHref ? new URL(statusHref, "https://x.com").toString() : undefined;
-    const remoteId = remoteUrl ? /\/status\/(\d+)/.exec(remoteUrl)?.[1] : undefined;
+        sent = findNewXPost(shown.links, job.handle, known, postText);
+        return sent || isNewText(/your (?:post|tweet) was sent/i, shown.state.bodyText, before.bodyText)
+          ? { kind: "posted" }
+          : { kind: "waiting" };
+      },
+      polls: 45,
+      pollMs: this.pollMs,
+    });
 
-    const shot = await this.saveShot(page, `${channel.id}-x-done`);
+    if (verdict.kind !== "posted") {
+      if (rejected) {
+        return {
+          status: "failed",
+          screenshotFile: await this.saveShot(page, `${channel.id}-x-may-be`),
+          message: `X rejected post: ${rejected}`,
+        };
+      }
+      return await this.unconfirmed(page, `${channel.id}-x`, verdict, "X did not show that the post was sent.");
+    }
     return {
       status: "published",
-      remoteUrl,
-      remoteId,
-      screenshotFile: shot,
+      remoteUrl: sent?.url,
+      remoteId: sent?.id,
+      screenshotFile: await this.saveShot(page, `${channel.id}-x-done`),
       message: `Posted update on X (${job.handle}).`,
     };
   }
@@ -2865,9 +3153,18 @@ export class EdgeStudioAdapter implements PublishAdapter {
       .locator('div[role="button"]:text-is("Share"), button:text-is("Share")')
       .last();
     await shareBtn.waitFor({ state: "visible", timeout: 20_000 });
+    const before = await readPostPageState(page);
     await clickToPublish(shareBtn, run);
-    await page.getByText(/your reel has been shared|reel shared|post shared/i).first().waitFor({ state: "visible", timeout: 60_000 }).catch(() => {});
-    await page.waitForTimeout(3000);
+    // Instagram processes the video before it says so.
+    const verdict = await waitForPost(page, {
+      read: () => readPostPageState(page),
+      judge: withChallengeCheck("instagram", state => judgeInstagramPost(state, before)),
+      polls: 180,
+      pollMs: this.pollMs,
+    });
+    if (verdict.kind !== "posted") {
+      return await this.unconfirmed(page, `${channel.id}-instagram`, verdict, "Instagram did not confirm that the reel was shared.");
+    }
 
     const shot = await this.saveShot(page, `${channel.id}-instagram-done`);
     return {
@@ -2897,11 +3194,21 @@ export class EdgeStudioAdapter implements PublishAdapter {
     const editor = page.locator('[contenteditable="true"], textarea').first();
     if (await editor.isVisible().catch(() => false)) {
       await editor.click();
-      await page.keyboard.insertText(this.buildPostCopy(job));
+      const copy = this.buildPostCopy(job);
+      await page.keyboard.insertText(copy);
       const publishBtn = page.getByRole("button", { name: /publish|share|post/i }).last();
       if (await publishBtn.isVisible().catch(() => false) && !(await publishBtn.isDisabled().catch(() => true))) {
+        const before = await readPostPageState(page, copy);
         await clickToPublish(publishBtn, run);
-        await page.waitForTimeout(3500);
+        const verdict = await waitForPost(page, {
+          read: () => readPostPageState(page, copy),
+          judge: withChallengeCheck("facebook", state => judgeFacebookPost(state, before)),
+          polls: 90,
+          pollMs: this.pollMs,
+        });
+        if (verdict.kind !== "posted") {
+          return await this.unconfirmed(page, `${channel.id}-facebook`, verdict, "Facebook did not confirm that the post was published.");
+        }
         return {
           status: "published",
           screenshotFile: await this.saveShot(page, `${channel.id}-facebook-done`),
@@ -2934,10 +3241,22 @@ export class EdgeStudioAdapter implements PublishAdapter {
     }
     const postBtn = page.getByRole("button", { name: /^post$/i }).first();
     if (await postBtn.isVisible().catch(() => false) && !(await postBtn.isDisabled().catch(() => true))) {
+      const before = await readPostPageState(page);
       await clickToPublish(postBtn, run);
-      await page.waitForTimeout(3500);
+      const verdict = await waitForPost(page, {
+        read: () => readPostPageState(page),
+        judge: withChallengeCheck("reddit", state => judgeRedditPost(state, before)),
+        polls: 60,
+        pollMs: this.pollMs,
+      });
+      if (verdict.kind !== "posted") {
+        return await this.unconfirmed(page, `${channel.id}-reddit`, verdict, "Reddit did not open the new post.");
+      }
+      const id = /\/comments\/([a-z0-9]+)|[?&]created=t3_([a-z0-9]+)/i.exec(verdict.url ?? "");
       return {
         status: "published",
+        remoteId: id?.[1] ?? id?.[2],
+        remoteUrl: id?.[1] ? verdict.url : undefined,
         screenshotFile: await this.saveShot(page, `${channel.id}-reddit-done`),
         message: `Submitted Reddit post (${job.payload.subreddit ?? job.handle}).`,
       };
@@ -2969,13 +3288,24 @@ export class EdgeStudioAdapter implements PublishAdapter {
     const editor = page.locator('[contenteditable="true"]').first();
     await editor.waitFor({ state: "visible", timeout: 20_000 });
     await editor.click();
-    await page.keyboard.insertText(this.buildPostCopy(job).slice(0, 500));
+    const copy = this.buildPostCopy(job).slice(0, 500);
+    await page.keyboard.insertText(copy);
     const postBtn = page.getByRole("button", { name: /^post$/i }).last();
     if (await postBtn.isVisible().catch(() => false) && !(await postBtn.isDisabled().catch(() => true))) {
+      const before = await readPostPageState(page, copy);
       await clickToPublish(postBtn, run);
-      await page.waitForTimeout(3000);
+      const verdict = await waitForPost(page, {
+        read: () => readPostPageState(page, copy),
+        judge: withChallengeCheck("threads", state => judgeThreadsPost(state, before, job.handle)),
+        polls: 90,
+        pollMs: this.pollMs,
+      });
+      if (verdict.kind !== "posted") {
+        return await this.unconfirmed(page, `${channel.id}-threads`, verdict, "Threads did not confirm the post.");
+      }
       return {
         status: "published",
+        remoteUrl: verdict.url,
         screenshotFile: await this.saveShot(page, `${channel.id}-threads-done`),
         message: `Posted Thread for ${job.handle}.`,
       };
