@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 import test, { after, before, type TestContext } from "node:test";
 import { chromium, type Browser } from "playwright";
 import {
+  buildStableCommentId,
   locateYouTubeReplyIndex,
   locateYouTubeThreadIndex,
+  openYouTubeCommentList,
   pickVideosForCommentSync,
   postTikTokReply,
   replyToChannelComment,
+  scrapeYouTubeCommentsFromPage,
   setTikTokLike,
 } from "../src/comments/collector.js";
 import { matchTikTokCommentRow, readTikTokCommentRows, type TikTokCommentRow } from "../src/comments/tiktok-comments.js";
@@ -189,4 +192,42 @@ test("YouTube comments are found by their id, and by text only when there is no 
   assert.equal(await reply("UgzAda.reply1"), 0);
   assert.equal(await reply("local_1"), 0);
   assert.equal(await reply("UgzAda.gone"), -1);
+});
+
+test("YouTube emojis are read, and saved comments keep their id", async t => {
+  if (!browser) return t.skip("Chrome is not installed here.");
+  const comment = (author: string, html: string) =>
+    `<ytcp-comment><img src="" alt="${author}"><span id="author-text">${author}</span><div id="content-text">${html}</div></ytcp-comment>`;
+  const smile = '<img class="emoji" src="" alt="😭">';
+  const page = await testPage(t, [
+    `<ytcp-comment-thread>${comment("@ada", smile)}</ytcp-comment-thread>`,
+    `<ytcp-comment-thread>${comment("@bea", `So good ${smile}`)}<div id="replies">${comment("@studio", `Thanks ${smile}`)}</div></ytcp-comment-thread>`,
+  ].join(""));
+
+  const [ada, bea] = await scrapeYouTubeCommentsFromPage(page, "studio", { id: "video000001", title: "Video" });
+  assert.equal(ada?.text, "😭");
+  assert.equal(bea?.text, "So good 😭");
+  assert.equal(bea?.replies[0]?.text, "Thanks 😭");
+  assert.equal(bea?.remoteCommentId, buildStableCommentId("studio", "bea", "So good"));
+
+  // Also when the comment was saved without its emoji.
+  for (const text of ["So good 😭", "So good"]) {
+    assert.equal(await locateYouTubeThreadIndex(page, { remoteCommentId: "cmt_1", authorName: "bea", text }), 1);
+  }
+  assert.equal(await locateYouTubeThreadIndex(page, { remoteCommentId: "cmt_1", authorName: "ada", text: "😭" }), 0);
+  assert.equal(
+    await locateYouTubeReplyIndex(page, 1, { id: "local_1", authorName: "studio", authorHandle: "@studio", text: "Thanks 😭" }), 0,
+  );
+});
+
+test("an empty YouTube comment list is not an error, and an error is not an empty list", async t => {
+  if (!browser) return t.skip("Chrome is not installed here.");
+  const page = await testPage(t, "");
+  const show = (body: string) => openYouTubeCommentList(
+    page, `data:text/html,${encodeURIComponent(`<h1>Video comments of this channel</h1><ytcp-comments-section>${body}</ytcp-comments-section>`)}`, 300,
+  );
+  const message = (text: string) => show(`<div id="comments-section-message">${text}</div>`);
+  await message("No comments found. Try searching for something else or removing filters.");
+  await assert.rejects(message("Oops, something went wrong."), /could not show the comment list/);
+  await assert.rejects(show(""), /did not appear/);
 });
