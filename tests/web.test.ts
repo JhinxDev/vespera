@@ -143,6 +143,31 @@ describe("web app", { concurrency: true }, () => {
     assert.equal(statusOf(store, "renamed"), "published");
   });
 
+  webTest("a post with unsaved text is not published, and what is typed survives a change elsewhere", async (t, browser) => {
+    const { store, adapter, page, drawer, openPost, tap } = await openQueue(t, browser, store => {
+      addPost(store, "old text", soon, { status: "draft" });
+    });
+    await openPost("old text");
+    const title = drawer.getByRole("textbox").first();
+    await title.fill("new text");
+    await drawer.getByRole("button", { name: "Publish / Schedule" }).click();
+    await drawer.getByText("Save your changes first. Vespera would publish the saved version.").waitFor();
+    await drawer.getByRole("button", { name: "Dry-Run" }).click();
+    await drawer.getByText("Save your changes first. A dry run uses the saved version.").waitFor();
+    assert.deepEqual(adapter.sent, []);
+
+    const [job] = store.listJobs();
+    store.updateJob(job.id, { payload: { caption: "from elsewhere" } });
+    await poll(page);
+    await drawer.getByText("from elsewhere").first().waitFor();
+    assert.equal(await title.inputValue(), "new text");
+
+    await tap(drawer.getByRole("button", { name: "Save", exact: true }));
+    await drawer.getByText("Saved changes to job.").waitFor();
+    await tap(drawer.getByRole("button", { name: "Publish / Schedule" }));
+    await t.waitFor(() => assert.deepEqual(adapter.sent, ["new text"]));
+  });
+
   webTest("only a post that can go out has a button to publish it", async (t, browser) => {
     const { store, adapter, worker, page, drawer, openPost } = await openQueue(t, browser, store => {
       for (const status of ["queued", "draft", "failed", "held", "scheduled", "published"] as const) {

@@ -105,6 +105,24 @@ function checkTargetDate(value: unknown): string {
   throw badRequest("targetDate must be a day like 2026-03-07. Nothing was changed.");
 }
 
+/** A time zone that is no time zone would break every page that shows a time of this channel. */
+export function checkTimeZone(value: unknown): string {
+  const timeZone = String(value).trim();
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone });
+    return timeZone;
+  } catch {
+    throw badRequest(`'${timeZone}' is not a time zone. Use a name like America/Toronto. Nothing was changed.`);
+  }
+}
+
+const CLOCK = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+export function checkClock(value: unknown): string {
+  if (CLOCK.test(String(value))) return String(value);
+  throw badRequest(`'${String(value)}' is not a time. Use 24 hours, like 09:30. Nothing was changed.`);
+}
+
 /** The channel's time zone, or UTC when the saved name is not one. */
 function zoneOf(timeZone: string): string {
   try {
@@ -177,7 +195,7 @@ export interface Slot {
 }
 
 const postTimeOf = (channel: ChannelClock) =>
-  /^([01]\d|2[0-3]):[0-5]\d$/.test(channel.defaultPostTime) ? channel.defaultPostTime : "10:00";
+  CLOCK.test(channel.defaultPostTime) ? channel.defaultPostTime : "10:00";
 
 const disagree = () =>
   badRequest("targetDate and publishAt name different days. Send one of them, or both for the same day. Nothing was changed.");

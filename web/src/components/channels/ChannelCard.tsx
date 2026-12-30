@@ -7,6 +7,7 @@ import { DeleteButton } from "../DeleteButton";
 import { PlatformIcon } from "../PlatformIcon";
 import type { NotifyFn } from "../ToastStack";
 import { accountGroup, accountState, TONE_CLASS, waitingPosts, waitingText } from "./accounts";
+import { ChannelClock } from "./ChannelClock";
 import { failure, type ChannelActions } from "./useChannelActions";
 
 interface Props {
@@ -162,6 +163,7 @@ export function ChannelCard({ channel, jobs, platformName, actions, onOpenAccoun
           <button type="button" className="vsp-button" onClick={() => void switchCadence()}>
             {scheduled ? "Post only when I choose" : "Post on a schedule"}
           </button>
+          <ChannelClock channel={channel} onNotify={onNotify} onRefresh={onRefresh} />
           <form onSubmit={openAddress} className="flex flex-wrap gap-2">
             <input
               aria-label={`Web address to open in the browser of ${channel.name}`}

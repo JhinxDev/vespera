@@ -2,6 +2,7 @@
 import { mayBePublic } from "../../api";
 import { jobUrgencyRank, type VideoGroup } from "../../jobGroups";
 import type { AccountCheck, JobStatus, PublishJob } from "../../types";
+import { instantOf, wallTimeAt } from "../../zonedTime";
 
 export const QUEUE_FILTERS = [
   { id: "all", label: "All", always: true },
@@ -127,6 +128,22 @@ export function failedPosts(rows: VideoGroup[]): PublishJob[] {
 /** What is public stays public, so there is nothing to cancel there. */
 export const cancelTargets = (posts: PublishJob[]) =>
   posts.filter(job => job.status !== "published" && job.status !== "cancelled");
+
+type Zones = Array<string | undefined>;
+
+/** Whether this clock time is over in one of these time zones. A post that moves there would go out at once. */
+export const isPastSlot = (date: string, time: string, zones: Zones, nowMs: number): boolean =>
+  zones.some(zone => instantOf({ date, time }, zone) <= nowMs);
+
+/** The first day on which this clock time is still to come in all of these time zones. */
+export function nextDayFor(time: string, zones: Zones, nowMs: number): string {
+  const today = zones.map(zone => wallTimeAt(nowMs, zone).date).sort()[0] ?? wallTimeAt(nowMs).date;
+  for (let days = 0; days < 3; days += 1) {
+    const day = new Date(Date.parse(`${today}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+    if (!isPastSlot(day, time, zones, nowMs)) return day;
+  }
+  return today;
+}
 
 /** One request per time zone, so that the same clock time means that time in every channel. */
 export function groupByZone(posts: PublishJob[], zoneOf: (channelId: string) => string | undefined) {

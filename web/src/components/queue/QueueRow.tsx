@@ -54,7 +54,9 @@ export const QueueRow = memo(function QueueRow({
   const issue = group.issueJobs[0];
   const opens = issue ?? group.primaryJob;
   const platformName = (id: string) => platformById.get(id)?.name ?? id;
-  const signInNeeded = issue?.status === "needs_login" || issue?.status === "needs_human_action";
+  // Such a post may be public already. A new sign-in does not help there, a look at the platform does.
+  const checkNeeded = issue !== undefined && mayBePublic(issue);
+  const signInNeeded = !checkNeeded && (issue?.status === "needs_login" || issue?.status === "needs_human_action");
   const problem = issue ? (diagnoseJobError(issue)?.headline ?? formatFriendlyError(issue.lastError)) : "";
   const notFound = posts.find(job => job.status === "published" && missing.has(job.id));
   const canRetry = group.issueJobs.some(job => !mayBePublic(job));
@@ -144,6 +146,11 @@ export const QueueRow = memo(function QueueRow({
             )}
             {(group.isPaused || group.status !== "published") && (
               <StatusChip status={group.status} paused={group.isPaused} />
+            )}
+            {checkNeeded && (
+              <button type="button" onClick={() => actions.onOpen(issue)} className="vsp-button">
+                Check post
+              </button>
             )}
             {signInNeeded && actions.onFixLogin && (
               <button type="button" disabled={busy} onClick={() => actions.onFixLogin?.(issue)} className="vsp-button">

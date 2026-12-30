@@ -8,7 +8,7 @@ const SHORTEST_SPIN_MS = 280;
 
 /**
  * Everything the app shows, kept up to date. A poll that finds nothing new changes no state, so nothing
- * renders again.
+ * renders again, except once after midnight.
  */
 export function useBootstrap({ polls, onManualError }: { polls: boolean; onManualError: (message: string) => void }) {
   const [data, setData] = useState<BootstrapPayload | null>(null);
@@ -24,6 +24,7 @@ export function useBootstrap({ polls, onManualError }: { polls: boolean; onManua
   const shownRequestRef = useRef(0);
   const versionRef = useRef<string | null>(null);
   const syncedTimerRef = useRef<number | null>(null);
+  const dayRef = useRef(new Date().toDateString());
   const errorHandlerRef = useRef(onManualError);
   errorHandlerRef.current = onManualError;
 
@@ -56,7 +57,11 @@ export function useBootstrap({ polls, onManualError }: { polls: boolean; onManua
         // A server with another version than the one this tab started with.
         if (versionRef.current && answer.data.version !== versionRef.current) reportNewVersion();
         versionRef.current ??= answer.data.version;
+      } else if (dayRef.current !== new Date().toDateString()) {
+        // The data is the same, but "Today" is another day now.
+        setData(current => current && { ...current });
       }
+      dayRef.current = new Date().toDateString();
       if (manual) {
         setJustSynced(true);
         if (syncedTimerRef.current) window.clearTimeout(syncedTimerRef.current);

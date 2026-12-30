@@ -74,7 +74,7 @@ function Channel({ channel, data, active, today, platformById, ...actions }: Cha
   const synced = group?.platforms.some(platform => platform.lastCapturedAt) ?? false;
   const followers = group?.platforms.some(platform => platform.followers !== undefined) ? group.totalFollowers : undefined;
   const viewsInWeek = intelligence.timeSeries?.channelDeltas[channel.id]?.viewsGained;
-  const unread = (data.comments?.items ?? []).filter(item => item.channelId === channel.id && !item.isRead).length;
+  const unread = data.comments?.summary?.byChannel?.[channel.id]?.unreadCount ?? 0;
   const monetization = intelligence.monetization?.find(item => item.channelId === channel.id);
   const next = runway.next;
 

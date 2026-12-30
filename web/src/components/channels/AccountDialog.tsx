@@ -65,7 +65,8 @@ export function AccountDialog({ channel, account, platformName, numbers, waiting
         )}
         {!account.enabled && waiting > 0 && (
           <p className="text-sm font-semibold text-[var(--text-warning)]">
-            {waitingText(waiting)} for this account. None goes out while it is off.
+            {waitingText(waiting)} for this account. None goes out while it is off. If you switch it on, posts whose time has
+            passed go on hold first.
           </p>
         )}
 

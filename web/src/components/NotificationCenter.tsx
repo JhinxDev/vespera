@@ -73,14 +73,11 @@ export function NotificationCenter({
   async function handleSync() {
     setSyncing(true);
     try {
-      const res = await api.post<{ ok: boolean; synced: number; newComments: number }>("/api/comments/sync", {});
+      const { newComments, errors = [] } = await api.post<{ newComments: number; errors?: string[] }>("/api/comments/sync", {});
       await onRefresh();
-      onNotify(
-        "success",
-        res.newComments > 0
-          ? `Found ${res.newComments} new viewer comment(s).`
-          : `Synced ${res.synced} comment(s); inbox is up to date.`,
-      );
+      const found = newComments === 1 ? "1 new comment." : `${newComments} new comments.`;
+      if (errors.length > 0) onNotify("warning", `${found} Some accounts could not be checked: ${errors[0]}`);
+      else onNotify("success", newComments > 0 ? `Found ${found}` : "No new comments.");
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : String(err));
     } finally {

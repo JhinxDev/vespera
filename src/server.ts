@@ -29,7 +29,7 @@ import {
   syncChannelComments,
 } from "./comments/collector.js";
 import type { RuntimeConfig } from "./config.js";
-import { hashtagList, type CommentFilters, type VesperaStore } from "./db.js";
+import { cleanChannelId, hashtagList, type CommentFilters, type VesperaStore } from "./db.js";
 import {
   changeHeldPosts,
   getHeldPosts,
@@ -49,8 +49,10 @@ import { matchesEtag, sendBody } from "./http/compression.js";
 import {
   badRequest,
   checkBulkSlot,
+  checkClock,
   checkHasVideo,
   checkMediaPath,
+  checkTimeZone,
   checkWebUrl,
   changedSlot,
   contentTypeOf,
@@ -910,12 +912,18 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 400, { ok: false, error: "cadenceMode must be 'scheduled' or 'ad_hoc'." });
           return;
         }
+        const id = String(body.id ?? body.name ?? "");
+        const taken = store.getChannel(cleanChannelId(id));
+        if (taken) {
+          sendJson(res, 409, { ok: false, error: `There is a channel '${taken.id}' (${taken.name}) already. Choose another name.` });
+          return;
+        }
         const ch = store.upsertChannel({
-          id: String(body.id ?? body.name ?? ""),
+          id,
           name: String(body.name ?? ""),
           groupId: body.groupId ? String(body.groupId) : undefined,
-          timezone: body.timezone ? String(body.timezone) : undefined,
-          defaultPostTime: body.defaultPostTime ? String(body.defaultPostTime) : undefined,
+          timezone: body.timezone ? checkTimeZone(body.timezone) : undefined,
+          defaultPostTime: body.defaultPostTime ? checkClock(body.defaultPostTime) : undefined,
           cadenceMode: rawCadence,
         });
         sendJson(res, 201, { ok: true, channel: ch });
@@ -933,8 +941,8 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         const updated = store.updateChannelFields(channelItemMatch[1], {
           name: body.name !== undefined ? String(body.name) : undefined,
           groupId: body.groupId === null ? null : body.groupId !== undefined ? String(body.groupId) : undefined,
-          timezone: body.timezone !== undefined ? String(body.timezone) : undefined,
-          defaultPostTime: body.defaultPostTime !== undefined ? String(body.defaultPostTime) : undefined,
+          timezone: body.timezone !== undefined ? checkTimeZone(body.timezone) : undefined,
+          defaultPostTime: body.defaultPostTime !== undefined ? checkClock(body.defaultPostTime) : undefined,
           cadenceMode: rawCadence,
         });
         sendJson(res, updated ? 200 : 404, { ok: Boolean(updated), channel: updated });
@@ -973,6 +981,7 @@ export function createVesperaServer(deps: ServerDependencies): Server {
       const connItemMatch = /^\/api\/channels\/([a-zA-Z0-9_-]+)\/connections\/([^/]+)$/.exec(pathname);
       if (connItemMatch && method === "PATCH") {
         const body = await readBodyJson<Record<string, unknown>>(req);
+        const heldBefore = store.countHeldJobs();
         const updated = store.updateConnectionFields(connItemMatch[1], decodeURIComponent(connItemMatch[2]), {
           handle: body.handle !== undefined ? String(body.handle) : undefined,
           enabled: body.enabled !== undefined ? Boolean(body.enabled) : undefined,
@@ -983,7 +992,9 @@ export function createVesperaServer(deps: ServerDependencies): Server {
             body.customAnalyticsUrl === null ? null : optionalWebUrl("customAnalyticsUrl", body.customAnalyticsUrl),
           webhookUrl: body.webhookUrl === null ? null : optionalWebUrl("webhookUrl", body.webhookUrl),
         });
-        sendJson(res, updated ? 200 : 404, { ok: Boolean(updated), connection: updated });
+        // Posts that were due while the account was off. They wait for a decision instead of going out now.
+        const putOnHold = store.countHeldJobs() - heldBefore;
+        sendJson(res, updated ? 200 : 404, { ok: Boolean(updated), connection: updated, putOnHold });
         return;
       }
 
@@ -1079,9 +1090,8 @@ export function createVesperaServer(deps: ServerDependencies): Server {
               adapter: "edge_studio",
               enabled: true,
             });
-          } else if (!conn.enabled) {
-            store.updateConnectionFields(channel.id, conn.id, { enabled: true });
           }
+          // An account that is switched off stays off until the sign-in has worked.
           if (!targetUrl) {
             targetUrl = edgeAdapter.resolveConnectionUrls(conn).loginUrl;
           }
@@ -1352,14 +1362,10 @@ export function createVesperaServer(deps: ServerDependencies): Server {
 
         for (const r of results) {
           store.saveSessionCheck(r);
-          if (r.status === "signed_in") {
-            const conn = channel.connections.find(c => c.platform === r.platform);
-            if (conn && !conn.enabled) {
-              store.updateConnectionFields(channel.id, conn.id, { enabled: true });
-            }
-          }
         }
-        sendJson(res, 200, { ok: true, results });
+        // A check only looks. It never switches an account on.
+        const isOff = new Set(channel.connections.filter(c => !c.enabled).map(c => c.platform));
+        sendJson(res, 200, { ok: true, results: results.map(r => ({ ...r, switchedOff: isOff.has(r.platform) })) });
         return;
       }
 
@@ -2134,8 +2140,8 @@ export function createVesperaServer(deps: ServerDependencies): Server {
       }
 
       if (pathname === "/api/comments/mark-all-read" && method === "POST") {
-        const body = await readBodyJson<{ channelId?: string }>(req).catch(() => ({} as { channelId?: string }));
-        const updated = store.markAllCommentsRead(body.channelId);
+        const body = await readBodyJson<{ channelId?: string; platform?: string }>(req);
+        const updated = store.markAllCommentsRead(body.channelId, body.platform);
         sendJson(res, 200, {
           ok: true,
           updated,

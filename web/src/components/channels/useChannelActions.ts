@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../../api";
 import type { ChannelConnection, LiveBrowserSession } from "../../types";
 import type { NotifyFn } from "../ToastStack";
+import { heldBackText } from "./accounts";
 
 interface Options {
   platformName: (id: string) => string;
@@ -15,6 +16,7 @@ interface CheckResult {
   status: string;
   observedHandle?: string;
   note?: string;
+  switchedOff?: boolean;
 }
 
 export const failure = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -83,7 +85,7 @@ export function useChannelActions({ platformName, onOpenLiveBrowser, onNotify, o
         problem
           ? `${platformName(problem.platform)} is not signed in. ${problem.note ?? ""}`.trim()
           : results.length === 1
-            ? `${platformName(results[0].platform)} is signed in.`
+            ? `${platformName(results[0].platform)} is signed in${results[0].switchedOff ? ", but switched off" : ""}.`
             : `${signedIn} of ${results.length} accounts are signed in.`,
       );
     });
@@ -97,9 +99,10 @@ export function useChannelActions({ platformName, onOpenLiveBrowser, onNotify, o
 
   const setEnabled = (account: ChannelConnection, enabled: boolean) =>
     during(`switch ${account.id}`, async () => {
-      await api.patch(accountUrl(account), { enabled });
+      const { putOnHold = 0 } = await api.patch<{ putOnHold?: number }>(accountUrl(account), { enabled });
       await onRefresh();
-      onNotify("success", `${platformName(account.platform)} is ${enabled ? "on" : "off"}.`);
+      const text = `${platformName(account.platform)} is ${enabled ? "on" : "off"}.${heldBackText(putOnHold)}`;
+      onNotify(putOnHold > 0 ? "warning" : "success", text);
     });
 
   const rename = (account: ChannelConnection, handle: string) =>

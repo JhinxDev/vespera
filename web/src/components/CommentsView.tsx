@@ -178,13 +178,17 @@ export function CommentsView({
 
   async function markAllRead() {
     try {
-      await api.post("/api/comments/mark-all-read", { channelId: activeChannelId === "all" ? undefined : activeChannelId });
+      await api.post("/api/comments/mark-all-read", {
+        channelId: activeChannelId === "all" ? undefined : activeChannelId,
+        platform: view.platform === "all" ? undefined : view.platform,
+      });
       for (const comment of Object.values(inbox.known)) {
-        if (activeChannelId === "all" || comment.channelId === activeChannelId) {
+        const isShown = view.platform === "all" || comment.platform === view.platform;
+        if (isShown && (activeChannelId === "all" || comment.channelId === activeChannelId)) {
           dispatch({ type: "change", id: comment.id, patch: { isRead: true } });
         }
       }
-      onNotify("success", "All comments are marked as read.");
+      onNotify("success", view.platform === "all" ? "All comments are marked as read." : "All comments of this platform are marked as read.");
       refresh();
     } catch (error) {
       onNotify("error", error instanceof Error ? error.message : String(error));

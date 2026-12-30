@@ -348,3 +348,81 @@ test("the CLI opens only web addresses in the browser", async t => {
   assert.match(result.stderr, /must be a web address/);
   assert.doesNotMatch(result.stdout, /Opening persistent profile/);
 });
+
+test("switching an account on puts its overdue posts on hold instead of publishing them", async t => {
+  const { store, adapter, scheduler, edge, call } = await serve(t, tempDir(t));
+  addChannel(store);
+  store.setSetting("last_alive_at", new Date().toISOString());
+  store.setSetting("auto_scheduler_enabled", "true");
+  const account = () => store.getChannel("studio")!.connections.find(c => c.platform === "discord")!;
+  const past = new Date(Date.now() - 86_400_000).toISOString();
+  const path = () => `/api/channels/studio/connections/${encodeURIComponent(account().id)}`;
+  const states = () => Object.fromEntries(store.listJobs().map(job => [job.title, job.status]));
+
+  await call("PATCH", path(), { enabled: false });
+  addPost(store, "overdue", past);
+  addPost(store, "later", "2099-01-01T10:00:00Z");
+  addPost(store, "of another account", past, { platform: "telegram", status: "draft" });
+
+  // A check only looks, and a sign-in that has not happened yet changes nothing either.
+  t.mock.method(edge, "checkSessions", async () => [
+    { channelId: "studio", platform: "discord", status: "signed_in", expectedHandle: "studio", checkedAt: past, url: "" },
+  ]);
+  const check = await call("POST", "/api/channels/studio/check", { platform: "discord" });
+  assert.deepEqual((check.body.results as Array<{ switchedOff: boolean }>).map(r => r.switchedOff), [true]);
+  assert.equal(account().enabled, false);
+
+  const on = await call("PATCH", path(), { enabled: true });
+  assert.equal(on.body.putOnHold, 1);
+  assert.equal(account().enabled, true);
+  await scheduler.tick();
+  assert.deepEqual(adapter.sent, []);
+  assert.deepEqual(states(), { overdue: "held", later: "queued", "of another account": "draft" });
+
+  // An account that is already on changes nothing: this post is just due.
+  addPost(store, "just due", past);
+  await call("PATCH", path(), { enabled: true, handle: "studio2" });
+  assert.equal(states()["just due"], "queued");
+
+  // Removing the account and adding it again is the same as off and on.
+  store.deleteConnection("studio", account().id);
+  await call("POST", "/api/channels/studio/connections", { platform: "discord", handle: "studio", adapter: "webhook" });
+  assert.equal(states()["just due"], "held");
+
+  // Whoever releases one says that it may go out.
+  const overdue = store.listJobs().find(job => job.title === "overdue")!;
+  await call("POST", "/api/held-posts/release", { jobIds: [overdue.id] });
+  await scheduler.tick();
+  assert.deepEqual(adapter.sent, ["overdue"]);
+});
+
+test("a sign-in that was only started leaves a switched off account off", async t => {
+  const { store, call } = await serve(t, tempDir(t));
+  store.upsertChannel({ id: "studio", name: "Studio" });
+  store.upsertConnection({ channelId: "studio", platform: "reddit", handle: "u/studio", enabled: false });
+  for (const [key, value] of [["REDDIT_CLIENT_ID", "id"], ["REDDIT_CLIENT_SECRET", "secret"]]) {
+    const before = process.env[key];
+    process.env[key] = value;
+    t.after(() => (before === undefined ? delete process.env[key] : (process.env[key] = before)));
+  }
+  const reply = await call("POST", "/api/channels/studio/connect", { platform: "reddit" });
+  assert.equal(reply.body.mode, "oauth");
+  assert.equal(store.getChannel("studio")!.connections[0].enabled, false);
+});
+
+test("a new channel never replaces another one, and its clock has to be real", async t => {
+  const { store, call } = await serve(t, tempDir(t));
+  const create = (body: object) => call("POST", "/api/channels", body);
+  assert.equal((await create({ name: "Studio One", timezone: "America/Toronto", defaultPostTime: "09:30" })).status, 201);
+  const again = await create({ name: "studio one", timezone: "Asia/Tokyo" });
+  assert.equal(again.status, 409);
+  assert.match(String(again.body.error), /There is a channel 'studio-one' \(Studio One\) already/);
+  for (const bad of [{ timezone: "Toronto" }, { defaultPostTime: "25:00" }, { defaultPostTime: "9:30" }]) {
+    for (const reply of [await create({ name: "Other", ...bad }), await call("PATCH", "/api/channels/studio-one", bad)]) {
+      assert.equal(reply.status, 400, JSON.stringify(bad));
+      assert.ok(String(reply.body.error).endsWith(NOTHING));
+    }
+  }
+  const [channel, ...others] = store.listChannels();
+  assert.deepEqual([channel.name, channel.timezone, channel.defaultPostTime, others.length], ["Studio One", "America/Toronto", "09:30", 0]);
+});

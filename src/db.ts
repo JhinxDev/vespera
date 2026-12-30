@@ -77,6 +77,9 @@ const ACCOUNT_IS_ON = `COALESCE((
   ORDER BY c.platform, c.handle LIMIT 1
 ), 0) <> 0`;
 
+/** The id that a channel gets for what someone typed. */
+export const cleanChannelId = (id: string): string => id.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
+
 /** Until the channel has answered or someone marks it as done. Reading a comment changes nothing here. */
 const NEEDS_REPLY = "replied_by_owner = 0 AND is_handled = 0";
 
@@ -889,7 +892,7 @@ export class VesperaStore {
   }
 
   upsertChannel(input: UpsertChannelInput): ChannelConfig {
-    const cleanId = input.id.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
+    const cleanId = cleanChannelId(input.id);
     if (!cleanId) throw new Error("Channel id must contain alphanumeric characters.");
     const existing = this.getChannel(cleanId);
     const now = new Date().toISOString();
@@ -977,10 +980,12 @@ export class VesperaStore {
   }
 
   upsertConnection(input: UpsertConnectionInput): ChannelConnection {
-    const channel = this.getChannel(input.channelId);
-    if (!channel) throw new Error(`Unknown channel '${input.channelId}'`);
-
+    if (!this.getChannel(input.channelId)) throw new Error(`Unknown channel '${input.channelId}'`);
     const platform = input.platform.trim().toLowerCase();
+    return this.holdingOverdue(input.channelId, platform, () => this.saveConnection(input, platform));
+  }
+
+  private saveConnection(input: UpsertConnectionInput, platform: string): ChannelConnection {
     const handle = input.handle.trim() || "@account";
     const now = new Date().toISOString();
 
@@ -1046,7 +1051,13 @@ export class VesperaStore {
     if (!channel) return undefined;
     const conn = channel.connections.find(c => c.id === connId || c.platform === connId);
     if (!conn) return undefined;
+    return this.holdingOverdue(channelId, conn.platform, () => this.saveConnectionFields(conn, patch));
+  }
 
+  private saveConnectionFields(
+    conn: ChannelConnection,
+    patch: Parameters<VesperaStore["updateConnectionFields"]>[2],
+  ): ChannelConnection {
     const now = new Date().toISOString();
     this.db.prepare(`
       UPDATE channel_connections SET
@@ -1853,6 +1864,28 @@ export class VesperaStore {
     }
     if (held.length > 0) console.warn(`[hold] Put ${countPosts(held.length)} on hold: overdue when Vespera came back.`);
     return held;
+  }
+
+  /**
+   * Changes an account. If that switches it on, its posts from the time before go on hold: a click on an
+   * account must not publish what has waited there for weeks. Every way to switch one on comes through here.
+   */
+  private holdingOverdue<T>(channelId: string, platform: string, change: () => T): T {
+    const nowIso = new Date().toISOString();
+    const overdue = () =>
+      this.queuedRows("j.*", { channelId, platform }).filter(row => Date.parse(String(row.publish_at)) <= Date.parse(nowIso));
+    return this.inTransaction(() => {
+      const before = new Set(overdue().map(row => row.id));
+      const result = change();
+      const woken = overdue().filter(row => !before.has(row.id));
+      for (const row of woken) {
+        const next: PublishJob = { ...this.mapJob(row), status: "held", heldAt: nowIso, updatedAt: nowIso };
+        this.saveJob(next);
+        this.recordHoldStep(next, "held", "Put on hold: this post was due while its account was switched off.", nowIso);
+      }
+      if (woken.length > 0) this.requestHeldAlert(nowIso);
+      return result;
+    });
   }
 
   /** Asks for one alert about the posts on hold. It is saved, so it also goes out after a restart. */
@@ -3523,10 +3556,14 @@ export class VesperaStore {
     return { ...existing, isRead };
   }
 
-  markAllCommentsRead(channelId?: string): number {
-    const res = channelId && channelId !== "all"
-      ? this.db.prepare("UPDATE channel_comments SET is_read = 1 WHERE is_dismissed = 0 AND is_read = 0 AND channel_id = ?").run(channelId)
-      : this.db.prepare("UPDATE channel_comments SET is_read = 1 WHERE is_dismissed = 0 AND is_read = 0").run();
+  markAllCommentsRead(channelId?: string, platform?: string): number {
+    const wanted = [
+      ["channel_id", channelId],
+      ["platform", platform],
+    ].filter((entry): entry is [string, string] => Boolean(entry[1]) && entry[1] !== "all");
+    const res = this.db
+      .prepare(`UPDATE channel_comments SET is_read = 1 WHERE is_dismissed = 0 AND is_read = 0 ${wanted.map(([column]) => `AND ${column} = ?`).join(" ")}`)
+      .run(...wanted.map(([, value]) => value));
     return Number(res.changes ?? 0);
   }
 

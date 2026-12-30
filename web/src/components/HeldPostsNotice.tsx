@@ -27,11 +27,12 @@ function formatMoment(iso: string): string {
 
 function describeBreak(held: PublishJob[], lastBreak?: OfflineBreak): string {
   const isOne = held.length === 1;
-  // Posts from an earlier break can still be on hold, so name the times only when they fit all of them.
-  if (!lastBreak || held.some(job => (job.heldAt ?? "") < lastBreak.endedAt)) {
+  // Posts from an earlier break or from an account that was off can be on hold too. Name the times only when
+  // they fit all of them.
+  if (!lastBreak || held.some(job => job.heldAt !== lastBreak.endedAt)) {
     return isOne
-      ? "It was overdue when Vespera came back, so it did not go out by itself."
-      : "They were overdue when Vespera came back, so they did not go out by themselves.";
+      ? "It was due while Vespera or its account was off, so it did not go out by itself."
+      : "They were due while Vespera or their account was off, so they did not go out by themselves.";
   }
   const outcome = `so it held ${isOne ? "this post" : "these posts"} instead of publishing ${isOne ? "it" : "them"} late.`;
   const end = formatMoment(lastBreak.endedAt);
@@ -268,7 +269,7 @@ export function HeldPostsNotice({
           <strong id={`${HELD_POSTS_ID}-title`} className="font-semibold text-[var(--text-primary)]">
             {countPosts(held.length)} on hold.
           </strong>{" "}
-          {held.length === 1 ? "It was" : "They were"} overdue when Vespera came back.
+          {held.length === 1 ? "Its time has" : "Their time has"} passed, so you decide what happens.
         </p>
         <button type="button" onClick={onToggle} aria-expanded={open} aria-controls={`${HELD_POSTS_ID}-list`} className="vsp-button shrink-0">
           {open ? "Hide" : "Review"}

@@ -1,7 +1,7 @@
 import { AlertTriangle, Monitor, Play, RefreshCw } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { api } from "./api";
+import { api, mayBePublic } from "./api";
 import { lazyPart, useNewVersion } from "./appUpdate";
 import { CommandPalette } from "./components/CommandPalette";
 import { ErrorBoundary, OverlayBoundary, UpdateNotice, ViewError } from "./components/ErrorBoundary";
@@ -13,6 +13,7 @@ import type { NavBadges } from "./components/NavList";
 import { NotificationCenter } from "./components/NotificationCenter";
 import { OverviewView } from "./components/OverviewView";
 import type { QueueStatusFilter } from "./components/QueueView";
+import { failedPosts } from "./components/queue/rows";
 import { Sidebar } from "./components/Sidebar";
 import { ToastStack } from "./components/ToastStack";
 import { TopBar } from "./components/TopBar";
@@ -253,7 +254,8 @@ export function App() {
     if (!data) return [];
     return data.channels.flatMap(ch =>
       ch.connections
-        .filter(c => c.enabled && c.sessionStatus !== "signed_in")
+        // A webhook has no sign-in.
+        .filter(c => c.enabled && c.adapter !== "webhook" && c.sessionStatus !== "signed_in")
         .map(c => ({ channel: ch, conn: c })),
     );
   }, [data]);
@@ -274,16 +276,19 @@ export function App() {
   );
   usePauseAfterChange(isAskingAutoPost ? String(dueCount) : "");
 
-  const failedOnlyCount = useMemo(
-    () => attentionGroups.filter(g => g.hasFailed).length,
-    [attentionGroups],
+  /** Of the workspace on screen only, because the button next to the number publishes them. */
+  const failedOnScreen = useMemo(
+    () => failedPosts(attentionGroups.filter(g => activeChannelId === "all" || g.channelId === activeChannelId)),
+    [attentionGroups, activeChannelId],
   );
   const unreadCommentsCount = data?.comments?.summary?.unreadCount ?? 0;
 
   const firstLoginIssue = useMemo(() => {
     const broken = brokenConnections[0];
     if (broken) return { channelId: broken.channel.id, platform: broken.conn.platform, channelName: broken.channel.name };
-    const loginJob = attentionJobs.find(j => j.status === "needs_login" || j.status === "needs_human_action");
+    const loginJob = attentionJobs.find(
+      j => j.status === "needs_login" || (j.status === "needs_human_action" && !mayBePublic(j)),
+    );
     if (loginJob) return { channelId: loginJob.channelId, platform: loginJob.platform, channelName: loginJob.channelId };
     return null;
   }, [brokenConnections, attentionJobs]);
@@ -312,7 +317,7 @@ export function App() {
     try {
       const result = describeBulkResult(
         "retry",
-        await api.post("/api/jobs/bulk", { action: "retry", filterStatus: "failed" }),
+        await api.post("/api/jobs/bulk", { action: "retry", jobIds: failedOnScreen.map(job => job.id) }),
       );
       await loadData(false);
       pushToast(result.tone, result.text);
@@ -714,7 +719,7 @@ export function App() {
                     Fix Login ({firstLoginIssue.channelName} · {firstLoginIssue.platform})
                   </button>
                 )}
-                {failedOnlyCount > 0 && (
+                {failedOnScreen.length > 0 && (
                   <button
                     type="button"
                     disabled={schedulerBusy}
@@ -722,7 +727,7 @@ export function App() {
                     className="vsp-tap inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-[var(--text-warning)] hover:bg-amber-500/25 disabled:opacity-60"
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                    Retry All Failed ({failedOnlyCount})
+                    Retry failed ({failedOnScreen.length})
                   </button>
                 )}
                 {view !== "queue" && attentionGroups.length > 0 && (

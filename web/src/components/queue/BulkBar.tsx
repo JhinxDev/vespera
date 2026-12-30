@@ -4,12 +4,11 @@ import { api, buildChannelZonedIso, mayBePublic } from "../../api";
 import { usePauseAfterChange } from "../../doubleClick";
 import { countPosts, describeBulkResult, describeCancel } from "../../jobGroups";
 import type { ChannelConfig, PublishJob } from "../../types";
-import { wallTimeAt } from "../../zonedTime";
 import { closeQuestion, ConfirmQuestion } from "../ConfirmQuestion";
 import { Field } from "../Field";
 import type { NotifyFn } from "../ToastStack";
 import { setBackToDraft } from "./draft";
-import { cancelTargets, groupByZone, retryTargets, type QueueStatusFilter } from "./rows";
+import { cancelTargets, groupByZone, isPastSlot, nextDayFor, retryTargets, type QueueStatusFilter } from "./rows";
 
 type Action = "cancel" | "delete" | "draft";
 type BulkResult = Parameters<typeof describeBulkResult>[1];
@@ -32,11 +31,16 @@ export function BulkBar({ videoCount, posts, filter, missing, channels, onClear,
   const [question, setQuestion] = useState<{ action: Action; jobIds: string[]; askedAt: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [rescheduleOpen, setRescheduleOpen] = useState(false);
-  const [date, setDate] = useState(() => wallTimeAt(Date.now(), channels[0]?.timezone).date);
+  const [date, setDate] = useState("");
   const [time, setTime] = useState("10:00");
 
   const retryable = retryTargets(posts, filter);
   const movable = posts.filter(job => job.status !== "published" && !mayBePublic(job));
+  const zoneOf = new Map(channels.map(channel => [channel.id, channel.timezone]));
+  const moves = groupByZone(movable, id => zoneOf.get(id));
+  const zones = moves.map(move => move.zone);
+  const isPast = rescheduleOpen && Boolean(date && time) && isPastSlot(date, time, zones, Date.now());
+  const revived = movable.filter(job => job.status !== "queued" && job.status !== "held").length;
   const targets: Record<Action, PublishJob[]> = {
     cancel: cancelTargets(posts),
     delete: posts,
@@ -118,13 +122,27 @@ export function BulkBar({ videoCount, posts, filter, missing, channels, onClear,
     setBusy(false);
   }
 
+  /** Starts with a time that is still to come. One that has passed would publish the posts right away. */
+  function toggleReschedule() {
+    if (!rescheduleOpen) {
+      const usual = channels.find(channel => channel.id === movable[0]?.channelId)?.defaultPostTime ?? "";
+      const start = /^\d{2}:\d{2}$/.test(usual) ? usual : "10:00";
+      setTime(start);
+      setDate(nextDayFor(start, zones, Date.now()));
+    }
+    setRescheduleOpen(open => !open);
+  }
+
   /** One request per time zone, so each channel gets the chosen time on its own clock. */
   async function reschedule() {
+    if (isPastSlot(date, time, zones, Date.now())) {
+      onNotify("warning", "This time has passed. Choose a later one.");
+      return;
+    }
     setBusy(true);
-    const zoneOf = new Map(channels.map(channel => [channel.id, channel.timezone]));
     const total: BulkResult = { affected: 0, onHold: 0, uploading: 0, maybePublic: 0 };
     const problems: string[] = [];
-    for (const { zone, jobIds } of groupByZone(movable, id => zoneOf.get(id))) {
+    for (const { zone, jobIds } of moves) {
       try {
         const result = await api.post<BulkResult>("/api/jobs/bulk", {
           action: "reschedule",
@@ -203,7 +221,7 @@ export function BulkBar({ videoCount, posts, filter, missing, channels, onClear,
                 type="button"
                 disabled={busy}
                 aria-expanded={rescheduleOpen}
-                onClick={() => setRescheduleOpen(open => !open)}
+                onClick={toggleReschedule}
                 className="vsp-button"
               >
                 <CalendarClock aria-hidden="true" className="h-3.5 w-3.5" />
@@ -244,11 +262,17 @@ export function BulkBar({ videoCount, posts, filter, missing, channels, onClear,
                   <input {...control} type="time" required value={time} onChange={e => setTime(e.target.value)} className="vsp-input vsp-field tabular-nums" />
                 )}
               </Field>
-              <button type="submit" disabled={busy} className="vsp-button-primary">
+              <button type="submit" disabled={busy || isPast} className="vsp-button-primary">
                 Move {countPosts(movable.length)}
               </button>
-              <p className="w-full text-xs text-[var(--text-muted)]">
-                Each channel gets this time on its own clock. Drafts and failed posts go back into the queue.
+              <p className={`w-full text-xs ${isPast ? "font-semibold text-[var(--text-warning)]" : "text-[var(--text-muted)]"}`}>
+                {isPast
+                  ? "This time has passed. Choose a later one."
+                  : `Each channel gets this time on its own clock.${
+                      revived > 0
+                        ? ` ${countPosts(revived)} (drafts, failed or cancelled) ${revived === 1 ? "goes" : "go"} back into the queue and out at that time.`
+                        : ""
+                    }`}
               </p>
             </form>
           )}

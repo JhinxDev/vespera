@@ -69,4 +69,10 @@ export const TONE_CLASS: Record<AccountState["tone"], string> = {
   quiet: "text-[var(--text-muted)]",
 };
 
+/** What the server did with posts that were due while the account was off. Nothing publishes them unasked. */
+export const heldBackText = (count: number) =>
+  count === 0
+    ? ""
+    : ` ${count === 1 ? "1 post was" : `${count} posts were`} due while it was off. ${count === 1 ? "It is" : "They are"} on hold until you release or cancel ${count === 1 ? "it" : "them"}.`;
+
 export const waitingText = (count: number) => (count === 1 ? "1 post is waiting" : `${count} posts are waiting`);

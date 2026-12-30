@@ -17,7 +17,8 @@ interface Props {
 }
 
 export function AnalyticsBenchmarksTab({ channels, activeChannelId, benchmarks, onNotify, onRefresh }: Props) {
-  const [dialog, setDialog] = useState<"add" | "edit" | null>(null);
+  /** Keeps the channel that the notes are for. A sync can change the order of the list behind the dialog. */
+  const [dialog, setDialog] = useState<"add" | ChannelBenchmark | null>(null);
   const [pickedId, setPickedId] = useState<string | null>(null);
   const [reading, setReading] = useState<string | null>(null);
   const detail = useRef<HTMLDivElement>(null);
@@ -107,7 +108,7 @@ export function AnalyticsBenchmarksTab({ channels, activeChannelId, benchmarks, 
                 ownerName={channelName(picked.channelId)}
                 reading={reading === picked.id}
                 onRead={() => void read(picked.id, `/api/benchmarks/${encodeURIComponent(picked.id)}/sync`, {})}
-                onEdit={() => setDialog("edit")}
+                onEdit={() => setDialog(picked)}
                 onNotify={onNotify}
                 onRefresh={onRefresh}
               />
@@ -118,7 +119,7 @@ export function AnalyticsBenchmarksTab({ channels, activeChannelId, benchmarks, 
 
       {dialog && (
         <BenchmarkDialog
-          benchmark={dialog === "edit" ? picked : undefined}
+          benchmark={dialog === "add" ? undefined : dialog}
           channels={channels}
           channelId={activeChannelId}
           onClose={() => setDialog(null)}

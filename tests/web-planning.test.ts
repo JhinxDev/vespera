@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { groupJobsByVideo, listActiveAccounts } from "../web/src/jobGroups.js";
 import type { BootstrapPayload, ChannelConfig, JobStatus, PublishJob } from "../web/src/types.js";
-import { addDays, mondayOf, monthOf, todayFor, videosByDate } from "../web/src/components/calendar/days.js";
+import { addDays, clockLabel, mondayOf, monthOf, todayFor, videosByDate } from "../web/src/components/calendar/days.js";
 import { attentionItems } from "../web/src/components/overview/attention.js";
 import {
   channelRunway,
@@ -16,13 +16,16 @@ import {
   cancelTargets,
   failedPosts,
   groupByZone,
+  isPastSlot,
   matchesFilter,
   matchesSearch,
+  nextDayFor,
   pruneSelection,
   retryTargets,
   selectedPosts,
   splitRows,
 } from "../web/src/components/queue/rows.js";
+import { describeRun } from "../web/src/components/queue/runResult.js";
 
 const ZONE = "America/Toronto";
 const NOW = Date.parse("2026-12-30T12:00:00Z");
@@ -136,6 +139,31 @@ describe("queue rows", () => {
       { zone: "Asia/Tokyo", jobIds: ["b-youtube"] },
     ]);
   });
+
+  it("offers a day on which the chosen time is still to come, in every time zone", () => {
+    // It is 7:00 AM in Toronto and 9:00 PM in Tokyo.
+    assert.equal(nextDayFor("10:00", [ZONE], NOW), "2026-12-30");
+    assert.equal(nextDayFor("07:00", [ZONE], NOW), "2026-12-31");
+    assert.equal(nextDayFor("10:00", [ZONE, "Asia/Tokyo"], NOW), "2026-12-31");
+    assert.equal(isPastSlot("2026-12-30", "10:00", [ZONE], NOW), false);
+    assert.equal(isPastSlot("2026-12-30", "10:00", [ZONE, "Asia/Tokyo"], NOW), true);
+  });
+
+  it("says what a run of due posts did, and never calls a failure a success", () => {
+    const result = (status: string, message = "") => ({ result: { status, message } });
+    assert.deepEqual(describeRun({ ran: 1, results: [result("published")] }), { tone: "success", text: "Ran 1 due post." });
+    assert.deepEqual(describeRun({ ran: 4, results: Array(4).fill(result("published")), scheduler: { dueCount: 3 } }), {
+      tone: "success",
+      text: "Ran 4 due posts. 3 more are due.",
+    });
+    assert.deepEqual(describeRun({ ran: 2, results: [result("published"), result("needs_login", "Signed out.")] }), {
+      tone: "warning",
+      text: "1 of 2 due posts did not go out: Signed out.",
+    });
+    assert.equal(describeRun({ ran: 0, scheduler: { running: true, lastError: "old" } }).tone, "info");
+    assert.equal(describeRun({ ran: 0, scheduler: { lastError: "Disk full." } }).text, "Nothing went out: Disk full.");
+    assert.equal(describeRun({ ran: 0 }).text, "No post was due.");
+  });
 });
 
 describe("overview planning", () => {
@@ -239,6 +267,11 @@ describe("calendar days", () => {
 
   it("takes today from the channels' time zone", () => {
     assert.equal(todayFor([{ timezone: "Asia/Tokyo" }], Date.parse("2026-12-30T20:00:00Z")), "2026-12-31");
+  });
+
+  it("shows a time even when the channel's time zone is no time zone", () => {
+    assert.equal(clockLabel("2026-12-30T10:00:00-05:00", "Toronto").length > 0, true);
+    assert.match(clockLabel("2026-12-30T10:00:00+09:00", "Asia/Tokyo"), /^10:00 AM/);
   });
 
   it("puts the videos of a day in the order in which they go out, paused ones last", () => {

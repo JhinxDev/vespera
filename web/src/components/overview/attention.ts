@@ -131,7 +131,8 @@ function accountsToSignIn(
   );
   const broken = channels.flatMap(channel =>
     channel.connections
-      .filter(c => c.enabled && c.sessionStatus !== "signed_in" && !asked.has(`${channel.id}:${c.platform}`))
+      // A webhook has no sign-in.
+      .filter(c => c.enabled && c.adapter !== "webhook" && c.sessionStatus !== "signed_in" && !asked.has(`${channel.id}:${c.platform}`))
       .map(connection => ({ channel, connection })),
   );
   if (broken.length > SHOWN) {

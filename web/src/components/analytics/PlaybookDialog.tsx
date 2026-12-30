@@ -16,19 +16,21 @@ interface Props {
 const FIELDS = [
   ["targetDurationSec", "Length to aim for", "Such as 44-49s."],
   ["hookFormula", "How a video should open"],
-  ["winningLanes", "Topics that work", "Separate with commas."],
-  ["avoidPatterns", "What to avoid", "Separate with commas."],
-  ["visualRules", "Picture and motion rules", "Separate with commas."],
+  ["winningLanes", "Topics that work", "One per line."],
+  ["avoidPatterns", "What to avoid", "One per line."],
+  ["visualRules", "Picture and motion rules", "One per line."],
   ["packagingNotes", "Titles and covers"],
 ] as const;
+
+const lines = (text: string) => text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
 
 export function PlaybookDialog({ channel, playbook, onClose, onNotify, onRefresh }: Props) {
   const [draft, setDraft] = useState({
     targetDurationSec: playbook?.targetDurationSec ?? "",
     hookFormula: playbook?.hookFormula ?? "",
-    winningLanes: (playbook?.winningLanes ?? []).join(", "),
-    avoidPatterns: (playbook?.avoidPatterns ?? []).join(", "),
-    visualRules: (playbook?.visualRules ?? []).join(", "),
+    winningLanes: (playbook?.winningLanes ?? []).join("\n"),
+    avoidPatterns: (playbook?.avoidPatterns ?? []).join("\n"),
+    visualRules: (playbook?.visualRules ?? []).join("\n"),
     packagingNotes: playbook?.packagingNotes ?? "",
   });
   const [saving, setSaving] = useState(false);
@@ -37,7 +39,13 @@ export function PlaybookDialog({ channel, playbook, onClose, onNotify, onRefresh
     e.preventDefault();
     setSaving(true);
     try {
-      await api.put(`/api/channels/${encodeURIComponent(channel.id)}/playbook`, draft);
+      await api.put(`/api/channels/${encodeURIComponent(channel.id)}/playbook`, {
+        ...draft,
+        // As lists, because a rule may contain a comma.
+        winningLanes: lines(draft.winningLanes),
+        avoidPatterns: lines(draft.avoidPatterns),
+        visualRules: lines(draft.visualRules),
+      });
       onNotify("success", "Playbook saved.");
       onClose();
       await onRefresh();

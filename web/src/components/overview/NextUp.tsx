@@ -55,7 +55,7 @@ export function NextUp({
       {autoPostOff && days.length > 0 && (
         <p className="flex items-center gap-2 border-t border-[var(--border-subtle)] px-3 py-2 text-xs text-[var(--text-warning)]">
           <CirclePause aria-hidden="true" className="h-4 w-4 shrink-0" />
-          Auto-Post is paused, so nothing goes out by itself.
+          Auto-Post is paused, so Vespera publishes nothing by itself.
         </p>
       )}
       {days.length === 0 ? (

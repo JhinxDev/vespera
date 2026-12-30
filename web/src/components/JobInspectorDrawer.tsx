@@ -117,6 +117,16 @@ function formOf(job: PublishJob, timeZone?: string) {
   };
 }
 
+type PostForm = ReturnType<typeof formOf>;
+
+/** Takes what changed elsewhere and keeps what someone is typing here. */
+function mergeForm(typed: PostForm, before: PostForm, next: PostForm): PostForm {
+  const keys = Object.keys(next) as Array<keyof PostForm>;
+  const kept = Object.fromEntries(keys.filter(key => typed[key] !== before[key]).map(key => [key, typed[key]]));
+  // A status was picked for what the post was then.
+  return { ...next, ...kept, ...(before.status !== next.status && { status: next.status }) };
+}
+
 export function JobInspectorDrawer(props: Props) {
   const ownGuard = useRef<((proceed: () => void) => void) | null>(null);
   const leaveRef = props.leaveRef ?? ownGuard;
@@ -166,12 +176,11 @@ function PostEditor({
   const bodyRef = useRef<HTMLDivElement>(null);
   const mounted = useRef(true);
 
-  // Every refresh of the page brings a new copy. Only a post that really changed may replace what
-  // someone is typing.
+  // Every refresh of the page brings a new copy.
   if (saved.at !== job.updatedAt) {
     const next = formOf(job, timeZone);
     setSaved({ at: job.updatedAt, form: next });
-    setForm(next);
+    setForm(mergeForm(form, saved.form, next));
     setReplaceFile(null);
   }
 
@@ -286,6 +295,8 @@ function PostEditor({
           aiDisclosure: form.aiDisclosure,
         },
       });
+      // From here on this is what the post has, so the refresh may replace it.
+      setSaved(current => ({ ...current, form }));
       await onUpdated();
       report(!notice, notice ?? "Saved changes to job.");
     } catch (err) {
@@ -316,6 +327,18 @@ function PostEditor({
     } finally {
       setBusy(null);
     }
+  }
+
+  /** The server only knows the saved version, so nothing goes out while there is a newer one on screen. */
+  function start(dryRun: boolean) {
+    if (dirty) {
+      const what = replaceFile ? "Upload the new video or remove it first" : "Save your changes first";
+      setFeedback({ ok: false, text: `${what}. ${dryRun ? "A dry run uses" : "Vespera would publish"} the saved version.` });
+      document.getElementById("inspector-save")?.focus();
+      return;
+    }
+    if (!dryRun && mayBePublic(job)) ask("publish");
+    else void handleRun(dryRun);
   }
 
   async function handleRun(dryRun: boolean, publishAgain = false) {
@@ -554,9 +577,9 @@ function PostEditor({
               onFocusLost={focusBody}
             >
               <p className="leading-relaxed text-[var(--text-secondary)]">
-                <strong className="font-semibold text-[var(--text-primary)]">This post is on hold.</strong> It was
-                overdue when Vespera came back, so it did not go out by itself. Check that it is not public yet, then
-                release or cancel it.
+                <strong className="font-semibold text-[var(--text-primary)]">This post is on hold.</strong> It was due
+                while Vespera or its account was off, so it did not go out by itself. Check that it is not public yet,
+                then release or cancel it.
               </p>
             </HeldPostsActions>
           </div>
@@ -567,7 +590,7 @@ function PostEditor({
             <span>
               <strong>Auto-retry scheduled</strong> ({formatRelativeTime(job.nextRetryAt)} · attempt {job.attemptsCount}/3)
             </span>
-            <button type="button" disabled={busy !== null} onClick={() => void handleRun(false)} className="vsp-button">
+            <button type="button" disabled={busy !== null} onClick={() => start(false)} className="vsp-button">
               Retry Now
             </button>
           </div>
@@ -627,7 +650,7 @@ function PostEditor({
               {job.status !== "held" && (
                 <div className="flex flex-wrap items-center gap-2 pt-0.5">
                   {(diagnosis?.suggestRetry ?? true) && (
-                    <button type="button" disabled={busy !== null} onClick={() => void handleRun(false)} className="vsp-button-primary">
+                    <button type="button" disabled={busy !== null} onClick={() => start(false)} className="vsp-button-primary">
                       <RefreshCw className={`h-3.5 w-3.5 ${busy === "run" ? "animate-spin" : ""}`} aria-hidden="true" />
                       {busy === "run" ? `Retrying ${platformName}...` : `Retry ${platformName} Now`}
                     </button>
@@ -963,7 +986,7 @@ function PostEditor({
           <button type="button" id="inspector-save" disabled={busy !== null} onClick={() => void handleSave()} className="vsp-button">
             {busy === "save" ? "Saving..." : "Save"}
           </button>
-          <button type="button" disabled={busy !== null} onClick={() => void handleRun(true)} className="vsp-button">
+          <button type="button" disabled={busy !== null} onClick={() => start(true)} className="vsp-button">
             <RefreshCw className={`h-3 w-3 ${busy === "dryRun" ? "animate-spin" : ""}`} aria-hidden="true" />
             Dry-Run
           </button>
@@ -984,7 +1007,7 @@ function PostEditor({
             type="button"
             id="inspector-publish"
             disabled={busy !== null}
-            onClick={() => (mayBePublic(job) ? ask("publish") : void handleRun(false))}
+            onClick={() => start(false)}
             className="vsp-button-primary ml-auto"
           >
             <Play className="h-3.5 w-3.5" aria-hidden="true" />

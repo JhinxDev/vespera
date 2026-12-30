@@ -68,10 +68,15 @@ const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 export function clockLabel(publishAt: string, timeZone?: string): string {
   const time = formatTime12h(wallTimeOf(publishAt, timeZone).time || publishAt);
   if (!timeZone || timeZone === browserZone) return time;
-  const zoneName = new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: "short" })
-    .formatToParts(postInstant(publishAt, timeZone))
-    .find(part => part.type === "timeZoneName")?.value;
-  return zoneName ? `${time} ${zoneName}` : time;
+  try {
+    const zoneName = new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: "short" })
+      .formatToParts(postInstant(publishAt, timeZone))
+      .find(part => part.type === "timeZoneName")?.value;
+    return zoneName ? `${time} ${zoneName}` : time;
+  } catch {
+    // A channel with a mistyped zone, or a post without a real time, must not take the page down.
+    return time;
+  }
 }
 
 /** The videos of every date, in the order in which they go out, paused ones last. */

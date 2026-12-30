@@ -4,6 +4,7 @@ import { api } from "../../api";
 import { usePauseAfterChange } from "../../doubleClick";
 import { closeQuestion, ConfirmQuestion } from "../ConfirmQuestion";
 import type { NotifyFn } from "../ToastStack";
+import { describeRun, type RunAnswer } from "./runResult";
 
 interface RunDueProps {
   due: number;
@@ -22,9 +23,9 @@ export function RunDue({ due, channelName, onNotify, onRefresh }: RunDueProps) {
   async function run() {
     setBusy(true);
     try {
-      const { ran = 0 } = await api.post<{ ran?: number }>("/api/scheduler", { runNow: true, dryRun: false });
+      const { tone, text } = describeRun(await api.post<RunAnswer>("/api/scheduler", { runNow: true, dryRun: false }));
       await onRefresh();
-      onNotify("success", ran === 0 ? "No post was due." : ran === 1 ? "Ran 1 due post." : `Ran ${ran} due posts.`);
+      onNotify(tone, text);
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -44,7 +45,7 @@ export function RunDue({ due, channelName, onNotify, onRefresh }: RunDueProps) {
           onConfirm={() => void run().then(close)}
           onKeep={close}
         >
-          This publishes every post that is due now, not only the ones of {channelName}.
+          This publishes posts of every channel that are due now, up to four at a time, not only the ones of {channelName}.
         </ConfirmQuestion>
       </div>
     );

@@ -6,6 +6,7 @@ import { closeQuestion, ConfirmQuestion } from "./ConfirmQuestion";
 import { Dialog } from "./Dialog";
 import { Field } from "./Field";
 import { PlatformIcon } from "./PlatformIcon";
+import { browserZone, ZoneSelect } from "./ZoneSelect";
 
 interface Props {
   open: boolean;
@@ -40,7 +41,7 @@ function NewChannelForm({ platforms, onClose, onCreated }: Props) {
   const [name, setName] = useState("");
   const [defaultHandle, setDefaultHandle] = useState("");
   const [groupId, setGroupId] = useState("flagship");
-  const [timezone, setTimezone] = useState("America/Toronto");
+  const [timezone, setTimezone] = useState(browserZone);
   const [defaultTime, setDefaultTime] = useState("12:00");
   const [cadenceMode, setCadenceMode] = useState<"scheduled" | "ad_hoc">("scheduled");
   const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>(["youtube", "tiktok", "instagram"]);
@@ -83,7 +84,7 @@ function NewChannelForm({ platforms, onClose, onCreated }: Props) {
         id,
         name: trimmedName,
         groupId: groupId.trim() || "flagship",
-        timezone: timezone.trim() || "America/Toronto",
+        timezone,
         defaultPostTime: defaultTime || "12:00",
         cadenceMode,
       });
@@ -178,7 +179,7 @@ function NewChannelForm({ platforms, onClose, onCreated }: Props) {
             {control => <input {...control} type="time" value={defaultTime} onChange={e => setDefaultTime(e.target.value)} className={input} />}
           </Field>
           <Field label="Timezone">
-            {control => <input {...control} value={timezone} onChange={e => setTimezone(e.target.value)} className={input} />}
+            {control => <ZoneSelect control={control} value={timezone} onChange={setTimezone} />}
           </Field>
         </div>
 

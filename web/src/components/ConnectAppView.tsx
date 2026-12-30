@@ -13,6 +13,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api, normalizeUrlInput, statusColorClasses } from "../api";
 import { useToasts } from "../useToasts";
 import type { BootstrapPayload, ChannelConnection, LiveBrowserSession, PlatformDefinition } from "../types";
+import { heldBackText } from "./channels/accounts";
 import { LiveBrowserModal, type LiveVerifyResult } from "./LiveBrowserModal";
 import { NewChannelModal } from "./NewChannelModal";
 import { PlatformIcon } from "./PlatformIcon";
@@ -169,7 +170,7 @@ export function ConnectAppView({
     try {
       const res = await api.post<{
         ok: boolean;
-        results: Array<{ platform: string; status: string; observedHandle?: string; note?: string }>;
+        results: Array<{ platform: string; status: string; observedHandle?: string; note?: string; switchedOff?: boolean }>;
       }>(`/api/channels/${selectedChannel.id}/check`, { platform });
       await onRefresh();
       const list = res.results ?? [];
@@ -180,7 +181,7 @@ export function ConnectAppView({
         pushToast(
           ok ? "success" : "warning",
           ok
-            ? `${label} (${selectedChannel.name}) verified: SIGNED IN${item.observedHandle ? ` as ${item.observedHandle}` : ""}.`
+            ? `${label} (${selectedChannel.name}) verified: SIGNED IN${item.observedHandle ? ` as ${item.observedHandle}` : ""}${item.switchedOff ? ", but switched off" : ""}.`
             : `${label} (${selectedChannel.name}) verified: ${item.status.replace(/_/g, " ").toUpperCase()}${item.note ? ` (${item.note})` : ""}.`,
         );
       } else {
@@ -215,10 +216,13 @@ export function ConnectAppView({
 
   async function handleToggleEnabled(conn: ChannelConnection) {
     try {
-      await api.patch(`/api/channels/${conn.channelId}/connections/${encodeURIComponent(conn.id)}`, {
-        enabled: !conn.enabled,
-      });
+      const { putOnHold = 0 } = await api.patch<{ putOnHold?: number }>(
+        `/api/channels/${conn.channelId}/connections/${encodeURIComponent(conn.id)}`,
+        { enabled: !conn.enabled },
+      );
       await onRefresh();
+      const name = platformById.get(conn.platform)?.name ?? conn.platform;
+      pushToast(putOnHold > 0 ? "warning" : "success", `${name} is ${conn.enabled ? "off" : "on"}.${heldBackText(putOnHold)}`);
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     }

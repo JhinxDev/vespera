@@ -86,8 +86,17 @@ export function useOverviewActions({ onNotify, onRefresh, onOpenLiveBrowser }: O
 
   const syncViews = (channelId: string | undefined) =>
     run("sync", async () => {
-      const res = await api.post<{ snapshots: unknown[]; videosUpserted: number }>("/api/analytics/sync", { channelId });
+      const res = await api.post<{ snapshots: unknown[]; videosUpserted: number; errors?: Array<{ platform: string; message: string }> }>(
+        "/api/analytics/sync",
+        { channelId },
+      );
       await onRefresh();
+      const failed = res.errors ?? [];
+      if (failed.length > 0) {
+        const count = `${failed.length} ${noun(failed.length, "account")}`;
+        onNotify("warning", `Could not read ${count}, so the old numbers stay. ${failed[0].platform}: ${failed[0].message}`);
+        return;
+      }
       const [accounts, videos] = [res.snapshots.length, res.videosUpserted];
       onNotify("success", `Read ${accounts} ${noun(accounts, "account")} and ${videos} ${noun(videos, "video")}.`);
     });
