@@ -4,6 +4,11 @@ type TextJob = Pick<PublishJob, "platform" | "title" | "payload">;
 
 export const X_LIMIT = 280;
 
+/** The field that the app saves the text of a post in. */
+export function textField(platform: string): "caption" | "description" | "postText" {
+  return platform === "youtube" ? "description" : platform === "x" ? "postText" : "caption";
+}
+
 /** The text of a post, from the field that the app shows and saves for its platform (`JobInspectorDrawer`). */
 export function postBody({ platform, title, payload }: TextJob): string {
   const { caption, description, postText } = payload;
