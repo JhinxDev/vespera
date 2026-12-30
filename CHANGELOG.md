@@ -4,6 +4,13 @@ All notable changes to Vespera are documented in this file.
 
 ## Unreleased
 
+## 1.14.1 - 2026-12-30
+
+- **Right Number at the Top**: the bar at the top counts a video as published when one of its posts went back to draft, the same as the queue does.
+- **Removing an Account Is Safe**: posts that are due and wait for a sign-in go on hold when their account is removed. Before, the next sign-in of another account on that platform could have published them there.
+- **Replacing a Video**: the text fields are locked while the new video uploads, because it goes out with the text that is saved.
+- **New Channel and Channel Time**: trying again after an account could not be added no longer adds the others twice, and the time fields are locked while they are being saved.
+
 ## 1.14.0 - 2026-12-30
 
 - **Published Means It Is Really Out**: after the click on Post, TikTok sometimes asks "Continue to post?". Nobody answered, Vespera waited a few seconds and saved the post as published, although it never went out. Vespera now answers that question once, and a TikTok post counts as published only when it shows up in TikTok Studio's own list, which also gives its link. YouTube, X, Instagram, Facebook, Reddit and Threads have to show that a post went out as well. Without that proof, the post asks you to check it and nothing publishes it again.

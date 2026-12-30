@@ -77,6 +77,9 @@ const ACCOUNT_IS_ON = `COALESCE((
   ORDER BY c.platform, c.handle LIMIT 1
 ), 0) <> 0`;
 
+/** Errors of a failed post that a new sign-in can solve. */
+const BROKEN_SESSION = /oops,\s*something went wrong|unexpected problems|sign-in|logged out|locator\('#textbox'\)/i;
+
 /** The id that a channel gets for what someone typed. */
 export const cleanChannelId = (id: string): string => id.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
 
@@ -1096,8 +1099,26 @@ export class VesperaStore {
         connId,
         connId,
       );
+      this.holdPostsWaitingForSignIn(channelId, conn.platform);
       return Number(res.changes ?? 0) > 0;
     });
+  }
+
+  /** Their account is gone. The next sign-in of another one would put them back in the queue and publish them. */
+  private holdPostsWaitingForSignIn(channelId: string, platform: string): void {
+    const nowIso = new Date().toISOString();
+    const waiting = [
+      ...this.listJobs({ channelId, status: "needs_login" }),
+      ...this.listJobs({ channelId, status: "failed" }).filter(job => BROKEN_SESSION.test(job.lastError ?? "")),
+    ].filter(job => job.platform === platform && Date.parse(job.publishAt) <= Date.parse(nowIso) && !mayBePublic(job));
+    for (const job of waiting) this.holdPost(job, "Put on hold: the account of this post was removed.", nowIso);
+  }
+
+  private holdPost(job: PublishJob, reason: string, nowIso: string): void {
+    const next: PublishJob = { ...job, status: "held", heldAt: nowIso, lastError: undefined, nextRetryAt: undefined, updatedAt: nowIso };
+    this.saveJob(next);
+    this.recordHoldStep(next, "held", reason, nowIso);
+    this.requestHeldAlert(nowIso);
   }
 
   setConnectionAuthMethod(
@@ -1153,13 +1174,12 @@ export class VesperaStore {
         WHERE channel_id = ? AND platform = ? AND status = 'failed'
       `)
       .all(channelId, platform) as Array<{ id: string; last_error?: string | null }>;
-    const brokenRx = /oops,\s*something went wrong|unexpected problems|sign-in|logged out|locator\('#textbox'\)/i;
     let count = 0;
     const stmt = this.db.prepare(
       "UPDATE jobs SET status = 'queued', last_error = NULL, next_retry_at = NULL, attempts_count = 0, updated_at = ? WHERE id = ?",
     );
     for (const row of rows) {
-      if (row.last_error && !saysMaybePublic(row.last_error) && brokenRx.test(row.last_error)) {
+      if (row.last_error && !saysMaybePublic(row.last_error) && BROKEN_SESSION.test(row.last_error)) {
         stmt.run(now, row.id);
         count += 1;
       }
@@ -1885,11 +1905,8 @@ export class VesperaStore {
       const result = change();
       const woken = overdue().filter(row => !before.has(row.id));
       for (const row of woken) {
-        const next: PublishJob = { ...this.mapJob(row), status: "held", heldAt: nowIso, updatedAt: nowIso };
-        this.saveJob(next);
-        this.recordHoldStep(next, "held", "Put on hold: this post was due while its account was switched off.", nowIso);
+        this.holdPost(this.mapJob(row), "Put on hold: this post was due while its account was switched off.", nowIso);
       }
-      if (woken.length > 0) this.requestHeldAlert(nowIso);
       return result;
     });
   }

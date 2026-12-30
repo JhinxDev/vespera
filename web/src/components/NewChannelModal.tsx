@@ -47,8 +47,8 @@ function NewChannelForm({ platforms, onClose, onCreated }: Props) {
   const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>(["youtube", "tiktok", "instagram"]);
   const [saving, setSaving] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
-  /** The channel that exists already when adding one of its accounts failed. The next try goes on with it. */
-  const [createdId, setCreatedId] = useState<string | null>(null);
+  /** What exists already when adding an account failed. The next try goes on from there. */
+  const [created, setCreated] = useState<{ id: string; accounts: string[] } | null>(null);
   const [discardAskedAt, setDiscardAskedAt] = useState<number | null>(null);
   usePauseAfterChange(discardAskedAt === null ? "" : String(discardAskedAt));
 
@@ -89,17 +89,20 @@ function NewChannelForm({ platforms, onClose, onCreated }: Props) {
         defaultPostTime: defaultTime || "12:00",
         cadenceMode,
       };
-      if (createdId === id) await api.patch(`/api/channels/${id}`, channel);
+      if (created?.id === id) await api.patch(`/api/channels/${id}`, channel);
       else await api.post("/api/channels", { id, ...channel });
-      setCreatedId(id);
+      const accounts = created?.id === id ? [...created.accounts] : [];
+      setCreated({ id, accounts });
 
       for (const pid of selectedPlatforms) {
+        if (accounts.includes(pid)) continue;
         await api.post(`/api/channels/${id}/connections`, {
           platform: pid,
           handle: defaultHandleForPlatform(pid, id, defaultHandle, trimmedName),
           adapter: "edge_studio",
           enabled: true,
         });
+        accounts.push(pid);
       }
 
       await onCreated(id);
