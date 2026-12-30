@@ -80,12 +80,18 @@ export function describeCancel(jobs: PublishJob[]): string {
     .join(" ");
 }
 
+/** For a bulk request: the posts and what this page shows for them, so that the server can tell if that is old. */
+export const asShown = (posts: PublishJob[]) => ({
+  jobIds: posts.map(post => post.id),
+  expectedStatuses: Object.fromEntries(posts.map(post => [post.id, post.status])),
+});
+
 /** Says what a bulk action did, and names the posts that it left alone. */
 export function describeBulkResult(
   action: "retry" | "cancel" | "delete" | "reschedule",
-  result: { affected: number; onHold: number; uploading: number; maybePublic: number },
+  result: { affected: number; onHold: number; uploading: number; maybePublic: number; changed?: number },
 ): { tone: "success" | "info" | "warning"; text: string } {
-  const { affected, onHold, uploading, maybePublic } = result;
+  const { affected, onHold, uploading, maybePublic, changed = 0 } = result;
   const done = {
     retry: affected === 1 ? "is back in the queue" : "are back in the queue",
     cancel: "cancelled",
@@ -93,6 +99,7 @@ export function describeBulkResult(
     reschedule: "moved",
   }[action];
   const notes = [
+    changed > 0 && `${countPosts(changed)} ${changed === 1 ? "was" : "were"} changed elsewhere, so nothing happened to ${changed === 1 ? "it" : "them"}.`,
     onHold > 0 && `${countPosts(onHold)} ${onHold === 1 ? "stays on hold until you release it" : "stay on hold until you release them"}.`,
     uploading > 0
       && `${countPosts(uploading)} ${uploading === 1 ? "is" : "are"} being uploaded right now${action === "delete" ? " and cannot be deleted before that has ended" : ", so the version from before may still go out"}.`,

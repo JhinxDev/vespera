@@ -2,6 +2,7 @@ import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, use
 import { api } from "../api";
 import { formatRelativeDateLabel } from "../format";
 import {
+  asShown,
   buildVideoMetricIndex,
   describeBulkResult,
   groupJobsByVideo,
@@ -137,7 +138,7 @@ export function QueueView({
     try {
       const result = describeBulkResult(
         "retry",
-        await api.post("/api/jobs/bulk", { action: "retry", jobIds: jobs.map(job => job.id) }),
+        await api.post("/api/jobs/bulk", { action: "retry", ...asShown(jobs) }),
       );
       await onRefresh();
       onNotify(result.tone, result.text);

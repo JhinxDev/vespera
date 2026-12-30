@@ -119,6 +119,9 @@ function formOf(job: PublishJob, timeZone?: string) {
 
 type PostForm = ReturnType<typeof formOf>;
 
+/** Changes when a new video would replace another one than before, or none at all. */
+const videoOf = (job: PublishJob) => [job.status, job.remoteId, job.payload.remoteDeletedAt].join();
+
 /** Takes what changed elsewhere and keeps what someone is typing here. */
 function mergeForm(typed: PostForm, before: PostForm, next: PostForm): PostForm {
   const keys = Object.keys(next) as Array<keyof PostForm>;
@@ -161,7 +164,7 @@ function PostEditor({
 }: Props & { job: PublishJob; leaveRef: LeaveGuard; leave: (proceed: () => void) => void }) {
   const channel = data?.channels.find(c => c.id === job.channelId);
   const timeZone = channel?.timezone;
-  const [saved, setSaved] = useState(() => ({ at: job.updatedAt, form: formOf(job, timeZone) }));
+  const [saved, setSaved] = useState(() => ({ at: job.updatedAt, form: formOf(job, timeZone), video: videoOf(job) }));
   const [form, setForm] = useState(saved.form);
   const [history, setHistory] = useState<History>("loading");
   const [historyTry, setHistoryTry] = useState(0);
@@ -179,12 +182,14 @@ function PostEditor({
   // Every refresh of the page brings a new copy.
   if (saved.at !== job.updatedAt) {
     const next = formOf(job, timeZone);
-    setSaved({ at: job.updatedAt, form: next });
+    setSaved({ at: job.updatedAt, form: next, video: videoOf(job) });
     setForm(mergeForm(form, saved.form, next));
-    setReplaceFile(null);
+    // The chosen file was meant for the video that was there then.
+    if (saved.video !== videoOf(job)) setReplaceFile(null);
   }
 
-  const dirty = replaceFile !== null || JSON.stringify(form) !== JSON.stringify(saved.form);
+  const textChanged = JSON.stringify(form) !== JSON.stringify(saved.form);
+  const dirty = replaceFile !== null || textChanged;
   const platformName = platformDef?.name ?? job.platform.toUpperCase();
   // An answer counts only as long as the post stays the same.
   const asked = question?.updatedAt === job.updatedAt ? question : null;
@@ -329,16 +334,19 @@ function PostEditor({
     }
   }
 
-  /** The server only knows the saved version, so nothing goes out while there is a newer one on screen. */
-  function start(dryRun: boolean) {
+  /**
+   * The server only knows the saved version, so nothing goes out while there is a newer one on screen. The
+   * fields stay open during the question, so the answer comes through here too.
+   */
+  async function start(dryRun: boolean, publishAgain = false) {
     if (dirty) {
       const what = replaceFile ? "Upload the new video or remove it first" : "Save your changes first";
       setFeedback({ ok: false, text: `${what}. ${dryRun ? "A dry run uses" : "Vespera would publish"} the saved version.` });
       document.getElementById("inspector-save")?.focus();
       return;
     }
-    if (!dryRun && mayBePublic(job)) ask("publish");
-    else void handleRun(dryRun);
+    if (!dryRun && !publishAgain && mayBePublic(job)) ask("publish");
+    else await handleRun(dryRun, publishAgain);
   }
 
   async function handleRun(dryRun: boolean, publishAgain = false) {
@@ -422,6 +430,10 @@ function PostEditor({
 
   async function handleReplaceVideo(deleteOld: boolean) {
     if (!replaceFile) return;
+    if (textChanged) {
+      setFeedback({ ok: false, text: "Save your changes first. The new video would go out with the saved text." });
+      return;
+    }
     setBusy("replace");
     setFeedback(null);
     try {
@@ -590,7 +602,7 @@ function PostEditor({
             <span>
               <strong>Auto-retry scheduled</strong> ({formatRelativeTime(job.nextRetryAt)} · attempt {job.attemptsCount}/3)
             </span>
-            <button type="button" disabled={busy !== null} onClick={() => start(false)} className="vsp-button">
+            <button type="button" disabled={busy !== null} onClick={() => void start(false)} className="vsp-button">
               Retry Now
             </button>
           </div>
@@ -650,7 +662,7 @@ function PostEditor({
               {job.status !== "held" && (
                 <div className="flex flex-wrap items-center gap-2 pt-0.5">
                   {(diagnosis?.suggestRetry ?? true) && (
-                    <button type="button" disabled={busy !== null} onClick={() => start(false)} className="vsp-button-primary">
+                    <button type="button" disabled={busy !== null} onClick={() => void start(false)} className="vsp-button-primary">
                       <RefreshCw className={`h-3.5 w-3.5 ${busy === "run" ? "animate-spin" : ""}`} aria-hidden="true" />
                       {busy === "run" ? `Retrying ${platformName}...` : `Retry ${platformName} Now`}
                     </button>
@@ -955,7 +967,7 @@ function PostEditor({
             keepLabel="Do not publish"
             busy={busy !== null}
             askedAt={asked.askedAt}
-            onConfirm={() => void handleRun(false, true).then(() => closeAsked("publish"))}
+            onConfirm={() => void start(false, true).then(() => closeAsked("publish"))}
             onKeep={() => closeAsked("publish")}
           >
             {describeAgain(job, platformName)}
@@ -986,7 +998,7 @@ function PostEditor({
           <button type="button" id="inspector-save" disabled={busy !== null} onClick={() => void handleSave()} className="vsp-button">
             {busy === "save" ? "Saving..." : "Save"}
           </button>
-          <button type="button" disabled={busy !== null} onClick={() => start(true)} className="vsp-button">
+          <button type="button" disabled={busy !== null} onClick={() => void start(true)} className="vsp-button">
             <RefreshCw className={`h-3 w-3 ${busy === "dryRun" ? "animate-spin" : ""}`} aria-hidden="true" />
             Dry-Run
           </button>
@@ -1007,7 +1019,7 @@ function PostEditor({
             type="button"
             id="inspector-publish"
             disabled={busy !== null}
-            onClick={() => start(false)}
+            onClick={() => void start(false)}
             className="vsp-button-primary ml-auto"
           >
             <Play className="h-3.5 w-3.5" aria-hidden="true" />

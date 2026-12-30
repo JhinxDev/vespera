@@ -168,6 +168,33 @@ describe("web app", { concurrency: true }, () => {
     await t.waitFor(() => assert.deepEqual(adapter.sent, ["new text"]));
   });
 
+  webTest("text typed while a question is open stops the answer from publishing the old one", async (t, browser) => {
+    const { store, adapter, drawer, openPost, tap } = await openQueue(t, browser, store => {
+      const post = addPost(store, "unsure", overdue, { status: "needs_human_action" });
+      store.updateJob(post.id, { lastError: `${MAYBE_PUBLIC}\nTimeout 30000ms exceeded.` });
+    });
+    await openPost("unsure");
+    await tap(drawer.getByRole("button", { name: "Publish / Schedule" }));
+    await drawer.getByText("Publish this post again?").waitFor();
+    await drawer.getByRole("textbox").first().fill("new text");
+    await tap(drawer.getByRole("button", { name: "Publish again" }));
+    await drawer.getByText("Save your changes first. Vespera would publish the saved version.").waitFor();
+    assert.deepEqual(adapter.sent, []);
+  });
+
+  webTest("Retry failed leaves out a post that someone cancelled in the meantime", async (t, browser) => {
+    const { store, page, tap } = await openQueue(t, browser, store => {
+      for (const title of ["one", "two"]) addPost(store, title, soon, { status: "failed" });
+    });
+    await page.goto(new URL("/calendar", page.url()).href);
+    const retry = page.getByRole("button", { name: "Retry failed (2)" });
+    await retry.waitFor();
+    store.updateJob(store.listJobs().find(job => job.title === "two")!.id, { status: "cancelled" });
+    await tap(retry);
+    await page.getByText("1 post was changed elsewhere, so nothing happened to it.").waitFor();
+    assert.deepEqual(["one", "two"].map(title => statusOf(store, title)), ["queued", "cancelled"]);
+  });
+
   webTest("only a post that can go out has a button to publish it", async (t, browser) => {
     const { store, adapter, worker, page, drawer, openPost } = await openQueue(t, browser, store => {
       for (const status of ["queued", "draft", "failed", "held", "scheduled", "published"] as const) {

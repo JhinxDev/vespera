@@ -1,7 +1,7 @@
 /** The things the overview starts on the server. */
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../api";
-import { describeBulkResult } from "../../jobGroups";
+import { asShown, describeBulkResult } from "../../jobGroups";
 import type { LiveBrowserSession, PublishJob } from "../../types";
 import type { NotifyFn } from "../ToastStack";
 import { noun } from "./words";
@@ -53,9 +53,9 @@ export function useOverviewActions({ onNotify, onRefresh, onOpenLiveBrowser }: O
       await onRefresh();
     });
 
-  const retry = (id: string, jobIds: string[]) =>
+  const retry = (id: string, posts: PublishJob[]) =>
     run(id, async () => {
-      const result = describeBulkResult("retry", await api.post("/api/jobs/bulk", { action: "retry", jobIds }));
+      const result = describeBulkResult("retry", await api.post("/api/jobs/bulk", { action: "retry", ...asShown(posts) }));
       await onRefresh();
       onNotify(result.tone, result.text);
     });

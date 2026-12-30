@@ -163,6 +163,7 @@ describe("queue rows", () => {
     assert.equal(describeRun({ ran: 0, scheduler: { running: true, lastError: "old" } }).tone, "info");
     assert.equal(describeRun({ ran: 0, scheduler: { lastError: "Disk full." } }).text, "Nothing went out: Disk full.");
     assert.equal(describeRun({ ran: 0 }).text, "No post was due.");
+    assert.match(describeRun({ ran: 0, scheduler: { dueCount: 2 } }).text, /^2 due posts wait, because a browser/);
   });
 });
 
@@ -238,7 +239,9 @@ describe("overview attention", () => {
       ),
     );
     assert.deepEqual(found.map(item => item.tone), ["danger", "warning", "quiet", "quiet"]);
-    assert.deepEqual(found[0].action, { type: "retry", jobIds: ["broke-youtube"], label: "Retry" });
+    const { action } = found[0];
+    assert.ok(action?.type === "retry");
+    assert.deepEqual(action.posts.map(item => item.id), ["broke-youtube"]);
     assert.equal(found[1].text, "1 Lab post never appeared on tiktok.");
     assert.equal(found[2].text, "1 post waits on accounts that are switched off.");
   });

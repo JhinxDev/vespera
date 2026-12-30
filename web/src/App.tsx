@@ -19,7 +19,7 @@ import { ToastStack } from "./components/ToastStack";
 import { TopBar } from "./components/TopBar";
 import { ViewSkeleton } from "./components/ViewSkeleton";
 import { DOUBLE_CLICK_MS, usePauseAfterChange } from "./doubleClick";
-import { describeBulkResult, getSiblingJobs, groupJobsByVideo, listActiveAccounts } from "./jobGroups";
+import { asShown, describeBulkResult, getSiblingJobs, groupJobsByVideo, listActiveAccounts } from "./jobGroups";
 import { NAV_ITEMS, parseRoute, useRoute, type NavView } from "./routing";
 import type { LiveBrowserSession, PlatformDefinition, PublishJob, SchedulerStatus } from "./types";
 import { useBootstrap } from "./useBootstrap";
@@ -317,7 +317,7 @@ export function App() {
     try {
       const result = describeBulkResult(
         "retry",
-        await api.post("/api/jobs/bulk", { action: "retry", jobIds: failedOnScreen.map(job => job.id) }),
+        await api.post("/api/jobs/bulk", { action: "retry", ...asShown(failedOnScreen) }),
       );
       await loadData(false);
       pushToast(result.tone, result.text);
@@ -719,7 +719,8 @@ export function App() {
                     Fix Login ({firstLoginIssue.channelName} · {firstLoginIssue.platform})
                   </button>
                 )}
-                {failedOnScreen.length > 0 && (
+                {/* The queue has this button itself. */}
+                {view !== "queue" && failedOnScreen.length > 0 && (
                   <button
                     type="button"
                     disabled={schedulerBusy}

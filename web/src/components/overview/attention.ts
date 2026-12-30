@@ -7,7 +7,7 @@ import { channelRunway, runsOutSoon } from "./planning";
 
 export type AttentionAction =
   | { type: "fix-login"; job: PublishJob }
-  | { type: "retry"; jobIds: string[] }
+  | { type: "retry"; posts: PublishJob[] }
   | { type: "open"; job: PublishJob }
   | { type: "connect"; channelId: string; platform: string }
   | { type: "queue"; filter: "attention" | "missing" | "paused" }
@@ -88,7 +88,7 @@ function stoppedPosts(
         : job.status === "needs_human_action"
           ? "waits for you on"
           : "did not go out on";
-    const retry = group.issueJobs.filter(issue => !mayBePublic(issue)).map(issue => issue.id);
+    const retry = group.issueJobs.filter(issue => !mayBePublic(issue));
     return {
       id: `stopped:${group.key}`,
       tone: "danger",
@@ -98,7 +98,7 @@ function stoppedPosts(
         mayBePublic(job) || retry.length === 0
           ? { type: "open", job, label: "Check post" }
           : job.status === "failed"
-            ? { type: "retry", jobIds: retry, label: "Retry" }
+            ? { type: "retry", posts: retry, label: "Retry" }
             : { type: "fix-login", job, label: "Fix sign-in" },
     };
   });

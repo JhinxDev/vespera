@@ -1087,12 +1087,17 @@ export class VesperaStore {
   }
 
   deleteConnection(channelId: string, connId: string): boolean {
-    const res = this.db.prepare("DELETE FROM channel_connections WHERE channel_id = ? AND (id = ? OR platform = ?)").run(
-      channelId,
-      connId,
-      connId,
-    );
-    return Number(res.changes ?? 0) > 0;
+    const conn = this.getChannel(channelId)?.connections.find(c => c.id === connId || c.platform === connId);
+    if (!conn) return false;
+    // With two accounts on one platform, the other one can take over the posts of a switched-off one.
+    return this.holdingOverdue(channelId, conn.platform, () => {
+      const res = this.db.prepare("DELETE FROM channel_connections WHERE channel_id = ? AND (id = ? OR platform = ?)").run(
+        channelId,
+        connId,
+        connId,
+      );
+      return Number(res.changes ?? 0) > 0;
+    });
   }
 
   setConnectionAuthMethod(
@@ -1867,8 +1872,9 @@ export class VesperaStore {
   }
 
   /**
-   * Changes an account. If that switches it on, its posts from the time before go on hold: a click on an
-   * account must not publish what has waited there for weeks. Every way to switch one on comes through here.
+   * Changes or removes an account. If its platform is on after that and was off before, the posts from the
+   * time before go on hold: a click on an account must not publish what has waited there for weeks. Every way
+   * to switch one on comes through here.
    */
   private holdingOverdue<T>(channelId: string, platform: string, change: () => T): T {
     const nowIso = new Date().toISOString();

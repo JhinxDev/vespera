@@ -2,7 +2,7 @@ import { CalendarClock, FileClock, RotateCw, Trash2, XCircle } from "lucide-reac
 import { useState } from "react";
 import { api, buildChannelZonedIso, mayBePublic } from "../../api";
 import { usePauseAfterChange } from "../../doubleClick";
-import { countPosts, describeBulkResult, describeCancel } from "../../jobGroups";
+import { asShown, countPosts, describeBulkResult, describeCancel } from "../../jobGroups";
 import type { ChannelConfig, PublishJob } from "../../types";
 import { closeQuestion, ConfirmQuestion } from "../ConfirmQuestion";
 import { Field } from "../Field";
@@ -40,7 +40,8 @@ export function BulkBar({ videoCount, posts, filter, missing, channels, onClear,
   const moves = groupByZone(movable, id => zoneOf.get(id));
   const zones = moves.map(move => move.zone);
   const isPast = rescheduleOpen && Boolean(date && time) && isPastSlot(date, time, zones, Date.now());
-  const revived = movable.filter(job => job.status !== "queued" && job.status !== "held").length;
+  // A post that waits for a sign-in moves, but the server does not put it back in the queue.
+  const revived = movable.filter(job => !["queued", "held", "needs_login"].includes(job.status)).length;
   const targets: Record<Action, PublishJob[]> = {
     cancel: cancelTargets(posts),
     delete: posts,
@@ -92,7 +93,7 @@ export function BulkBar({ videoCount, posts, filter, missing, channels, onClear,
     onNotify(tone, text);
   }
 
-  async function run(body: { action: "retry" | "cancel" | "delete"; jobIds: string[] }) {
+  async function run(body: { action: "retry" | "cancel" | "delete"; jobIds: string[]; expectedStatuses?: Record<string, string> }) {
     setBusy(true);
     try {
       const result = describeBulkResult(body.action, await api.post<BulkResult>("/api/jobs/bulk", body));
@@ -140,17 +141,19 @@ export function BulkBar({ videoCount, posts, filter, missing, channels, onClear,
       return;
     }
     setBusy(true);
-    const total: BulkResult = { affected: 0, onHold: 0, uploading: 0, maybePublic: 0 };
+    const total = { affected: 0, onHold: 0, uploading: 0, maybePublic: 0, changed: 0 };
+    const { expectedStatuses } = asShown(movable);
     const problems: string[] = [];
     for (const { zone, jobIds } of moves) {
       try {
         const result = await api.post<BulkResult>("/api/jobs/bulk", {
           action: "reschedule",
           jobIds,
+          expectedStatuses,
           targetDate: date,
           publishAt: buildChannelZonedIso(date, time, zone),
         });
-        for (const key of ["affected", "onHold", "uploading", "maybePublic"] as const) total[key] += result[key];
+        for (const key of ["affected", "onHold", "uploading", "maybePublic", "changed"] as const) total[key] += result[key] ?? 0;
       } catch (err) {
         problems.push(errorText(err));
       }
@@ -203,7 +206,7 @@ export function BulkBar({ videoCount, posts, filter, missing, channels, onClear,
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void run({ action: "retry", jobIds: retryable.map(job => job.id) })}
+                onClick={() => void run({ action: "retry", ...asShown(retryable) })}
                 className="vsp-button-primary"
               >
                 <RotateCw aria-hidden="true" className="h-3.5 w-3.5" />

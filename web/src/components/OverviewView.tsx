@@ -85,7 +85,7 @@ export function OverviewView(props: Props) {
       case "fix-login":
         return void actions.fixLogin(itemId, action.job);
       case "retry":
-        return void actions.retry(itemId, action.jobIds);
+        return void actions.retry(itemId, action.posts);
       case "open":
         return onSelectJob(action.job);
       case "connect":

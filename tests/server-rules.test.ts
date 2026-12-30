@@ -396,6 +396,52 @@ test("switching an account on puts its overdue posts on hold instead of publishi
   assert.deepEqual(adapter.sent, ["overdue"]);
 });
 
+test("removing a switched-off account does not publish its overdue posts through another one", async t => {
+  const { store, adapter, scheduler, call } = await serve(t, tempDir(t));
+  store.setSetting("last_alive_at", new Date().toISOString());
+  store.setSetting("auto_scheduler_enabled", "true");
+  store.upsertChannel({ id: "studio", name: "Studio" });
+  const add = (handle: string, enabled: boolean) =>
+    store.upsertConnection({ channelId: "studio", platform: "discord", handle, adapter: "webhook", enabled });
+  const old = add("a", false);
+  addPost(store, "overdue", new Date(Date.now() - 86_400_000).toISOString());
+  add("b", true);
+  await scheduler.tick();
+  assert.deepEqual(adapter.sent, []);
+
+  assert.equal((await call("DELETE", `/api/channels/studio/connections/${encodeURIComponent(old.id)}`)).status, 200);
+  await scheduler.tick();
+  assert.deepEqual(adapter.sent, []);
+  assert.deepEqual(store.listJobs().map(job => job.status), ["held"]);
+});
+
+test("a bulk retry or move leaves a post alone that is not what the page showed", async t => {
+  const { store, call } = await serve(t, tempDir(t));
+  addChannel(store);
+  const [failed, cancelled] = ["failed", "cancelled"].map(status =>
+    addPost(store, status, "2099-01-01T10:00:00Z", { status: status as "failed" | "cancelled" }),
+  );
+  const jobIds = [failed.id, cancelled.id];
+  const expectedStatuses = { [failed.id]: "failed", [cancelled.id]: "failed" };
+  const slot = { targetDate: "2099-02-01", publishAt: "2099-02-01T10:00:00Z" };
+  const bulk = async (body: object) => {
+    const { affected, changed } = (await call("POST", "/api/jobs/bulk", { expectedStatuses, ...body })).body;
+    return { affected, changed };
+  };
+  const statuses = () => jobIds.map(id => store.getJob(id)!.status);
+
+  // Nothing left to retry must not mean "everything".
+  assert.deepEqual(await bulk({ action: "retry", jobIds: [cancelled.id] }), { affected: 0, changed: 1 });
+  assert.deepEqual(statuses(), ["failed", "cancelled"]);
+  assert.deepEqual(await bulk({ action: "retry", jobIds }), { affected: 1, changed: 1 });
+  assert.deepEqual(statuses(), ["queued", "cancelled"]);
+  store.updateJob(failed.id, { status: "failed" });
+  assert.deepEqual(await bulk({ action: "reschedule", jobIds, ...slot }), { affected: 1, changed: 1 });
+  assert.deepEqual(statuses(), ["queued", "cancelled"]);
+  // Cancelling is always safe, whatever the page showed.
+  assert.deepEqual(await bulk({ action: "cancel", jobIds }), { affected: 2, changed: 0 });
+});
+
 test("a sign-in that was only started leaves a switched off account off", async t => {
   const { store, call } = await serve(t, tempDir(t));
   store.upsertChannel({ id: "studio", name: "Studio" });

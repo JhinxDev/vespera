@@ -1474,25 +1474,36 @@ export function createVesperaServer(deps: ServerDependencies): Server {
         const body = await readBodyJson<{
           action?: "retry" | "cancel" | "delete" | "reschedule";
           jobIds?: string[];
+          /** What the caller shows for these posts. One that is something else by now is left alone. */
+          expectedStatuses?: Record<string, JobStatus>;
           filterStatus?: JobStatus;
           channelId?: string;
           targetDate?: string;
           publishAt?: string;
         }>(req);
         const action = body.action;
-        const jobIds = Array.isArray(body.jobIds) ? body.jobIds.map(String) : [];
+        const isRequeue = action === "retry" || action === "reschedule";
+        const askedIds = Array.isArray(body.jobIds) ? body.jobIds.map(String) : [];
+        // Someone may have cancelled a post since the page was loaded. Both of these would bring it back.
+        const jobIds = askedIds.filter(id => {
+          const expected = isRequeue ? body.expectedStatuses?.[id] : undefined;
+          return expected === undefined || store.getJob(id)?.status === expected;
+        });
         let affected = 0;
 
         if (action === "retry") {
           // Without either, this would publish everything that was ever cancelled.
-          if (jobIds.length === 0 && !body.filterStatus) {
+          if (askedIds.length === 0 && !body.filterStatus) {
             sendJson(res, 400, { ok: false, error: "Say which posts to retry: jobIds or a filterStatus." });
             return;
           }
-          affected = store.bulkRetryJobs(jobIds.length > 0 ? jobIds : undefined, {
-            channelId: body.channelId,
-            status: body.filterStatus,
-          });
+          // An empty list means "all with this status" to the store, so it never gets one that became empty here.
+          if (askedIds.length === 0 || jobIds.length > 0) {
+            affected = store.bulkRetryJobs(jobIds.length > 0 ? jobIds : undefined, {
+              channelId: body.channelId,
+              status: body.filterStatus,
+            });
+          }
         } else if (action === "cancel") {
           affected = store.bulkCancelJobs(jobIds);
         } else if (action === "delete") {
@@ -1512,9 +1523,8 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           sendJson(res, 400, { ok: false, error: "Unsupported bulk action." });
           return;
         }
-        const isRequeue = action === "retry" || action === "reschedule";
         const selected =
-          action === "retry" && jobIds.length === 0
+          action === "retry" && askedIds.length === 0
             ? store.listJobs({ channelId: body.channelId, status: body.filterStatus })
             : jobIds.flatMap(id => store.getJob(id) ?? []);
         sendJson(res, 200, {
@@ -1527,6 +1537,8 @@ export function createVesperaServer(deps: ServerDependencies): Server {
           uploading: selected.filter(job => job.uploadingSince).length,
           // Left alone, because someone has to check them before they go out again.
           maybePublic: isRequeue ? selected.filter(mayBePublic).length : 0,
+          // Left alone, because they are not what the caller thought.
+          changed: askedIds.length - jobIds.length,
         });
         return;
       }
